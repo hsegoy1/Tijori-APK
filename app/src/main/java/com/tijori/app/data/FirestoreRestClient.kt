@@ -392,6 +392,6 @@ object FirestoreRestClient {
                 .patch(payload.toString().toRequestBody(JSON_MEDIA))
                 .build()
             http.newCall(req).execute().close()
-        } catch (_: Exception) {}
+        } catch (ignored: Exception) {}
     }
 }

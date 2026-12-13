@@ -87,7 +87,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", n
             while (c.moveToNext()) {
                 val raJson = c.getString(12)
                 val ra: List<RentAllocationItem>? = if (!raJson.isNullOrBlank()) {
-                    try { gson.fromJson(raJson, rentAllocType) } catch (_: Exception) { null }
+                    try { gson.fromJson(raJson, rentAllocType) } catch (ignored: Exception) { null }
                 } else null
                 out.add(
                     Entry(
@@ -230,7 +230,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", n
             while (c.moveToNext()) {
                 val items: List<QueuedReceiptItem> = try {
                     gson.fromJson(c.getString(9), receiptItemsType) ?: emptyList()
-                } catch (_: Exception) { emptyList() }
+                } catch (ignored: Exception) { emptyList() }
                 out.add(
                     QueuedReceipt(
                         id = c.getString(0),
@@ -275,11 +275,11 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", n
 
     fun saveRentLedger(ledger: RentLedger) = putKv("rent_ledger", gson.toJson(ledger))
     fun loadRentLedger(): RentLedger? = getKv("rent_ledger")?.let {
-        try { gson.fromJson(it, RentLedger::class.java) } catch (_: Exception) { null }
+        try { gson.fromJson(it, RentLedger::class.java) } catch (ignored: Exception) { null }
     }
 
     fun saveInsight(periodType: String, doc: AiInsightDoc) = putKv("insight_$periodType", gson.toJson(doc))
     fun loadInsight(periodType: String): AiInsightDoc? = getKv("insight_$periodType")?.let {
-        try { gson.fromJson(it, AiInsightDoc::class.java) } catch (_: Exception) { null }
+        try { gson.fromJson(it, AiInsightDoc::class.java) } catch (ignored: Exception) { null }
     }
 }

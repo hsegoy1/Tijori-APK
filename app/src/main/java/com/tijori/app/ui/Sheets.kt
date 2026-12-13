@@ -522,7 +522,7 @@ fun ReceiptReviewSheet(
         try {
             val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
             BitmapFactory.decodeFile(receipt.imagePath, opts)?.asImageBitmap()
-        } catch (_: Exception) { null }
+        } catch (ignored: Exception) { null }
     }
     val liveTotal = items.sumOf { it.amount }
 

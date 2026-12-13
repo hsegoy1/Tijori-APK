@@ -137,7 +137,7 @@ class MainActivity : ComponentActivity() {
                 outFile.outputStream().use { output -> input.copyTo(output) }
             }
             if (outFile.exists() && outFile.length() > 0) outFile.absolutePath else null
-        } catch (_: Exception) { null }
+        } catch (ignored: Exception) { null }
     }
 
     companion object {

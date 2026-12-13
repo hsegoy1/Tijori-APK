@@ -93,6 +93,6 @@ class ReceiptScanWorker(
             .build()
         try {
             NotificationManagerCompat.from(applicationContext).notify(receiptId.hashCode(), notif)
-        } catch (_: SecurityException) {}
+        } catch (ignored: SecurityException) {}
     }
 }

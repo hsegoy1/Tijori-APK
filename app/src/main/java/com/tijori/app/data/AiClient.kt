@@ -73,7 +73,7 @@ object AiClient {
         var bmp = BitmapFactory.decodeFile(imagePath, opts)
             ?: throw IllegalStateException("Could not decode receipt image")
 
-        val exif = try { ExifInterface(imagePath) } catch (_: Exception) { null }
+        val exif = try { ExifInterface(imagePath) } catch (ignored: Exception) { null }
         val rot = when (exif?.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
             ExifInterface.ORIENTATION_ROTATE_90 -> 90f
             ExifInterface.ORIENTATION_ROTATE_180 -> 180f
@@ -361,7 +361,7 @@ object AiClient {
                     callOpenRouter(model, null, prompt, null, expectJson = false)
                 }
                 if (!raw.isNullOrBlank()) return raw.trim()
-            } catch (_: Exception) {}
+            } catch (ignored: Exception) {}
         }
         throw RuntimeException("AI is offline or busy — try again in a minute")
     }
@@ -475,11 +475,11 @@ object AiClient {
 
     private fun parseJsonObject(raw: String): JsonObject? {
         val cleaned = raw.replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "").trim()
-        try { return JsonParser.parseString(cleaned).asJsonObject } catch (_: Exception) {}
+        try { return JsonParser.parseString(cleaned).asJsonObject } catch (ignored: Exception) {}
         val start = cleaned.indexOf('{')
         val end = cleaned.lastIndexOf('}')
         if (start >= 0 && end > start) {
-            try { return JsonParser.parseString(cleaned.substring(start, end + 1)).asJsonObject } catch (_: Exception) {}
+            try { return JsonParser.parseString(cleaned.substring(start, end + 1)).asJsonObject } catch (ignored: Exception) {}
         }
         return null
     }

@@ -190,7 +190,7 @@ class TijoriRepository(private val appContext: Context) {
     fun discardReceipt(id: String) {
         val cur = _receipts.value.find { it.id == id }
         if (cur != null) {
-            try { File(cur.imagePath).delete() } catch (_: Exception) {}
+            try { File(cur.imagePath).delete() } catch (ignored: Exception) {}
         }
         db.deleteReceipt(id)
         reloadFromLocal()
@@ -311,7 +311,7 @@ class TijoriRepository(private val appContext: Context) {
             for (p in listOf("daily", "weekly", "monthly")) {
                 try {
                     FirestoreRestClient.fetchLatestInsight(p)?.let { db.saveInsight(p, it) }
-                } catch (_: Exception) {}
+                } catch (ignored: Exception) {}
             }
 
             val summary = FinanceEngine.computeSummary(db.getAllEntries())
@@ -336,7 +336,7 @@ class TijoriRepository(private val appContext: Context) {
                 "monthly" -> "${todayIso().take(7)}_native"
                 else -> todayIso()
             }
-            try { FirestoreRestClient.saveInsightDoc(periodType, docId, doc) } catch (_: Exception) {}
+            try { FirestoreRestClient.saveInsightDoc(periodType, docId, doc) } catch (ignored: Exception) {}
             reloadFromLocal()
             Result.success(doc)
         } catch (e: Exception) {
