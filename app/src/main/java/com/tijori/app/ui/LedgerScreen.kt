@@ -3,6 +3,8 @@
 package com.tijori.app.ui
 
 import android.content.Intent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -229,12 +231,14 @@ fun LedgerScreen(vm: TijoriViewModel) {
                 contentPadding = PaddingValues(bottom = 86.dp)
             ) {
                 items(filtered, key = { it.id }) { e ->
-                    EntryRowCard(
-                        entry = e,
-                        hidden = hidden,
-                        onEdit = { vm.openQuickLog(edit = e) },
-                        onDelete = { confirmDeleteId = e.id }
-                    )
+                    Box(modifier = Modifier.animateItem()) {
+                        EntryRowCard(
+                            entry = e,
+                            hidden = hidden,
+                            onEdit = { vm.openQuickLog(edit = e) },
+                            onDelete = { confirmDeleteId = e.id }
+                        )
+                    }
                 }
             }
         }

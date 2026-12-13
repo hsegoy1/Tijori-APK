@@ -3,6 +3,12 @@
 package com.tijori.app.ui
 
 import android.graphics.BitmapFactory
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,16 +42,18 @@ import kotlin.math.round
 fun QuickEntrySheet(
     vm: TijoriViewModel,
     editing: Entry?,
+    prefill: Entry? = null,
     onSnapBillClick: () -> Unit,
     onPickGalleryClick: () -> Unit
 ) {
+    val seed = editing ?: prefill
     val allEntries by vm.entries.collectAsState()
     val habits = remember(allEntries) { FinanceEngine.computeTopHabits(allEntries, 6) }
     val knownPeople = remember(allEntries) { FinanceEngine.getKnownPeople(allEntries) }
 
-    var type by remember(editing) {
+    var type by remember(seed) {
         mutableStateOf(
-            when (editing?.type) {
+            when (seed?.type) {
                 "income" -> "income"
                 "split" -> "split"
                 "lending" -> "expense"
@@ -53,22 +61,22 @@ fun QuickEntrySheet(
             }
         )
     }
-    var amountTxt by remember(editing) {
-        mutableStateOf(editing?.let { if (it.type == "split") (it.totalAmount ?: it.amount) else it.amount }?.let { formatCleanNum(it) } ?: "")
+    var amountTxt by remember(seed) {
+        mutableStateOf(seed?.let { if (it.type == "split") (it.totalAmount ?: it.amount) else it.amount }?.takeIf { it > 0.0 }?.let { formatCleanNum(it) } ?: "")
     }
-    var account by remember(editing) {
-        mutableStateOf(if (editing?.type == "lending") "Lending" else (editing?.account ?: "Bank"))
+    var account by remember(seed) {
+        mutableStateOf(if (seed?.type == "lending") "Lending" else (seed?.account?.takeIf { it.isNotBlank() } ?: "Bank"))
     }
-    var sourceAcc by remember(editing) { mutableStateOf(editing?.account?.takeIf { it == "Credit Card" } ?: "Bank") }
-    var lendPerson by remember(editing) { mutableStateOf(if (editing?.type == "lending") editing.person else "") }
-    var category by remember(editing) {
-        mutableStateOf(editing?.category?.takeIf { it.isNotBlank() } ?: "Food & Dining")
+    var sourceAcc by remember(seed) { mutableStateOf(seed?.account?.takeIf { it == "Credit Card" } ?: "Bank") }
+    var lendPerson by remember(seed) { mutableStateOf(if (seed?.type == "lending") seed.person else "") }
+    var category by remember(seed) {
+        mutableStateOf(seed?.category?.takeIf { it.isNotBlank() } ?: "Food & Dining")
     }
-    var subcategory by remember(editing) {
-        mutableStateOf(editing?.subcategory?.takeIf { it.isNotBlank() } ?: "Eating Out")
+    var subcategory by remember(seed) {
+        mutableStateOf(seed?.subcategory?.takeIf { it.isNotBlank() } ?: "Eating Out")
     }
-    var dateTxt by remember(editing) { mutableStateOf(editing?.date ?: todayIso()) }
-    var noteTxt by remember(editing) { mutableStateOf(editing?.note ?: "") }
+    var dateTxt by remember(seed) { mutableStateOf(seed?.date?.takeIf { it.length == 10 } ?: todayIso()) }
+    var noteTxt by remember(seed) { mutableStateOf(seed?.note ?: "") }
 
     var yourShareTxt by remember(editing) {
         mutableStateOf(if (editing?.type == "split") formatCleanNum(editing.amount) else "")
@@ -877,8 +885,9 @@ fun ReconcileSheet(vm: TijoriViewModel) {
 
 @Composable
 fun AiChatSheet(vm: TijoriViewModel) {
-    val answer by vm.aiChatAnswer.collectAsState()
+    val result by vm.aiChatResult.collectAsState()
     val loading by vm.aiChatLoading.collectAsState()
+    val allEntries by vm.entries.collectAsState()
     var q by remember { mutableStateOf("") }
 
     ModalBottomSheet(
@@ -888,15 +897,40 @@ fun AiChatSheet(vm: TijoriViewModel) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Ask Tijori AI", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
-            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("What is my rent status?", "Who owes me right now?", "Top spend this month?").forEach { prompt ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text("Tijori AI", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
+                    Text("Type any spending to log, or ask a question", fontSize = 12.sp, color = TijoriColors.TextDim)
+                }
+                if (result != null) {
+                    TextButton(onClick = { vm.clearAiResult() }) {
+                        Text("Clear", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    "Spent 200 on tea",
+                    "Rent status?",
+                    "Who owes me?",
+                    "Top spend this month?",
+                    "Delete last"
+                ).forEach { prompt ->
                     Surface(
-                        onClick = { q = prompt; vm.askAi(prompt) },
+                        onClick = { q = prompt; vm.sendAiCommand(prompt) },
                         shape = RoundedCornerShape(999.dp),
                         color = TijoriColors.Bg
                     ) {
@@ -904,26 +938,300 @@ fun AiChatSheet(vm: TijoriViewModel) {
                     }
                 }
             }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = q,
                     onValueChange = { q = it },
-                    placeholder = { Text("Ask about spending, rent, splits…", color = TijoriColors.TextDim) },
+                    placeholder = { Text("e.g. '250 momo and 120 tea on CC'", color = TijoriColors.TextDim, fontSize = 13.5.sp) },
                     singleLine = true,
                     shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = TijoriColors.Bg,
+                        unfocusedContainerColor = TijoriColors.Bg,
+                        focusedBorderColor = TijoriColors.Accent,
+                        unfocusedBorderColor = TijoriColors.Hairline,
+                        focusedTextColor = TijoriColors.Text,
+                        unfocusedTextColor = TijoriColors.Text
+                    ),
                     modifier = Modifier.weight(1f)
                 )
                 IconButton(
-                    onClick = { vm.askAi(q) },
+                    onClick = {
+                        val txt = q.trim()
+                        if (txt.isNotBlank()) {
+                            vm.sendAiCommand(txt)
+                            q = ""
+                        }
+                    },
                     enabled = !loading && q.isNotBlank()
                 ) {
                     if (loading) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = TijoriColors.Accent)
                     else Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send", tint = TijoriColors.Accent)
                 }
             }
-            if (!answer.isNullOrBlank()) {
-                Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
-                    Text(answer ?: "", fontSize = 13.5.sp, lineHeight = 20.sp, color = TijoriColors.Text, modifier = Modifier.padding(14.dp))
+
+            AnimatedVisibility(
+                visible = result != null,
+                enter = expandVertically(tween(260, easing = FastOutSlowInEasing)) + fadeIn(tween(220)),
+                exit = fadeOut(tween(150))
+            ) {
+                result?.let { r ->
+                    when {
+                        // A) Single Parsed Transaction -> Ready to Log in 1 Tap or Edit!
+                        r.type == "complete" && r.data != null -> {
+                            val d = r.data
+                            var chosenAcc by remember(r) { mutableStateOf(if (d.account == "Credit Card") "Credit Card" else "Bank") }
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = TijoriColors.Bg,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = r.message.ifBlank { "Ready to log" },
+                                            fontSize = 13.sp,
+                                            color = TijoriColors.Text,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (r.model.isNotBlank()) {
+                                            Text(r.model, fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = d.note.ifBlank { d.category },
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = TijoriColors.Text
+                                            )
+                                            Text(
+                                                text = buildString {
+                                                    append("${d.type.replaceFirstChar { it.uppercase() }} · ${d.category}")
+                                                    if (d.person.isNotBlank()) append(" · ${d.person}")
+                                                    append(" · ${d.date}")
+                                                },
+                                                fontSize = 11.5.sp,
+                                                color = TijoriColors.TextDim
+                                            )
+                                        }
+                                        Text(
+                                            text = fmtRs(d.amount),
+                                            style = TabularNumStyle.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                                            color = TijoriColors.Accent
+                                        )
+                                    }
+
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        listOf("Bank", "Credit Card").forEach { acc ->
+                                            val sel = chosenAcc == acc
+                                            val col = if (acc == "Credit Card") TijoriColors.Due else TijoriColors.Accent
+                                            val soft = if (acc == "Credit Card") TijoriColors.DueSoft else TijoriColors.AccentSoft
+                                            Surface(
+                                                onClick = { chosenAcc = acc },
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = if (sel) soft else TijoriColors.Surface,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                                    Text(acc, fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) col else TijoriColors.TextDim)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                        OutlinedButton(
+                                            onClick = { vm.openQuickLogFromAi(d.copy(account = chosenAcc)) },
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.weight(0.8f).height(46.dp)
+                                        ) {
+                                            Text("Edit", color = TijoriColors.Text)
+                                        }
+                                        Button(
+                                            onClick = { vm.logAiParsedEntries(listOf(d), chosenAcc) },
+                                            shape = RoundedCornerShape(999.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Accent, contentColor = TijoriColors.Text),
+                                            modifier = Modifier.weight(1.4f).height(46.dp)
+                                        ) {
+                                            Text("Log ${fmtRs(d.amount)}", fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // B) Multiple Parsed Transactions -> Editable Multi-Review + Log All!
+                        r.type == "multi" && r.entries.isNotEmpty() -> {
+                            val multiItems = remember(r) { mutableStateListOf<AiParsedEntry>().apply { addAll(r.entries) } }
+                            var chosenAcc by remember(r) {
+                                mutableStateOf(if (r.entries.firstOrNull()?.account == "Credit Card") "Credit Card" else "Bank")
+                            }
+                            val liveTotal = multiItems.sumOf { it.amount }
+
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = TijoriColors.Bg,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(r.message.ifBlank { "Review ${multiItems.size} items" }, fontSize = 13.sp, color = TijoriColors.Text)
+
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        listOf("Bank", "Credit Card").forEach { acc ->
+                                            val sel = chosenAcc == acc
+                                            val col = if (acc == "Credit Card") TijoriColors.Due else TijoriColors.Accent
+                                            val soft = if (acc == "Credit Card") TijoriColors.DueSoft else TijoriColors.AccentSoft
+                                            Surface(
+                                                onClick = { chosenAcc = acc },
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = if (sel) soft else TijoriColors.Surface,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                                    Text(acc, fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) col else TijoriColors.TextDim)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    multiItems.forEachIndexed { idx, item ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            OutlinedTextField(
+                                                value = item.note,
+                                                onValueChange = { v -> multiItems[idx] = item.copy(note = v) },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(1.4f)
+                                            )
+                                            OutlinedTextField(
+                                                value = formatCleanNum(item.amount),
+                                                onValueChange = { v -> multiItems[idx] = item.copy(amount = v.toDoubleOrNull() ?: 0.0) },
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(0.75f)
+                                            )
+                                            if (multiItems.size > 1) {
+                                                IconButton(onClick = { multiItems.removeAt(idx) }, modifier = Modifier.size(28.dp)) {
+                                                    Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("${multiItems.size} items · $chosenAcc", fontSize = 12.sp, color = TijoriColors.TextDim)
+                                        Text(fmtRs(liveTotal), style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Text)
+                                    }
+
+                                    Button(
+                                        onClick = { vm.logAiParsedEntries(multiItems.toList(), chosenAcc) },
+                                        enabled = multiItems.any { it.amount > 0.0 },
+                                        shape = RoundedCornerShape(999.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Accent, contentColor = TijoriColors.Text),
+                                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                                    ) {
+                                        Text("Log ${multiItems.size} items", fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+
+                        // C) Delete Last Action -> Confirm Button
+                        r.type == "action" && r.action == "delete_last" && r.targetId.isNotBlank() -> {
+                            val target = allEntries.find { it.id == r.targetId }
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = TijoriColors.Bg,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(r.message.ifBlank { "Delete this entry?" }, fontSize = 13.5.sp, color = TijoriColors.Text)
+                                    if (target != null) {
+                                        Text(
+                                            "${target.note.ifBlank { target.category }} · ${fmtRs(target.amount)} (${target.date})",
+                                            fontSize = 12.5.sp,
+                                            color = TijoriColors.TextDim
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            vm.deleteEntry(r.targetId)
+                                            vm.clearAiResult()
+                                            vm.closeAiChat()
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Due, contentColor = TijoriColors.Text),
+                                        modifier = Modifier.fillMaxWidth().height(46.dp)
+                                    ) {
+                                        Text("Confirm delete", fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+
+                        // D) Clarify -> Question + One-Tap Suggestion Chips
+                        r.type == "clarify" -> {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = TijoriColors.Bg,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (r.message.isNotBlank()) Text(r.message, fontSize = 13.5.sp, color = TijoriColors.Text)
+                                    if (r.question.isNotBlank()) Text(r.question, fontSize = 13.sp, color = TijoriColors.TextDim)
+                                    if (r.suggestions.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            r.suggestions.forEach { sug ->
+                                                Surface(
+                                                    onClick = { vm.sendAiCommand(sug) },
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = TijoriColors.AccentSoft
+                                                ) {
+                                                    Text(sug, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Accent, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // E) Standard Chat Answer
+                        else -> {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = TijoriColors.Bg,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(r.message.ifBlank { r.question }, fontSize = 13.5.sp, lineHeight = 20.sp, color = TijoriColors.Text)
+                                    if (r.model.isNotBlank()) {
+                                        Text("via ${r.model}", fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

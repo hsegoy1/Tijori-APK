@@ -344,13 +344,15 @@ class TijoriRepository(private val appContext: Context) {
         }
     }
 
-    suspend fun askAiChat(question: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun runAiCommand(text: String): Result<AiChatActionResult> = withContext(Dispatchers.IO) {
         try {
-            Result.success(AiClient.askAiQuestion(question, _entries.value, _rentLedger.value))
+            Result.success(AiClient.handleAiCommand(text, _entries.value, _rentLedger.value))
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
+
+    fun clearAiChat() = AiClient.clearChatHistory()
 
     fun getPrivacyHidden(): Boolean = db.getKv("privacy_hidden") == "1"
     fun setPrivacyHidden(hidden: Boolean) = db.putKv("privacy_hidden", if (hidden) "1" else "0")

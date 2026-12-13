@@ -9,13 +9,25 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -159,11 +171,23 @@ private fun TijoriRootScaffold(
     val showSpendDetail by vm.showSpendDetail.collectAsState()
     val showQuickLog by vm.showQuickLogSheet.collectAsState()
     val editingEntry by vm.editingEntry.collectAsState()
+    val prefillEntry by vm.prefillEntry.collectAsState()
     val showPayCc by vm.showPayCcSheet.collectAsState()
     val showReconcile by vm.showReconcileSheet.collectAsState()
     val showAiChat by vm.showAiChatSheet.collectAsState()
     val reviewingReceipt by vm.reviewingReceipt.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
+
+    // Hardware / gesture Back button navigation:
+    // Any open sheet/dialog intercepts Back first automatically.
+    // On Insights / Rent / Ledger -> returns smoothly to Home instead of exiting.
+    // Inside Spend Detail -> closes detail back to Home.
+    BackHandler(enabled = !showSpendDetail && tab != AppTab.Home) {
+        vm.selectTab(AppTab.Home)
+    }
+    BackHandler(enabled = showSpendDetail) {
+        vm.closeSpendDetail()
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(toastMsg) {
@@ -186,7 +210,17 @@ private fun TijoriRootScaffold(
             }
         },
         floatingActionButton = {
-            if (!showSpendDetail) {
+            AnimatedVisibility(
+                visible = !showSpendDetail,
+                enter = scaleIn(
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    ),
+                    initialScale = 0.78f
+                ) + fadeIn(tween(180)),
+                exit = scaleOut(tween(150), targetScale = 0.78f) + fadeOut(tween(130))
+            ) {
                 FloatingActionButton(
                     onClick = { vm.openQuickLog() },
                     shape = CircleShape,
@@ -237,19 +271,49 @@ private fun TijoriRootScaffold(
                 .background(TijoriColors.Bg)
                 .padding(innerPadding)
         ) {
-            if (showSpendDetail) {
-                SpendDetailScreen(vm)
-            } else {
-                Crossfade(
-                    targetState = tab,
-                    animationSpec = tween(durationMillis = 150),
-                    label = "tabFade"
-                ) { activeTab ->
-                    when (activeTab) {
-                        AppTab.Home -> HomeScreen(vm, onSnapBillClick = onSnapBillClick)
-                        AppTab.Ledger -> LedgerScreen(vm)
-                        AppTab.RentPeople -> RentPeopleScreen(vm)
-                        AppTab.Insights -> InsightsScreen(vm)
+            AnimatedContent(
+                targetState = showSpendDetail,
+                transitionSpec = {
+                    if (targetState) {
+                        (slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { it / 4 } +
+                            fadeIn(tween(240)))
+                            .togetherWith(
+                                slideOutHorizontally(tween(250, easing = FastOutSlowInEasing)) { -it / 6 } +
+                                    fadeOut(tween(180))
+                            )
+                    } else {
+                        (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 6 } +
+                            fadeIn(tween(220)))
+                            .togetherWith(
+                                slideOutHorizontally(tween(250, easing = FastOutSlowInEasing)) { it / 4 } +
+                                    fadeOut(tween(180))
+                            )
+                    }
+                },
+                label = "detailTransition"
+            ) { inDetail ->
+                if (inDetail) {
+                    SpendDetailScreen(vm)
+                } else {
+                    AnimatedContent(
+                        targetState = tab,
+                        transitionSpec = {
+                            val dir = if (targetState.ordinal >= initialState.ordinal) 1 else -1
+                            (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { dir * (it / 10) } +
+                                fadeIn(tween(220)))
+                                .togetherWith(
+                                    slideOutHorizontally(tween(200, easing = FastOutSlowInEasing)) { -dir * (it / 12) } +
+                                        fadeOut(tween(150))
+                                )
+                        },
+                        label = "tabTransition"
+                    ) { activeTab ->
+                        when (activeTab) {
+                            AppTab.Home -> HomeScreen(vm, onSnapBillClick = onSnapBillClick)
+                            AppTab.Ledger -> LedgerScreen(vm)
+                            AppTab.RentPeople -> RentPeopleScreen(vm)
+                            AppTab.Insights -> InsightsScreen(vm)
+                        }
                     }
                 }
             }
@@ -260,6 +324,7 @@ private fun TijoriRootScaffold(
         QuickEntrySheet(
             vm = vm,
             editing = editingEntry,
+            prefill = prefillEntry,
             onSnapBillClick = onSnapBillClick,
             onPickGalleryClick = onPickGalleryClick
         )

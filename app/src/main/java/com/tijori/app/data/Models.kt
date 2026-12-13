@@ -171,6 +171,30 @@ data class BalancesSummary(
     val prevMonthSameDaySpend: Double = 0.0
 )
 
+
+data class AiParsedEntry(
+    val type: String = "expense", // expense, income, collect, lending
+    val amount: Double = 0.0,
+    val account: String = "Bank",
+    val category: String = "Miscellaneous",
+    val subcategory: String = "Uncategorized",
+    val date: String = todayIso(),
+    val note: String = "",
+    val person: String = ""
+)
+
+data class AiChatActionResult(
+    val type: String = "chat", // complete, multi, clarify, action, chat
+    val message: String = "",
+    val question: String = "",
+    val suggestions: List<String> = emptyList(),
+    val data: AiParsedEntry? = null,
+    val entries: List<AiParsedEntry> = emptyList(),
+    val action: String = "",
+    val targetId: String = "",
+    val model: String = ""
+)
+
 object TijoriCategories {
     val EXPENSE: Map<String, List<String>> = linkedMapOf(
         "Food & Dining" to listOf("Eating Out", "Tea & Coffee", "Khaja & Snacks", "Treats for Others", "Online Food Orders"),

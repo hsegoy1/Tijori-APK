@@ -36,6 +36,8 @@ object AiClient {
     private const val OR_URL = "https://openrouter.ai/api/v1/chat/completions"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val gson = Gson()
+    private val chatHistory = mutableListOf<Pair<String, String>>()
+    fun clearChatHistory() { chatHistory.clear() }
 
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -334,36 +336,140 @@ object AiClient {
         throw RuntimeException(lastErr)
     }
 
-    fun askAiQuestion(question: String, entries: List<Entry>, rentLedger: RentLedger?): String {
+    fun handleAiCommand(
+        text: String,
+        entries: List<Entry>,
+        rentLedger: RentLedger?
+    ): AiChatActionResult {
+        val today = todayIso()
         val summary = FinanceEngine.computeSummary(entries)
-        val people = FinanceEngine.computePeopleSummaries(entries).filter { kotlin.math.abs(it.balance) > 0.5 }
-            .map { "${it.name}: Rs.${it.balance.toInt()}" }
+        val people = FinanceEngine.computePeopleSummaries(entries)
+            .filter { kotlin.math.abs(it.balance) > 0.5 }
+            .map { mapOf("person" to it.name, "balance" to it.balance.toInt()) }
         val rentRem = rentLedger?.let { NepaliCalendar.rentRemainingMonths(it, entries) }.orEmpty()
         val rentTill = rentLedger?.let { NepaliCalendar.rentPaidTill(it, entries)?.let { k -> NepaliCalendar.absToLabel(k) } } ?: "unknown"
-        val recent = FinanceEngine.dedupeSplitGroups(entries).take(15)
-            .map { "${it.date} ${it.type} Rs.${it.amount.toInt()} ${it.category} (${it.note})" }
+        val deduped = FinanceEngine.dedupeSplitGroups(entries)
+        val curYm = today.take(7)
+        val catSpend = deduped
+            .filter { (it.type == "expense" || it.type == "split") && it.date.startsWith(curYm) }
+            .groupBy { it.category }
+            .mapValues { (_, list) -> list.sumOf { it.amount }.toInt() }
+            .entries.sortedByDescending { it.value }.take(6)
+            .map { mapOf("category" to it.key, "amount" to it.value) }
 
-        val prompt = """
-            You are Tijori AI in Kathmandu, Nepal. Answer briefly (2-4 sentences max) with exact Rs. numbers from this real data:
-            Bank: Rs.${summary.bank.toInt()} | CC Due: Rs.${summary.ccDue.toInt()} | True Liquid: Rs.${summary.trueLiquid.toInt()}
-            This Month Spend: Rs.${summary.monthSpend.toInt()} | Rent Paid Till: $rentTill | Rent Due Months: ${rentRem.size}
-            People Owed: ${people.joinToString(", ").ifBlank { "All settled" }}
-            Recent: ${recent.joinToString(" ; ")}
+        val recent = deduped
+            .sortedWith(compareByDescending<Entry> { it.date }.thenByDescending { it.id.toLongOrNull() ?: 0L })
+            .take(12)
+            .map { mapOf("id" to it.id, "date" to it.date, "type" to it.type, "amount" to it.amount.toInt(), "category" to it.category, "note" to it.note, "person" to it.person) }
 
-            User question: "$question"
+        val ctx = mapOf(
+            "today" to today,
+            "bankBalance" to summary.bank.toInt(),
+            "ccDue" to summary.ccDue.toInt(),
+            "trueLiquid" to summary.trueLiquid.toInt(),
+            "monthSpendSoFar" to summary.monthSpend.toInt(),
+            "monthIncomeSoFar" to summary.monthIncome.toInt(),
+            "topCategoriesThisMonth" to catSpend,
+            "peopleBalances" to people,
+            "rentPaidTill" to rentTill,
+            "rentRemainingMonths" to rentRem.size,
+            "rentRemainingRs" to rentRem.sumOf { it.remaining }.toInt(),
+            "recentTransactions" to recent
+        )
+
+        val historyText = chatHistory.takeLast(8).joinToString("\n") { (role, msg) ->
+            if (role == "user") "User: $msg" else "AI: $msg"
+        }.ifBlank { "(No prior conversation)" }
+
+        val systemPrompt = """
+            You are Tijori AI — a sharp, friendly financial assistant for someone in Kathmandu, Nepal. Warm casual Nepali-English tone ("bhai", plain language). You have access to ALL their real financial data below — use exact Rs. numbers, never guess.
+
+            === REAL DATA ===
+            ${gson.toJson(ctx)}
+
+            === CATEGORIES ===
+            EXPENSE: Food & Dining, Groceries, Transport, Housing & Utilities, Health & Fitness, Home & Kitchen, Family & Social, Personal Care, Shopping, Finance & Fees, Miscellaneous
+            INCOME: Salary, Gift Received, Found / Refund, Loan Repayment Received, Other Income
+            ACCOUNTS: Bank (default), Credit Card (ONLY these two accounts exist)
+
+            === RENT RULES ===
+            Rent notes follow the pattern "Rent — MonthName YYYY" e.g. "Rent — Poush 2083". If asked to log rent, produce a "complete" entry with category "Housing & Utilities", subcategory "Rent", and note "Rent — MonthName Year".
+
+            === RESPOND WITH ONLY ONE VALID JSON OBJECT (no markdown, no backticks) ===
+            A) Log ONE transaction: {"type":"complete","message":"friendly confirm","data":{"type":"expense|income|collect|lending","amount":number,"account":"Bank|Credit Card","category":"...","subcategory":"...","date":"YYYY-MM-DD","note":"...","person":"only for lending/collect"}}
+            B) Need info: {"type":"clarify","message":"friendly","question":"ONE short question","suggestions":["opt1","opt2"]}
+            C) Multiple transactions: {"type":"multi","message":"summary","entries":[{"type":"expense","amount":50,"date":"$today","note":"...","category":"...","subcategory":"...","account":"Bank"}]}
+            D) Question/analysis: {"type":"chat","message":"answer using exact REAL DATA numbers, concise and specific"}
+            E) Delete request: {"type":"action","action":"delete_last","targetId":"id from recentTransactions","message":"confirm what will be deleted"}
+
+            RULES: default account=Bank unless user says "card"/"credit card"/"cc"; default date=$today; "spent/bought/paid/ate/had"->expense; "got back/collected/received from [person]"->collect; "lent/gave [person]"->lending; "salary/bonus/received"->income; if user mentions 2+ items with prices (e.g. "200 tea and 350 momo"), use "multi".
         """.trimIndent()
 
+        val userPrompt = "=== HISTORY ===\n$historyText\n\n=== CURRENT MESSAGE ===\n\"$text\"\n\nRespond ONLY with the JSON object."
+
+        chatHistory.add("user" to text)
+        var lastErr = "AI is offline or busy — try again in a minute"
         for ((provider, model) in ANALYSIS_CHAIN) {
             try {
                 val raw = if (provider == "gemini") {
-                    callGemini(model, null, prompt, null, expectJson = false)
+                    callGemini(model, systemPrompt, userPrompt, null, expectJson = true)
                 } else {
-                    callOpenRouter(model, null, prompt, null, expectJson = false)
+                    callOpenRouter(model, systemPrompt, userPrompt, null, expectJson = true)
+                } ?: continue
+                val obj = parseJsonObject(raw) ?: continue
+                val modelLabel = model.substringAfterLast("/").removeSuffix(":free")
+                val rType = obj.get("type")?.asString?.trim().orEmpty().ifBlank { "chat" }
+                val message = obj.get("message")?.asString?.trim().orEmpty()
+                val question = obj.get("question")?.asString?.trim().orEmpty()
+                val suggestions = obj.getAsJsonArray("suggestions")?.mapNotNull {
+                    try { it.asString } catch (ignored: Exception) { null }
+                }.orEmpty()
+
+                fun parseOne(o: JsonObject): AiParsedEntry {
+                    val t = o.get("type")?.asString?.trim().orEmpty().ifBlank { "expense" }
+                    val amt = o.get("amount")?.asDouble ?: 0.0
+                    val accRaw = o.get("account")?.asString?.trim().orEmpty()
+                    val acc = if (accRaw.equals("Credit Card", ignoreCase = true) || accRaw.equals("CC", ignoreCase = true)) "Credit Card" else "Bank"
+                    val catMap = if (t == "income") TijoriCategories.INCOME else TijoriCategories.EXPENSE
+                    val rawCat = o.get("category")?.asString?.trim().orEmpty()
+                    val cat = if (catMap.containsKey(rawCat)) rawCat else catMap.keys.first()
+                    val rawSub = o.get("subcategory")?.asString?.trim().orEmpty()
+                    val sub = if (rawSub.isNotBlank() && (catMap[cat]?.contains(rawSub) == true)) rawSub else (catMap[cat]?.firstOrNull() ?: "Uncategorized")
+                    val d = o.get("date")?.asString?.trim()?.takeIf { it.length == 10 } ?: today
+                    val n = o.get("note")?.asString?.trim().orEmpty()
+                    val p = o.get("person")?.asString?.trim().orEmpty()
+                    return AiParsedEntry(t, amt, acc, cat, sub, d, n, p)
                 }
-                if (!raw.isNullOrBlank()) return raw.trim()
-            } catch (ignored: Exception) {}
+
+                val dataObj = obj.getAsJsonObject("data")?.let { parseOne(it) }
+                val multiList = obj.getAsJsonArray("entries")?.mapNotNull { el ->
+                    try { parseOne(el.asJsonObject).takeIf { it.amount > 0.0 } } catch (ignored: Exception) { null }
+                }.orEmpty()
+
+                val actionName = obj.get("action")?.asString?.trim().orEmpty()
+                val targetId = obj.get("targetId")?.asString?.trim().orEmpty()
+
+                chatHistory.add("ai" to message.ifBlank { question })
+                if (chatHistory.size > 16) {
+                    repeat(chatHistory.size - 16) { chatHistory.removeAt(0) }
+                }
+
+                return AiChatActionResult(
+                    type = rType,
+                    message = message,
+                    question = question,
+                    suggestions = suggestions,
+                    data = dataObj,
+                    entries = multiList,
+                    action = actionName,
+                    targetId = targetId,
+                    model = modelLabel
+                )
+            } catch (e: Exception) {
+                lastErr = e.message ?: "AI error"
+            }
         }
-        throw RuntimeException("AI is offline or busy — try again in a minute")
+        throw RuntimeException(lastErr)
     }
 
     private fun callGemini(

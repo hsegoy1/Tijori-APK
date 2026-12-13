@@ -3,7 +3,9 @@ package com.tijori.app.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.tijori.app.data.AiChatActionResult
 import com.tijori.app.data.AiInsightDoc
+import com.tijori.app.data.AiParsedEntry
 import com.tijori.app.data.Entry
 import com.tijori.app.data.NepaliCalendar
 import com.tijori.app.data.QueuedReceipt
@@ -65,8 +67,11 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     private val _isRegeneratingInsight = MutableStateFlow(false)
     val isRegeneratingInsight: StateFlow<Boolean> = _isRegeneratingInsight.asStateFlow()
 
-    private val _aiChatAnswer = MutableStateFlow<String?>(null)
-    val aiChatAnswer: StateFlow<String?> = _aiChatAnswer.asStateFlow()
+    private val _aiChatResult = MutableStateFlow<AiChatActionResult?>(null)
+    val aiChatResult: StateFlow<AiChatActionResult?> = _aiChatResult.asStateFlow()
+
+    private val _prefillEntry = MutableStateFlow<Entry?>(null)
+    val prefillEntry: StateFlow<Entry?> = _prefillEntry.asStateFlow()
 
     private val _aiChatLoading = MutableStateFlow(false)
     val aiChatLoading: StateFlow<Boolean> = _aiChatLoading.asStateFlow()
@@ -101,13 +106,32 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openQuickLog(edit: Entry? = null) {
+        _prefillEntry.value = null
         _editingEntry.value = edit
+        _showQuickLogSheet.value = true
+    }
+
+    fun openQuickLogFromAi(parsed: AiParsedEntry) {
+        _showAiChatSheet.value = false
+        _editingEntry.value = null
+        _prefillEntry.value = Entry(
+            id = "",
+            date = parsed.date,
+            type = parsed.type,
+            amount = parsed.amount,
+            category = parsed.category,
+            subcategory = parsed.subcategory,
+            account = parsed.account,
+            person = parsed.person,
+            note = parsed.note
+        )
         _showQuickLogSheet.value = true
     }
 
     fun closeQuickLog() {
         _showQuickLogSheet.value = false
         _editingEntry.value = null
+        _prefillEntry.value = null
     }
 
     fun openPayCc() { _showPayCcSheet.value = true }
@@ -268,14 +292,47 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun askAi(question: String) {
-        if (question.isBlank() || _aiChatLoading.value) return
+    fun clearAiResult() {
+        _aiChatResult.value = null
+    }
+
+    fun sendAiCommand(text: String) {
+        if (text.isBlank() || _aiChatLoading.value) return
         viewModelScope.launch {
             _aiChatLoading.value = true
-            val res = repo.askAiChat(question)
+            val res = repo.runAiCommand(text.trim())
             _aiChatLoading.value = false
-            res.onSuccess { _aiChatAnswer.value = it }
-            res.onFailure { _aiChatAnswer.value = it.message ?: "Offline — AI needs internet" }
+            res.onSuccess { _aiChatResult.value = it }
+            res.onFailure { err ->
+                _aiChatResult.value = AiChatActionResult(
+                    type = "chat",
+                    message = err.message ?: "Offline — AI needs internet"
+                )
+            }
         }
+    }
+
+    fun logAiParsedEntries(list: List<AiParsedEntry>, accountOverride: String) {
+        val valid = list.filter { it.amount > 0.0 }
+        if (valid.isEmpty()) return
+        val baseId = System.currentTimeMillis()
+        val mapped = valid.mapIndexed { idx, p ->
+            Entry(
+                id = (baseId + idx).toString(),
+                date = p.date.takeIf { it.length == 10 } ?: todayIso(),
+                type = p.type,
+                amount = p.amount,
+                category = p.category,
+                subcategory = p.subcategory,
+                account = if (accountOverride == "Credit Card") "Credit Card" else "Bank",
+                person = p.person,
+                note = p.note.ifBlank { p.category },
+                syncStatus = "PENDING"
+            )
+        }
+        repo.addEntriesOfflineFirst(mapped)
+        _aiChatResult.value = null
+        closeAiChat()
+        showMessage(if (mapped.size == 1) "Logged ${com.tijori.app.data.fmtRs(mapped.first().amount)}" else "Logged ${mapped.size} items")
     }
 }

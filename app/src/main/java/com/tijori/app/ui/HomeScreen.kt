@@ -2,9 +2,16 @@
 
 package com.tijori.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -61,18 +68,26 @@ fun HomeScreen(
     val queuedReceipts = remember(receipts) { receipts.filter { it.status == "PENDING" || it.status == "SCANNING" } }
     val failedReceipts = remember(receipts) { receipts.filter { it.status == "FAILED" } }
 
-    val animatedHero = remember { Animatable(0f) }
-    LaunchedEffect(summary.trueLiquid) {
-        animatedHero.animateTo(
-            targetValue = summary.trueLiquid.toFloat(),
-            animationSpec = tween(durationMillis = 500, easing = FastOutSlowInEasing)
-        )
-    }
-
     val now = LocalDate.now()
     val daysInMonth = now.lengthOfMonth()
     val dayFraction = (now.dayOfMonth.toFloat() / daysInMonth.toFloat()).coerceIn(0.05f, 1f)
     val recentSpark = remember(entries) { FinanceEngine.buildChartSeries(entries, "W") }
+
+    // Smooth hero number count-up & ring arc sweep
+    val animatedHero = remember { Animatable(0f) }
+    val animatedSweep = remember { Animatable(0f) }
+    LaunchedEffect(summary.trueLiquid) {
+        animatedHero.animateTo(
+            targetValue = summary.trueLiquid.toFloat(),
+            animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing)
+        )
+    }
+    LaunchedEffect(dayFraction) {
+        animatedSweep.animateTo(
+            targetValue = dayFraction,
+            animationSpec = tween(durationMillis = 700, easing = FastOutSlowInEasing)
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -81,6 +96,7 @@ fun HomeScreen(
             .padding(horizontal = TijoriDimens.ScreenPad, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(TijoriDimens.CardGap)
     ) {
+        // 1. Top Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -103,7 +119,7 @@ fun HomeScreen(
                     color = TijoriColors.Accent
                 )
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Surface(
                     onClick = { vm.syncNow(silent = false) },
                     shape = RoundedCornerShape(999.dp),
@@ -114,17 +130,20 @@ fun HomeScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        val dotColor by animateColorAsState(
+                            targetValue = when {
+                                isSyncing -> TijoriColors.TextDim
+                                pendingSync > 0 -> TijoriColors.Due
+                                else -> TijoriColors.Accent
+                            },
+                            animationSpec = tween(250),
+                            label = "syncDot"
+                        )
                         Box(
                             modifier = Modifier
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isSyncing -> TijoriColors.TextDim
-                                        pendingSync > 0 -> TijoriColors.Due
-                                        else -> TijoriColors.Accent
-                                    }
-                                )
+                                .background(dotColor)
                         )
                         Text(
                             text = when {
@@ -140,8 +159,8 @@ fun HomeScreen(
                 IconButton(onClick = { vm.openAiChat() }) {
                     Icon(
                         imageVector = Icons.Rounded.AutoAwesome,
-                        contentDescription = "Ask Tijori AI",
-                        tint = TijoriColors.TextDim,
+                        contentDescription = "AI Log & Chat",
+                        tint = TijoriColors.Accent,
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -156,75 +175,88 @@ fun HomeScreen(
             }
         }
 
-        if (readyReceipts.isNotEmpty()) {
-            val first = readyReceipts.first()
-            Surface(
-                onClick = { vm.openReceiptReview(first) },
-                shape = RoundedCornerShape(18.dp),
-                color = TijoriColors.Surface,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(TijoriColors.Accent))
-                    Icon(Icons.Rounded.ReceiptLong, contentDescription = null, tint = TijoriColors.Accent, modifier = Modifier.size(18.dp))
-                    Text(
-                        text = "${readyReceipts.size} scanned receipt${if (readyReceipts.size > 1) "s" else ""} ready to review",
-                        color = TijoriColors.Text,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = TijoriColors.TextDim)
+        // 2. Animated Receipt Status Banner
+        val hasBanner = readyReceipts.isNotEmpty() || queuedReceipts.isNotEmpty() || failedReceipts.isNotEmpty()
+        AnimatedVisibility(
+            visible = hasBanner,
+            enter = expandVertically(tween(260, easing = FastOutSlowInEasing)) + fadeIn(tween(220)),
+            exit = shrinkVertically(tween(220)) + fadeOut(tween(180))
+        ) {
+            when {
+                readyReceipts.isNotEmpty() -> {
+                    val first = readyReceipts.first()
+                    Surface(
+                        onClick = { vm.openReceiptReview(first) },
+                        shape = RoundedCornerShape(18.dp),
+                        color = TijoriColors.Surface,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(TijoriColors.Accent))
+                            Icon(Icons.Rounded.ReceiptLong, contentDescription = null, tint = TijoriColors.Accent, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "${readyReceipts.size} scanned receipt${if (readyReceipts.size > 1) "s" else ""} ready to review",
+                                color = TijoriColors.Text,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = TijoriColors.TextDim)
+                        }
+                    }
                 }
-            }
-        } else if (queuedReceipts.isNotEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = TijoriColors.Surface,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
-                    Text(
-                        text = "${queuedReceipts.size} receipt queued offline — will scan automatically when online",
-                        color = TijoriColors.TextDim,
-                        fontSize = 12.5.sp,
-                        modifier = Modifier.weight(1f)
-                    )
+                queuedReceipts.isNotEmpty() -> {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = TijoriColors.Surface,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "${queuedReceipts.size} receipt queued offline — scans automatically when online",
+                                color = TijoriColors.TextDim,
+                                fontSize = 12.5.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
                 }
-            }
-        } else if (failedReceipts.isNotEmpty()) {
-            val f = failedReceipts.first()
-            Surface(
-                onClick = { vm.retryReceipt(f.id) },
-                shape = RoundedCornerShape(18.dp),
-                color = TijoriColors.Surface,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = TijoriColors.Due, modifier = Modifier.size(18.dp))
-                    Text(
-                        text = "Receipt scan failed — tap to retry",
-                        color = TijoriColors.Text,
-                        fontSize = 13.sp,
-                        modifier = Modifier.weight(1f)
-                    )
+                failedReceipts.isNotEmpty() -> {
+                    val f = failedReceipts.first()
+                    Surface(
+                        onClick = { vm.retryReceipt(f.id) },
+                        shape = RoundedCornerShape(18.dp),
+                        color = TijoriColors.Surface,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = TijoriColors.Due, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "Receipt scan failed — tap to retry",
+                                color = TijoriColors.Text,
+                                fontSize = 13.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
                 }
             }
         }
 
+        // 3. Google Health Style Hero Ring Card + Quick Action Pills (AI Log · Snap bill · Adjust)
         Surface(
             onClick = { vm.openSpendDetail() },
             shape = RoundedCornerShape(TijoriDimens.CardRadius),
@@ -234,14 +266,18 @@ fun HomeScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 24.dp, horizontal = 20.dp),
+                    .padding(vertical = 22.dp, horizontal = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Box(
-                    modifier = Modifier.size(210.dp),
+                    modifier = Modifier.size(204.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    val heroColor = if (summary.trueLiquid < 0) TijoriColors.Due else TijoriColors.Accent
+                    val heroColor by animateColorAsState(
+                        targetValue = if (summary.trueLiquid < 0) TijoriColors.Due else TijoriColors.Accent,
+                        animationSpec = tween(300),
+                        label = "heroColor"
+                    )
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val strokeW = 10.dp.toPx()
                         val inset = strokeW / 2f
@@ -258,7 +294,7 @@ fun HomeScreen(
                         drawArc(
                             color = heroColor,
                             startAngle = 140f,
-                            sweepAngle = 260f * dayFraction,
+                            sweepAngle = 260f * animatedSweep.value,
                             useCenter = false,
                             topLeft = Offset(inset, inset),
                             size = arcSize,
@@ -275,11 +311,11 @@ fun HomeScreen(
                         Text(
                             text = fmtRs(animatedHero.value.toDouble(), masked = hidden),
                             style = TabularNumStyle.copy(
-                                fontSize = 32.sp,
+                                fontSize = 31.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = (-0.8).sp
                             ),
-                            color = if (summary.trueLiquid < 0) TijoriColors.Due else TijoriColors.Accent,
+                            color = heroColor,
                             maxLines = 1,
                             softWrap = false
                         )
@@ -295,22 +331,36 @@ fun HomeScreen(
                         )
                     }
                 }
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(8.dp))
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Surface(
+                        onClick = { vm.openAiChat() },
+                        shape = RoundedCornerShape(999.dp),
+                        color = TijoriColors.AccentSoft
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = TijoriColors.Accent, modifier = Modifier.size(15.dp))
+                            Text("AI log", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Accent)
+                        }
+                    }
                     Surface(
                         onClick = onSnapBillClick,
                         shape = RoundedCornerShape(999.dp),
                         color = TijoriColors.SurfaceAlt
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            Icon(Icons.Rounded.PhotoCamera, contentDescription = null, tint = TijoriColors.Accent, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Rounded.PhotoCamera, contentDescription = null, tint = TijoriColors.Text, modifier = Modifier.size(15.dp))
                             Text("Snap bill", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
                         }
                     }
@@ -320,11 +370,11 @@ fun HomeScreen(
                         color = TijoriColors.SurfaceAlt
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            Icon(Icons.Rounded.Tune, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Rounded.Tune, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
                             Text("Adjust", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
                         }
                     }
@@ -332,6 +382,7 @@ fun HomeScreen(
             }
         }
 
+        // 4. 2x2 Google Health Tonal Metric Grid
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(TijoriDimens.CardGap)
@@ -387,11 +438,16 @@ fun HomeScreen(
                         verticalAlignment = Alignment.Bottom
                     ) {
                         recentSpark.forEachIndexed { idx, pt ->
-                            val frac = (pt.amount / maxSpark).toFloat().coerceIn(0.15f, 1f)
+                            val targetFrac = (pt.amount / maxSpark).toFloat().coerceIn(0.15f, 1f)
+                            val animFrac by animateFloatAsState(
+                                targetValue = targetFrac,
+                                animationSpec = tween(450 + idx * 35, easing = FastOutSlowInEasing),
+                                label = "spark$idx"
+                            )
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .fillMaxHeight(frac)
+                                    .fillMaxHeight(animFrac)
                                     .clip(RoundedCornerShape(3.dp))
                                     .background(if (idx == recentSpark.lastIndex) TijoriColors.Accent else TijoriColors.ChartBarMuted)
                             )
@@ -422,6 +478,7 @@ fun HomeScreen(
             )
         }
 
+        // 5. People Owed Summary Row
         Surface(
             onClick = { vm.openPeopleTab() },
             shape = RoundedCornerShape(TijoriDimens.CardRadius),
@@ -496,6 +553,7 @@ private fun MetricTile(
     }
 }
 
+/* ── Google Health Style Scrubbable Spend Detail Screen (Animated Bars + Smooth Scrubbing) ── */
 @Composable
 fun SpendDetailScreen(vm: TijoriViewModel) {
     val entries by vm.entries.collectAsState()
@@ -506,8 +564,20 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
     var selectedIdx by remember(range, bars.size) { mutableIntStateOf((bars.lastIndex).coerceAtLeast(0)) }
     val haptic = LocalHapticFeedback.current
 
+    // Smooth grow-in animation whenever range changes
+    val chartGrow = remember { Animatable(0f) }
+    LaunchedEffect(range, bars.size) {
+        chartGrow.snapTo(0f)
+        chartGrow.animateTo(1f, animationSpec = tween(480, easing = FastOutSlowInEasing))
+    }
+
     val totalInRange = bars.sumOf { it.amount }
     val activeBar = bars.getOrNull(selectedIdx)
+    val animatedActiveAmt by animateFloatAsState(
+        targetValue = (activeBar?.amount ?: totalInRange).toFloat(),
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "scrubAmt"
+    )
 
     Column(
         modifier = Modifier
@@ -531,11 +601,21 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
             Row(modifier = Modifier.padding(4.dp)) {
                 listOf("W", "M", "6M").forEach { opt ->
                     val active = opt == range
+                    val pillBg by animateColorAsState(
+                        targetValue = if (active) TijoriColors.SurfaceAlt else TijoriColors.Surface,
+                        animationSpec = tween(200),
+                        label = "rangeBg$opt"
+                    )
+                    val txtColor by animateColorAsState(
+                        targetValue = if (active) TijoriColors.Accent else TijoriColors.TextDim,
+                        animationSpec = tween(200),
+                        label = "rangeTxt$opt"
+                    )
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(if (active) TijoriColors.SurfaceAlt else TijoriColors.Surface)
+                            .background(pillBg)
                             .clickable { range = opt }
                             .padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center
@@ -544,7 +624,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                             text = opt,
                             fontSize = 13.sp,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (active) TijoriColors.Accent else TijoriColors.TextDim
+                            color = txtColor
                         )
                     }
                 }
@@ -564,7 +644,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = fmtRs(activeBar?.amount ?: totalInRange, masked = hidden),
+                    text = fmtRs(animatedActiveAmt.toDouble(), masked = hidden),
                     style = TabularNumStyle.copy(fontSize = 30.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.6).sp),
                     color = TijoriColors.Text
                 )
@@ -576,6 +656,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                 Spacer(Modifier.height(18.dp))
 
                 val maxVal = max(1.0, bars.maxOfOrNull { it.amount } ?: 1.0)
+                val grow = chartGrow.value
                 Canvas(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -616,7 +697,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                     val usableH = h - topPad
 
                     bars.forEachIndexed { idx, pt ->
-                        val frac = (pt.amount / maxVal).toFloat().coerceIn(0f, 1f)
+                        val frac = (pt.amount / maxVal).toFloat().coerceIn(0f, 1f) * grow
                         val bh = max(4.dp.toPx(), usableH * frac)
                         val left = idx * slotW + (slotW - barW) / 2f
                         val top = h - bh
@@ -660,7 +741,12 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                     Text("No spending recorded in this range.", fontSize = 13.sp, color = TijoriColors.TextDim)
                 } else {
                     cats.take(6).forEach { (cat, amt) ->
-                        val frac = (amt / catTotal).toFloat().coerceIn(0.04f, 1f)
+                        val targetFrac = (amt / catTotal).toFloat().coerceIn(0.04f, 1f)
+                        val animFrac by animateFloatAsState(
+                            targetValue = targetFrac * chartGrow.value,
+                            animationSpec = tween(420, easing = FastOutSlowInEasing),
+                            label = "catBar$cat"
+                        )
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(cat, fontSize = 13.5.sp, color = TijoriColors.Text)
@@ -679,7 +765,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxWidth(frac)
+                                        .fillMaxWidth(animFrac.coerceIn(0.02f, 1f))
                                         .fillMaxHeight()
                                         .clip(RoundedCornerShape(999.dp))
                                         .background(TijoriColors.Accent)

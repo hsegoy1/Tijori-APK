@@ -5,6 +5,19 @@ package com.tijori.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -22,6 +35,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -69,10 +83,16 @@ fun RentPeopleScreen(vm: TijoriViewModel) {
             }
         }
 
-        if (subTab == 0) {
-            RentLedgerContent(vm)
-        } else {
-            PeopleLedgerContent(vm)
+        AnimatedContent(
+            targetState = subTab,
+            transitionSpec = {
+                val dir = if (targetState > initialState) 1 else -1
+                (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { dir * (it / 8) } + fadeIn(tween(200)))
+                    .togetherWith(slideOutHorizontally(tween(200)) { -dir * (it / 10) } + fadeOut(tween(150)))
+            },
+            label = "rentPeopleSub"
+        ) { activeSub ->
+            if (activeSub == 0) RentLedgerContent(vm) else PeopleLedgerContent(vm)
         }
     }
 }
@@ -502,14 +522,25 @@ private fun PeopleLedgerContent(vm: TijoriViewModel) {
                                 style = TabularNumStyle.copy(fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold),
                                 color = balColor
                             )
+                            val pRot by animateFloatAsState(
+                                targetValue = if (isExp) 180f else 0f,
+                                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                label = "pRot"
+                            )
                             Icon(
-                                if (isExp) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                Icons.Rounded.ExpandMore,
                                 contentDescription = null,
-                                tint = TijoriColors.TextDim
+                                tint = TijoriColors.TextDim,
+                                modifier = Modifier.rotate(pRot)
                             )
                         }
 
-                        if (isExp) {
+                        AnimatedVisibility(
+                            visible = isExp,
+                            enter = expandVertically(tween(250, easing = FastOutSlowInEasing)) + fadeIn(tween(200)),
+                            exit = shrinkVertically(tween(200)) + fadeOut(tween(140))
+                        ) {
+                            Column {
                             HorizontalDivider(color = TijoriColors.Hairline)
                             val rows = if (fullHist || p.balance <= 0.5) p.allTxns else p.activeTxns
                             Column(
@@ -595,6 +626,7 @@ private fun PeopleLedgerContent(vm: TijoriViewModel) {
                                         }
                                     }
                                 }
+                            }
                             }
                         }
                     }
