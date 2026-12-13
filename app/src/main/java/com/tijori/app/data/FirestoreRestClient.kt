@@ -118,8 +118,8 @@ object FirestoreRestClient {
                     }
                 }
                 pageToken = root.get("nextPageToken")?.asString
-                if (pageToken.isNullOrBlank()) break
             }
+            if (pageToken.isNullOrBlank()) break
         }
         return out
     }
