@@ -1,0 +1,696 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package com.tijori.app.ui
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tijori.app.data.*
+import java.time.LocalDate
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+@Composable
+fun HomeScreen(
+    vm: TijoriViewModel,
+    onSnapBillClick: () -> Unit
+) {
+    val entries by vm.entries.collectAsState()
+    val rentLedger by vm.rentLedger.collectAsState()
+    val receipts by vm.receipts.collectAsState()
+    val pendingSync by vm.pendingSyncCount.collectAsState()
+    val isSyncing by vm.isSyncing.collectAsState()
+    val hidden by vm.privacyHidden.collectAsState()
+
+    val summary = remember(entries) { FinanceEngine.computeSummary(entries) }
+    val rentRem = remember(entries, rentLedger) { NepaliCalendar.rentRemainingMonths(rentLedger, entries) }
+    val rentPaidTill = remember(entries, rentLedger) { NepaliCalendar.rentPaidTill(rentLedger, entries) }
+    val readyReceipts = remember(receipts) { receipts.filter { it.status == "READY" } }
+    val queuedReceipts = remember(receipts) { receipts.filter { it.status == "PENDING" || it.status == "SCANNING" } }
+    val failedReceipts = remember(receipts) { receipts.filter { it.status == "FAILED" } }
+
+    val animatedHero = remember { Animatable(0f) }
+    LaunchedEffect(summary.trueLiquid) {
+        animatedHero.animateTo(
+            targetValue = summary.trueLiquid.toFloat(),
+            animationSpec = tween(durationMillis = 500, easing = FastOutSlowInEasing)
+        )
+    }
+
+    val now = LocalDate.now()
+    val daysInMonth = now.lengthOfMonth()
+    val dayFraction = (now.dayOfMonth.toFloat() / daysInMonth.toFloat()).coerceIn(0.05f, 1f)
+    val recentSpark = remember(entries) { FinanceEngine.buildChartSeries(entries, "W") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = TijoriDimens.ScreenPad, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(TijoriDimens.CardGap)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Tijori",
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.5).sp,
+                    color = TijoriColors.Text
+                )
+                Text(
+                    text = ".",
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TijoriColors.Accent
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    onClick = { vm.syncNow(silent = false) },
+                    shape = RoundedCornerShape(999.dp),
+                    color = TijoriColors.Surface
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        isSyncing -> TijoriColors.TextDim
+                                        pendingSync > 0 -> TijoriColors.Due
+                                        else -> TijoriColors.Accent
+                                    }
+                                )
+                        )
+                        Text(
+                            text = when {
+                                isSyncing -> "Syncing…"
+                                pendingSync > 0 -> "$pendingSync offline"
+                                else -> "Synced"
+                            },
+                            fontSize = 11.5.sp,
+                            color = TijoriColors.TextDim
+                        )
+                    }
+                }
+                IconButton(onClick = { vm.openAiChat() }) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = "Ask Tijori AI",
+                        tint = TijoriColors.TextDim,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(onClick = { vm.togglePrivacy() }) {
+                    Icon(
+                        imageVector = if (hidden) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = "Toggle privacy",
+                        tint = TijoriColors.TextDim,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+
+        if (readyReceipts.isNotEmpty()) {
+            val first = readyReceipts.first()
+            Surface(
+                onClick = { vm.openReceiptReview(first) },
+                shape = RoundedCornerShape(18.dp),
+                color = TijoriColors.Surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(TijoriColors.Accent))
+                    Icon(Icons.Rounded.ReceiptLong, contentDescription = null, tint = TijoriColors.Accent, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "${readyReceipts.size} scanned receipt${if (readyReceipts.size > 1) "s" else ""} ready to review",
+                        color = TijoriColors.Text,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = TijoriColors.TextDim)
+                }
+            }
+        } else if (queuedReceipts.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = TijoriColors.Surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "${queuedReceipts.size} receipt queued offline — will scan automatically when online",
+                        color = TijoriColors.TextDim,
+                        fontSize = 12.5.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        } else if (failedReceipts.isNotEmpty()) {
+            val f = failedReceipts.first()
+            Surface(
+                onClick = { vm.retryReceipt(f.id) },
+                shape = RoundedCornerShape(18.dp),
+                color = TijoriColors.Surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = TijoriColors.Due, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "Receipt scan failed — tap to retry",
+                        color = TijoriColors.Text,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        Surface(
+            onClick = { vm.openSpendDetail() },
+            shape = RoundedCornerShape(TijoriDimens.CardRadius),
+            color = TijoriColors.Surface,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 24.dp, horizontal = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier.size(210.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val heroColor = if (summary.trueLiquid < 0) TijoriColors.Due else TijoriColors.Accent
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val strokeW = 10.dp.toPx()
+                        val inset = strokeW / 2f
+                        val arcSize = Size(size.width - strokeW, size.height - strokeW)
+                        drawArc(
+                            color = TijoriColors.Hairline,
+                            startAngle = 140f,
+                            sweepAngle = 260f,
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                        )
+                        drawArc(
+                            color = heroColor,
+                            startAngle = 140f,
+                            sweepAngle = 260f * dayFraction,
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                        )
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "True liquid",
+                            fontSize = 13.sp,
+                            color = TijoriColors.TextDim
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = fmtRs(animatedHero.value.toDouble(), masked = hidden),
+                            style = TabularNumStyle.copy(
+                                fontSize = 32.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.8).sp
+                            ),
+                            color = if (summary.trueLiquid < 0) TijoriColors.Due else TijoriColors.Accent,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        val paceDelta = if (summary.prevMonthSameDaySpend > 0 && !hidden) {
+                            val pct = (((summary.monthSpend - summary.prevMonthSameDaySpend) / summary.prevMonthSameDaySpend) * 100.0).roundToInt()
+                            if (pct > 0) "+$pct% vs last mo" else "$pct% vs last mo"
+                        } else "Day ${now.dayOfMonth} of $daysInMonth"
+                        Text(
+                            text = paceDelta,
+                            fontSize = 12.sp,
+                            color = TijoriColors.TextDim
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        onClick = onSnapBillClick,
+                        shape = RoundedCornerShape(999.dp),
+                        color = TijoriColors.SurfaceAlt
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.PhotoCamera, contentDescription = null, tint = TijoriColors.Accent, modifier = Modifier.size(16.dp))
+                            Text("Snap bill", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
+                        }
+                    }
+                    Surface(
+                        onClick = { vm.openReconcile() },
+                        shape = RoundedCornerShape(999.dp),
+                        color = TijoriColors.SurfaceAlt
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.Tune, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                            Text("Adjust", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
+                        }
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(TijoriDimens.CardGap)
+        ) {
+            MetricTile(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Rounded.AccountBalance,
+                label = "Bank",
+                value = fmtRs(summary.bank, masked = hidden),
+                valueColor = if (summary.bank < 0) TijoriColors.Due else TijoriColors.Text,
+                sub = if (summary.ccDue > 0) "CC stays separate" else "Matches bank app",
+                onClick = { vm.openReconcile() }
+            )
+            MetricTile(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Rounded.CreditCard,
+                label = "CC due",
+                value = fmtRs(summary.ccDue, masked = hidden),
+                valueColor = if (summary.ccDue > 0) TijoriColors.Due else TijoriColors.Accent,
+                sub = if (summary.ccDue > 0) "Tap to settle" else "Settled",
+                onClick = { vm.openPayCc() }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(TijoriDimens.CardGap)
+        ) {
+            Surface(
+                onClick = { vm.openSpendDetail() },
+                shape = RoundedCornerShape(TijoriDimens.CardRadius),
+                color = TijoriColors.Surface,
+                modifier = Modifier.weight(1f)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.BarChart, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                        Text("Month spend", fontSize = 12.5.sp, color = TijoriColors.TextDim)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = fmtRs(summary.monthSpend, masked = hidden),
+                        style = TabularNumStyle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
+                        color = TijoriColors.Text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    val maxSpark = max(1.0, recentSpark.maxOfOrNull { it.amount } ?: 1.0)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(22.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        recentSpark.forEachIndexed { idx, pt ->
+                            val frac = (pt.amount / maxSpark).toFloat().coerceIn(0.15f, 1f)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(frac)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(if (idx == recentSpark.lastIndex) TijoriColors.Accent else TijoriColors.ChartBarMuted)
+                            )
+                        }
+                    }
+                }
+            }
+
+            val rentDueTotal = rentRem.sumOf { it.remaining }
+            val rentValue = when {
+                rentRem.isNotEmpty() -> "${rentRem.size} mo due"
+                rentPaidTill != null -> "Paid"
+                else -> "Set rent"
+            }
+            val rentSub = when {
+                rentRem.isNotEmpty() -> fmtRs(rentDueTotal, masked = hidden)
+                rentPaidTill != null -> "Till ${NepaliCalendar.absToLabel(rentPaidTill)}"
+                else -> "Tap to configure"
+            }
+            MetricTile(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Rounded.Home,
+                label = "BS Rent",
+                value = rentValue,
+                valueColor = if (rentRem.isNotEmpty()) TijoriColors.Due else TijoriColors.Accent,
+                sub = rentSub,
+                onClick = { vm.openRentTab() }
+            )
+        }
+
+        Surface(
+            onClick = { vm.openPeopleTab() },
+            shape = RoundedCornerShape(TijoriDimens.CardRadius),
+            color = TijoriColors.Surface,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Icon(Icons.Rounded.PeopleOutline, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(19.dp))
+                    Column {
+                        Text("Owed to you", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
+                        Text("Tap to view splits & collect", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = fmtRs(summary.owedTotal, masked = hidden),
+                        style = TabularNumStyle.copy(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
+                        color = if (summary.owedTotal > 0.5) TijoriColors.Accent else TijoriColors.TextDim
+                    )
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = TijoriColors.TextDim)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(76.dp))
+    }
+}
+
+@Composable
+private fun MetricTile(
+    modifier: Modifier,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    value: String,
+    valueColor: androidx.compose.ui.graphics.Color,
+    sub: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(TijoriDimens.CardRadius),
+        color = TijoriColors.Surface,
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(icon, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                Text(label, fontSize = 12.5.sp, color = TijoriColors.TextDim)
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = value,
+                style = TabularNumStyle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
+                color = valueColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = sub,
+                fontSize = 11.5.sp,
+                color = TijoriColors.TextDim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+fun SpendDetailScreen(vm: TijoriViewModel) {
+    val entries by vm.entries.collectAsState()
+    val hidden by vm.privacyHidden.collectAsState()
+    var range by remember { mutableStateOf("M") }
+    val bars = remember(entries, range) { FinanceEngine.buildChartSeries(entries, range) }
+    val cats = remember(entries, range) { FinanceEngine.computeCategoryBreakdown(entries, range) }
+    var selectedIdx by remember(range, bars.size) { mutableIntStateOf((bars.lastIndex).coerceAtLeast(0)) }
+    val haptic = LocalHapticFeedback.current
+
+    val totalInRange = bars.sumOf { it.amount }
+    val activeBar = bars.getOrNull(selectedIdx)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = TijoriDimens.ScreenPad, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            IconButton(onClick = { vm.closeSpendDetail() }) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = TijoriColors.Text)
+            }
+            Text("Spending pace", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
+        }
+
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = TijoriColors.Surface,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(modifier = Modifier.padding(4.dp)) {
+                listOf("W", "M", "6M").forEach { opt ->
+                    val active = opt == range
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (active) TijoriColors.SurfaceAlt else TijoriColors.Surface)
+                            .clickable { range = opt }
+                            .padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = opt,
+                            fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (active) TijoriColors.Accent else TijoriColors.TextDim
+                        )
+                    }
+                }
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(TijoriDimens.CardRadius),
+            color = TijoriColors.Surface,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Text(
+                    text = activeBar?.detailLabel ?: "Total",
+                    fontSize = 12.5.sp,
+                    color = TijoriColors.TextDim
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = fmtRs(activeBar?.amount ?: totalInRange, masked = hidden),
+                    style = TabularNumStyle.copy(fontSize = 30.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.6).sp),
+                    color = TijoriColors.Text
+                )
+                Text(
+                    text = "Range total: ${fmtRs(totalInRange, masked = hidden)} · Slide finger across bars",
+                    fontSize = 12.sp,
+                    color = TijoriColors.Accent
+                )
+                Spacer(Modifier.height(18.dp))
+
+                val maxVal = max(1.0, bars.maxOfOrNull { it.amount } ?: 1.0)
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(175.dp)
+                        .pointerInput(bars) {
+                            detectTapGestures { offset ->
+                                if (bars.isNotEmpty()) {
+                                    val idx = ((offset.x / size.width) * bars.size).toInt().coerceIn(0, bars.lastIndex)
+                                    if (idx != selectedIdx) {
+                                        selectedIdx = idx
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                }
+                            }
+                        }
+                        .pointerInput(bars) {
+                            detectHorizontalDragGestures { change, _ ->
+                                if (bars.isNotEmpty()) {
+                                    val idx = ((change.position.x / size.width) * bars.size).toInt().coerceIn(0, bars.lastIndex)
+                                    if (idx != selectedIdx) {
+                                        selectedIdx = idx
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                }
+                            }
+                        }
+                ) {
+                    val h = size.height
+                    val w = size.width
+                    for (i in 0..2) {
+                        val y = h * (i / 3f) + 6.dp.toPx()
+                        drawLine(TijoriColors.GridLine, Offset(0f, y), Offset(w, y), strokeWidth = 1.dp.toPx())
+                    }
+                    if (bars.isEmpty()) return@Canvas
+                    val slotW = w / bars.size
+                    val barW = min(slotW * 0.62f, 24.dp.toPx())
+                    val topPad = 14.dp.toPx()
+                    val usableH = h - topPad
+
+                    bars.forEachIndexed { idx, pt ->
+                        val frac = (pt.amount / maxVal).toFloat().coerceIn(0f, 1f)
+                        val bh = max(4.dp.toPx(), usableH * frac)
+                        val left = idx * slotW + (slotW - barW) / 2f
+                        val top = h - bh
+                        val isSel = idx == selectedIdx
+
+                        if (isSel) {
+                            val cx = left + barW / 2f
+                            drawLine(TijoriColors.Hairline, Offset(cx, 0f), Offset(cx, top - 6.dp.toPx()), strokeWidth = 1.2.dp.toPx())
+                            drawCircle(TijoriColors.Accent, radius = 3.5.dp.toPx(), center = Offset(cx, top - 6.dp.toPx()))
+                        }
+                        drawRoundRect(
+                            color = if (isSel) TijoriColors.Accent else TijoriColors.ChartBarMuted,
+                            topLeft = Offset(left, top),
+                            size = Size(barW, bh),
+                            cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    val step = max(1, bars.size / 4)
+                    bars.forEachIndexed { idx, pt ->
+                        if (idx == 0 || idx == bars.lastIndex || idx % step == 0) {
+                            Text(pt.label, fontSize = 11.sp, color = TijoriColors.TextDim)
+                        }
+                    }
+                }
+            }
+        }
+
+        Text("Top categories", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
+        Surface(
+            shape = RoundedCornerShape(TijoriDimens.CardRadius),
+            color = TijoriColors.Surface,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                val catTotal = max(1.0, cats.sumOf { it.second })
+                if (cats.isEmpty()) {
+                    Text("No spending recorded in this range.", fontSize = 13.sp, color = TijoriColors.TextDim)
+                } else {
+                    cats.take(6).forEach { (cat, amt) ->
+                        val frac = (amt / catTotal).toFloat().coerceIn(0.04f, 1f)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(cat, fontSize = 13.5.sp, color = TijoriColors.Text)
+                                Text(
+                                    fmtRs(amt, masked = hidden),
+                                    style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                                    color = TijoriColors.Text
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(TijoriColors.Bg)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(frac)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(TijoriColors.Accent)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(76.dp))
+    }
+}

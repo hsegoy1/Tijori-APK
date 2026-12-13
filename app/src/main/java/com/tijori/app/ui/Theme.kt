@@ -1,0 +1,104 @@
+package com.tijori.app.ui
+
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+object TijoriColors {
+    val Bg = Color(0xFF000000)
+    val Surface = Color(0xFF161A1E)
+    val SurfaceAlt = Color(0xFF1E2329)
+    val Hairline = Color(0xFF222730)
+    val Text = Color(0xFFE7E4DD)
+    val TextDim = Color(0xFF8B9099)
+    val Accent = Color(0xFF3E7C59)
+    val AccentSoft = Color(0xFF1B3327)
+    val Due = Color(0xFFC1613D)
+    val DueSoft = Color(0xFF331D16)
+    val ChartBarMuted = Color(0xFF343B45)
+    val GridLine = Color(0x0FFFFFFF)
+}
+
+object TijoriDimens {
+    val CardRadius = 24.dp
+    val PillRadius = 14.dp
+    val ScreenPad = 16.dp
+    val CardGap = 12.dp
+}
+
+private val TijoriDarkScheme = darkColorScheme(
+    primary = TijoriColors.Accent,
+    onPrimary = TijoriColors.Text,
+    secondary = TijoriColors.TextDim,
+    background = TijoriColors.Bg,
+    onBackground = TijoriColors.Text,
+    surface = TijoriColors.Surface,
+    onSurface = TijoriColors.Text,
+    surfaceVariant = TijoriColors.SurfaceAlt,
+    onSurfaceVariant = TijoriColors.TextDim,
+    outline = TijoriColors.Hairline,
+    error = TijoriColors.Due
+)
+
+val TabularNumStyle = TextStyle(
+    fontFamily = FontFamily.SansSerif,
+    fontFeatureSettings = "tnum"
+)
+
+private val TijoriTypography = Typography(
+    displaySmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Bold,
+        fontSize = 38.sp,
+        letterSpacing = (-1).sp,
+        fontFeatureSettings = "tnum",
+        color = TijoriColors.Text
+    ),
+    headlineSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 22.sp,
+        letterSpacing = (-0.4).sp,
+        color = TijoriColors.Text
+    ),
+    titleMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 15.sp,
+        color = TijoriColors.Text
+    ),
+    bodyMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 14.sp,
+        color = TijoriColors.Text
+    ),
+    bodySmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        color = TijoriColors.TextDim
+    ),
+    labelMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 12.sp,
+        color = TijoriColors.TextDim
+    )
+)
+
+@Composable
+fun TijoriTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = TijoriDarkScheme,
+        typography = TijoriTypography,
+        content = content
+    )
+}

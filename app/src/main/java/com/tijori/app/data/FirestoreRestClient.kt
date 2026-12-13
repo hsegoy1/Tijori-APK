@@ -1,0 +1,397 @@
+package com.tijori.app.data
+
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+
+object FirestoreRestClient {
+    const val PROJECT_ID = "tijori-11a51"
+    private const val BASE = "https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/(default)/documents"
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+    val http: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .build()
+
+    private fun fsStr(v: String): JsonObject = JsonObject().apply { addProperty("stringValue", v) }
+    private fun fsNum(v: Double): JsonObject = JsonObject().apply {
+        if (v % 1.0 == 0.0 && v >= Long.MIN_VALUE && v <= Long.MAX_VALUE) {
+            addProperty("integerValue", v.toLong().toString())
+        } else {
+            addProperty("doubleValue", v)
+        }
+    }
+    private fun fsInt(v: Int): JsonObject = JsonObject().apply { addProperty("integerValue", v.toString()) }
+
+    private fun readStr(fields: JsonObject?, key: String, def: String = ""): String {
+        val obj = fields?.getAsJsonObject(key) ?: return def
+        return when {
+            obj.has("stringValue") -> obj.get("stringValue").asString
+            obj.has("integerValue") -> obj.get("integerValue").asString
+            obj.has("doubleValue") -> obj.get("doubleValue").asString
+            obj.has("timestampValue") -> obj.get("timestampValue").asString
+            else -> def
+        }
+    }
+
+    private fun readDouble(fields: JsonObject?, key: String, def: Double? = null): Double? {
+        val obj = fields?.getAsJsonObject(key) ?: return def
+        return when {
+            obj.has("doubleValue") -> obj.get("doubleValue").asDouble
+            obj.has("integerValue") -> obj.get("integerValue").asString.toDoubleOrNull() ?: def
+            obj.has("stringValue") -> obj.get("stringValue").asString.toDoubleOrNull() ?: def
+            else -> def
+        }
+    }
+
+    private fun readInt(fields: JsonObject?, key: String, def: Int = 0): Int {
+        return readDouble(fields, key, def.toDouble())?.toInt() ?: def
+    }
+
+    private fun readArray(fields: JsonObject?, key: String): List<JsonElement> {
+        val arr = fields?.getAsJsonObject(key)?.getAsJsonObject("arrayValue")?.getAsJsonArray("values")
+            ?: return emptyList()
+        return arr.toList()
+    }
+
+    private fun readMapFields(fields: JsonObject?, key: String): JsonObject? {
+        return fields?.getAsJsonObject(key)?.getAsJsonObject("mapValue")?.getAsJsonObject("fields")
+    }
+
+    fun fetchEntries(): List<Entry> {
+        val out = mutableListOf<Entry>()
+        var pageToken: String? = null
+        var guard = 0
+        while (guard++ < 20) {
+            val url = buildString {
+                append("$BASE/entries?pageSize=1000")
+                if (!pageToken.isNullOrBlank()) append("&pageToken=$pageToken")
+            }
+            val req = Request.Builder().url(url).get().build()
+            http.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) throw RuntimeException("Firestore entries HTTP ${res.code}")
+                val body = res.body?.string().orEmpty()
+                if (body.isBlank()) return out
+                val root = JsonParser.parseString(body).asJsonObject
+                val docs = root.getAsJsonArray("documents")
+                if (docs != null) {
+                    for (el in docs) {
+                        val docObj = el.asJsonObject
+                        val name = docObj.get("name")?.asString.orEmpty()
+                        val docId = name.substringAfterLast("/")
+                        val f = docObj.getAsJsonObject("fields") ?: continue
+                        val allocList = readArray(f, "rentAllocation").mapNotNull { itemEl ->
+                            val mf = itemEl.asJsonObject.getAsJsonObject("mapValue")?.getAsJsonObject("fields")
+                            if (mf != null) RentAllocationItem(
+                                a = readInt(mf, "a"),
+                                put = readDouble(mf, "put", 0.0) ?: 0.0
+                            ) else null
+                        }.takeIf { it.isNotEmpty() }
+
+                        out.add(
+                            Entry(
+                                id = docId,
+                                date = readStr(f, "date", todayIso()),
+                                type = readStr(f, "type", "expense"),
+                                amount = readDouble(f, "amount", 0.0) ?: 0.0,
+                                totalAmount = readDouble(f, "totalAmount", null),
+                                category = readStr(f, "category", "Miscellaneous"),
+                                subcategory = readStr(f, "subcategory", "Uncategorized"),
+                                account = readStr(f, "account", "Bank"),
+                                person = readStr(f, "person", ""),
+                                personShare = readDouble(f, "personShare", null),
+                                splitGroupId = readStr(f, "splitGroupId", "").takeIf { it.isNotBlank() },
+                                note = readStr(f, "note", ""),
+                                rentAllocation = allocList,
+                                syncStatus = "SYNCED"
+                            )
+                        )
+                    }
+                }
+                pageToken = root.get("nextPageToken")?.asString
+                if (pageToken.isNullOrBlank()) break
+            }
+        }
+        return out
+    }
+
+    fun upsertEntry(e: Entry) {
+        val fields = JsonObject().apply {
+            val idLong = e.id.toLongOrNull()
+            if (idLong != null) add("id", JsonObject().apply { addProperty("integerValue", idLong.toString()) })
+            else add("id", fsStr(e.id))
+            add("date", fsStr(e.date))
+            add("type", fsStr(e.type))
+            add("amount", fsNum(e.amount))
+            if (e.totalAmount != null) add("totalAmount", fsNum(e.totalAmount))
+            add("category", fsStr(e.category))
+            add("subcategory", fsStr(e.subcategory))
+            add("account", fsStr(e.account))
+            if (e.person.isNotBlank()) add("person", fsStr(e.person))
+            if (e.personShare != null) add("personShare", fsNum(e.personShare))
+            if (!e.splitGroupId.isNullOrBlank()) add("splitGroupId", fsStr(e.splitGroupId))
+            add("note", fsStr(e.note))
+            add("createdAt", JsonObject().apply { addProperty("timestampValue", Instant.now().toString()) })
+            if (!e.rentAllocation.isNullOrEmpty()) {
+                val vals = JsonArray()
+                for (item in e.rentAllocation) {
+                    val m = JsonObject().apply {
+                        add("a", fsInt(item.a))
+                        add("put", fsNum(item.put))
+                    }
+                    vals.add(JsonObject().apply {
+                        add("mapValue", JsonObject().apply { add("fields", m) })
+                    })
+                }
+                add("rentAllocation", JsonObject().apply {
+                    add("arrayValue", JsonObject().apply { add("values", vals) })
+                })
+            }
+        }
+        val payload = JsonObject().apply { add("fields", fields) }
+        val req = Request.Builder()
+            .url("$BASE/entries/${e.id}")
+            .patch(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) throw RuntimeException("Firestore upsertEntry HTTP ${res.code}")
+        }
+    }
+
+    fun deleteEntry(id: String) {
+        val req = Request.Builder().url("$BASE/entries/$id").delete().build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful && res.code != 404) {
+                throw RuntimeException("Firestore deleteEntry HTTP ${res.code}")
+            }
+        }
+    }
+
+    fun fetchRentLedger(): RentLedger? {
+        val req = Request.Builder().url("$BASE/rentLedger/current").get().build()
+        http.newCall(req).execute().use { res ->
+            if (res.code == 404) return null
+            if (!res.isSuccessful) throw RuntimeException("Firestore rentLedger HTTP ${res.code}")
+            val body = res.body?.string().orEmpty()
+            val f = JsonParser.parseString(body).asJsonObject.getAsJsonObject("fields") ?: return null
+            val monthsMap = mutableMapOf<String, Double>()
+            val mf = readMapFields(f, "months")
+            if (mf != null) {
+                for (k in mf.keySet()) {
+                    monthsMap[k] = readDouble(mf, k, 0.0) ?: 0.0
+                }
+            }
+            val hist = readArray(f, "rentHistory").mapNotNull { el ->
+                val hf = el.asJsonObject.getAsJsonObject("mapValue")?.getAsJsonObject("fields")
+                if (hf != null) RentHistoryPoint(
+                    fromKey = readInt(hf, "fromKey"),
+                    amount = readDouble(hf, "amount", 0.0) ?: 0.0
+                ) else null
+            }.sortedBy { it.fromKey }
+
+            return RentLedger(
+                monthlyRent = readDouble(f, "monthlyRent", 0.0) ?: 0.0,
+                startKey = readInt(f, "startKey", NepaliCalendar.billableAbs()),
+                months = monthsMap,
+                rentHistory = hist,
+                updatedAt = readStr(f, "updatedAt", "")
+            )
+        }
+    }
+
+    fun saveRentLedger(ledger: RentLedger) {
+        val monthsFields = JsonObject()
+        for ((k, v) in ledger.months) {
+            monthsFields.add(k, fsNum(v))
+        }
+        val histArr = JsonArray()
+        for (h in ledger.rentHistory) {
+            val hf = JsonObject().apply {
+                add("fromKey", fsInt(h.fromKey))
+                add("amount", fsNum(h.amount))
+            }
+            histArr.add(JsonObject().apply {
+                add("mapValue", JsonObject().apply { add("fields", hf) })
+            })
+        }
+        val fields = JsonObject().apply {
+            add("monthlyRent", fsNum(ledger.monthlyRent))
+            add("startKey", fsInt(ledger.startKey))
+            add("updatedAt", fsStr(ledger.updatedAt.ifBlank { Instant.now().toString() }))
+            add("months", JsonObject().apply { add("mapValue", JsonObject().apply { add("fields", monthsFields) }) })
+            add("rentHistory", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", histArr) }) })
+        }
+        val payload = JsonObject().apply { add("fields", fields) }
+        val req = Request.Builder()
+            .url("$BASE/rentLedger/current")
+            .patch(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) throw RuntimeException("Firestore saveRentLedger HTTP ${res.code}")
+        }
+    }
+
+    fun fetchLatestInsight(periodType: String): AiInsightDoc? {
+        val col = when (periodType) {
+            "weekly" -> "insights_weekly"
+            "monthly" -> "insights_monthly"
+            else -> "insights_daily"
+        }
+        val req = Request.Builder().url("$BASE/$col?pageSize=25").get().build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return null
+            val body = res.body?.string().orEmpty()
+            val root = JsonParser.parseString(body).asJsonObject
+            val docs = root.getAsJsonArray("documents") ?: return null
+            val parsed = docs.mapNotNull { el ->
+                val f = el.asJsonObject.getAsJsonObject("fields") ?: return@mapNotNull null
+                parseInsightDoc(f, periodType)
+            }
+            return parsed.maxByOrNull { it.generatedAt }
+        }
+    }
+
+    fun saveInsightDoc(periodType: String, docId: String, doc: AiInsightDoc) {
+        val col = when (periodType) {
+            "weekly" -> "insights_weekly"
+            "monthly" -> "insights_monthly"
+            else -> "insights_daily"
+        }
+        val insArr = JsonArray()
+        for (ins in doc.insights) {
+            val mf = JsonObject().apply {
+                add("type", fsStr(ins.type))
+                add("title", fsStr(ins.title))
+                add("desc", fsStr(ins.desc))
+                add("suggestion", fsStr(ins.suggestion))
+            }
+            insArr.add(JsonObject().apply { add("mapValue", JsonObject().apply { add("fields", mf) }) })
+        }
+        val patArr = JsonArray()
+        for (p in doc.patterns) {
+            val mf = JsonObject().apply {
+                add("title", fsStr(p.title))
+                add("desc", fsStr(p.desc))
+            }
+            patArr.add(JsonObject().apply { add("mapValue", JsonObject().apply { add("fields", mf) }) })
+        }
+        val fields = JsonObject().apply {
+            add("periodType", fsStr(doc.periodType))
+            add("periodLabel", fsStr(doc.periodLabel))
+            add("day", fsStr(doc.day))
+            add("generatedAt", fsStr(doc.generatedAt))
+            add("model", fsStr(doc.model))
+            add("healthScore", fsInt(doc.healthScore))
+            add("healthSummary", fsStr(doc.healthSummary))
+            add("periodSpend", fsNum(doc.periodSpend))
+            add("periodIncome", fsNum(doc.periodIncome))
+            add("tip", fsStr(doc.tip))
+            add("insights", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", insArr) }) })
+            add("patterns", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", patArr) }) })
+        }
+        val payload = JsonObject().apply { add("fields", fields) }
+        val req = Request.Builder()
+            .url("$BASE/$col/$docId")
+            .patch(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().close()
+    }
+
+    private fun parseInsightDoc(f: JsonObject, fallbackType: String): AiInsightDoc {
+        val insightsList = readArray(f, "insights").mapNotNull { el ->
+            val mf = el.asJsonObject.getAsJsonObject("mapValue")?.getAsJsonObject("fields") ?: return@mapNotNull null
+            InsightItem(
+                type = readStr(mf, "type", "info"),
+                title = readStr(mf, "title"),
+                desc = readStr(mf, "desc"),
+                suggestion = readStr(mf, "suggestion")
+            )
+        }
+        val patternsList = readArray(f, "patterns").mapNotNull { el ->
+            val mf = el.asJsonObject.getAsJsonObject("mapValue")?.getAsJsonObject("fields") ?: return@mapNotNull null
+            PatternItem(title = readStr(mf, "title"), desc = readStr(mf, "desc"))
+        }
+        val lcFields = readMapFields(f, "lifestyleCoach")
+        val lc = if (lcFields != null) {
+            val swaps = readArray(lcFields, "smartSwaps").mapNotNull { el ->
+                val sf = el.asJsonObject.getAsJsonObject("mapValue")?.getAsJsonObject("fields") ?: return@mapNotNull null
+                SmartSwapItem(
+                    insteadOf = readStr(sf, "insteadOf"),
+                    tryThis = readStr(sf, "tryThis"),
+                    monthlySavingRs = readDouble(sf, "monthlySavingRs", 0.0) ?: 0.0,
+                    lifeBenefit = readStr(sf, "lifeBenefit")
+                )
+            }
+            LifestyleCoach(
+                foodAudit = readStr(lcFields, "foodAudit"),
+                healthAndFitness = readStr(lcFields, "healthAndFitness"),
+                spendingHabits = readStr(lcFields, "spendingHabits"),
+                smartSwaps = swaps
+            )
+        } else null
+
+        val fcFields = readMapFields(f, "forecast")
+        val fc = if (fcFields != null) ForecastInfo(
+            expectedTotal = readDouble(fcFields, "expectedTotal", 0.0) ?: 0.0,
+            rationale = readStr(fcFields, "rationale"),
+            upcomingFixed = readStr(fcFields, "upcomingFixed"),
+            riskDays = readStr(fcFields, "riskDays")
+        ) else null
+
+        val trFields = readMapFields(f, "trajectory")
+        val tr = if (trFields != null) TrajectoryInfo(
+            direction = readStr(trFields, "direction", "stable"),
+            evidence = readStr(trFields, "evidence")
+        ) else null
+
+        val wl = readArray(f, "watchlist").mapNotNull { el ->
+            val wf = el.asJsonObject.getAsJsonObject("mapValue")?.getAsJsonObject("fields") ?: return@mapNotNull null
+            WatchlistItem(what = readStr(wf, "what"), threshold = readStr(wf, "threshold"))
+        }
+
+        return AiInsightDoc(
+            periodType = readStr(f, "periodType", fallbackType),
+            periodLabel = readStr(f, "periodLabel", readStr(f, "day")),
+            day = readStr(f, "day"),
+            generatedAt = readStr(f, "generatedAt"),
+            model = readStr(f, "model", "ai"),
+            healthScore = readInt(f, "healthScore", 50),
+            healthSummary = readStr(f, "healthSummary"),
+            periodSpend = readDouble(f, "periodSpend", 0.0) ?: 0.0,
+            periodIncome = readDouble(f, "periodIncome", 0.0) ?: 0.0,
+            tip = readStr(f, "tip", readStr(f, "tomorrowTip")),
+            insights = insightsList,
+            patterns = patternsList,
+            lifestyleCoach = lc,
+            forecast = fc,
+            trajectory = tr,
+            watchlist = wl
+        )
+    }
+
+    fun updateWidgetSummary(summary: BalancesSummary) {
+        try {
+            val fields = JsonObject().apply {
+                add("bank", fsNum(summary.bank))
+                add("cc", fsNum(-summary.ccDue))
+                add("net", fsNum(summary.trueLiquid))
+                add("updatedAt", JsonObject().apply { addProperty("timestampValue", Instant.now().toString()) })
+            }
+            val payload = JsonObject().apply { add("fields", fields) }
+            val req = Request.Builder()
+                .url("$BASE/widget/summary")
+                .patch(payload.toString().toRequestBody(JSON_MEDIA))
+                .build()
+            http.newCall(req).execute().close()
+        } catch (_: Exception) {}
+    }
+}

@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Tijori</string>
+    <string name="widget_daily_pulse_name">Tijori · Daily Pulse</string>
+    <string name="widget_quick_capture_name">Tijori · Quick Capture</string>
+</resources>

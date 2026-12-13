@@ -1,0 +1,37 @@
+package com.tijori.app.widget
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
+import com.tijori.app.data.Entry
+import com.tijori.app.data.TijoriRepository
+import com.tijori.app.data.fmtRs
+import com.tijori.app.data.todayIso
+
+class QuickHabitReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val note = intent.getStringExtra("note") ?: return
+        val amount = intent.getDoubleExtra("amount", 0.0)
+        if (amount <= 0.0) return
+        val category = intent.getStringExtra("category") ?: "Food & Dining"
+        val subcategory = intent.getStringExtra("subcategory") ?: "Khaja & Snacks"
+        val account = intent.getStringExtra("account") ?: "Bank"
+
+        val repo = TijoriRepository.get(context)
+        repo.addEntryOfflineFirst(
+            Entry(
+                id = System.currentTimeMillis().toString(),
+                date = todayIso(),
+                type = "expense",
+                amount = amount,
+                category = category,
+                subcategory = subcategory,
+                account = account,
+                note = note,
+                syncStatus = "PENDING"
+            )
+        )
+        Toast.makeText(context, "Logged $note (${fmtRs(amount)})", Toast.LENGTH_SHORT).show()
+    }
+}

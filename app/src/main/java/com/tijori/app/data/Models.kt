@@ -1,0 +1,229 @@
+package com.tijori.app.data
+
+import java.time.LocalDate
+
+data class RentAllocationItem(
+    val a: Int,
+    val put: Double
+)
+
+data class Entry(
+    val id: String,
+    val date: String,
+    val type: String, // expense, income, split, lending, collect, cc_payment, adjustment
+    val amount: Double,
+    val totalAmount: Double? = null,
+    val category: String = "Miscellaneous",
+    val subcategory: String = "Uncategorized",
+    val account: String = "Bank",
+    val person: String = "",
+    val personShare: Double? = null,
+    val splitGroupId: String? = null,
+    val note: String = "",
+    val rentAllocation: List<RentAllocationItem>? = null,
+    val syncStatus: String = "SYNCED" // SYNCED or PENDING
+)
+
+data class RentHistoryPoint(
+    val fromKey: Int,
+    val amount: Double
+)
+
+data class RentLedger(
+    val monthlyRent: Double = 0.0,
+    val startKey: Int = 0,
+    val months: Map<String, Double> = emptyMap(),
+    val rentHistory: List<RentHistoryPoint> = emptyList(),
+    val updatedAt: String = ""
+)
+
+data class QueuedReceiptItem(
+    val note: String,
+    val amount: Double,
+    val category: String = "Miscellaneous",
+    val subcategory: String = "Uncategorized",
+    val date: String = todayIso()
+)
+
+data class QueuedReceipt(
+    val id: String,
+    val imagePath: String,
+    val status: String, // PENDING, SCANNING, READY, FAILED
+    val createdAt: Long,
+    val vendor: String = "",
+    val totalAmount: Double = 0.0,
+    val category: String = "Food & Dining",
+    val subcategory: String = "Eating Out",
+    val date: String = todayIso(),
+    val items: List<QueuedReceiptItem> = emptyList(),
+    val errorMsg: String = "",
+    val modelUsed: String = ""
+)
+
+data class InsightItem(
+    val type: String = "info",
+    val title: String = "",
+    val desc: String = "",
+    val suggestion: String = ""
+)
+
+data class PatternItem(
+    val title: String = "",
+    val desc: String = ""
+)
+
+data class SmartSwapItem(
+    val insteadOf: String = "",
+    val tryThis: String = "",
+    val monthlySavingRs: Double = 0.0,
+    val lifeBenefit: String = ""
+)
+
+data class LifestyleCoach(
+    val foodAudit: String = "",
+    val healthAndFitness: String = "",
+    val spendingHabits: String = "",
+    val smartSwaps: List<SmartSwapItem> = emptyList()
+)
+
+data class WatchlistItem(
+    val what: String = "",
+    val threshold: String = ""
+)
+
+data class ForecastInfo(
+    val expectedTotal: Double = 0.0,
+    val rationale: String = "",
+    val upcomingFixed: String = "",
+    val riskDays: String = ""
+)
+
+data class TrajectoryInfo(
+    val direction: String = "stable",
+    val evidence: String = ""
+)
+
+data class AiInsightDoc(
+    val periodType: String = "daily",
+    val periodLabel: String = "",
+    val day: String = "",
+    val generatedAt: String = "",
+    val model: String = "",
+    val healthScore: Int = 50,
+    val healthSummary: String = "",
+    val periodSpend: Double = 0.0,
+    val periodIncome: Double = 0.0,
+    val tip: String = "",
+    val insights: List<InsightItem> = emptyList(),
+    val patterns: List<PatternItem> = emptyList(),
+    val lifestyleCoach: LifestyleCoach? = null,
+    val forecast: ForecastInfo? = null,
+    val trajectory: TrajectoryInfo? = null,
+    val watchlist: List<WatchlistItem> = emptyList()
+)
+
+data class HabitChip(
+    val note: String,
+    val amount: Double,
+    val category: String,
+    val subcategory: String,
+    val account: String,
+    val count: Int
+)
+
+data class PersonTxn(
+    val id: String,
+    val date: String,
+    val label: String,
+    val amount: Double,
+    val note: String,
+    val originalAmount: Double? = null,
+    val isPartialRem: Boolean = false
+)
+
+data class PersonSummary(
+    val name: String,
+    val balance: Double,
+    val lastDate: String,
+    val allTxns: List<PersonTxn>,
+    val activeTxns: List<PersonTxn>,
+    val archivedCount: Int
+)
+
+data class UnpaidCcItem(
+    val id: String,
+    val date: String,
+    val note: String,
+    val category: String,
+    val amount: Double,
+    val originalAmount: Double? = null,
+    val partial: Boolean = false
+)
+
+data class BalancesSummary(
+    val bank: Double = 0.0,
+    val ccDue: Double = 0.0,
+    val trueLiquid: Double = 0.0,
+    val monthSpend: Double = 0.0,
+    val monthIncome: Double = 0.0,
+    val owedTotal: Double = 0.0,
+    val dailyAvgThisMonth: Double = 0.0,
+    val prevMonthSameDaySpend: Double = 0.0
+)
+
+object TijoriCategories {
+    val EXPENSE: Map<String, List<String>> = linkedMapOf(
+        "Food & Dining" to listOf("Eating Out", "Tea & Coffee", "Khaja & Snacks", "Treats for Others", "Online Food Orders"),
+        "Groceries" to listOf("Vegetables & Fruits", "Meat & Protein", "Dairy", "Rice & Staples", "Spices & Condiments", "Bulk/Supermarket"),
+        "Transport" to listOf("Fuel", "Ride-hailing", "Bus/Public", "Repair & Maintenance", "Parking"),
+        "Housing & Utilities" to listOf("Rent", "Electricity", "Water", "Gas", "Internet/Mobile"),
+        "Health & Fitness" to listOf("Gym", "Medicine", "Gear & Equipment"),
+        "Home & Kitchen" to listOf("Appliances", "Cookware", "Cleaning Supplies"),
+        "Family & Social" to listOf("Family Support", "Gifts Given", "Friends & Outings"),
+        "Personal Care" to listOf("Grooming", "Hygiene"),
+        "Shopping" to listOf("Clothing", "Footwear", "Electronics"),
+        "Finance & Fees" to listOf("Bank Charges", "IPO/ASBA Fees", "Card Annual Fees"),
+        "Miscellaneous" to listOf("Uncategorized")
+    )
+
+    val INCOME: Map<String, List<String>> = linkedMapOf(
+        "Salary" to listOf("Monthly Salary"),
+        "Gift Received" to listOf("Family Gift", "Other Gift"),
+        "Found / Refund" to listOf("Cash Found", "Refund"),
+        "Loan Repayment Received" to listOf("From Person"),
+        "Other Income" to listOf("Other")
+    )
+}
+
+fun todayIso(): String = LocalDate.now().toString()
+
+fun fmtRs(amount: Double, masked: Boolean = false): String {
+    if (masked) return "• • • • •"
+    val neg = amount < -0.005
+    val absVal = kotlin.math.abs(amount)
+    val formatted = formatIndianNumber(absVal)
+    return if (neg) "-Rs. $formatted" else "Rs. $formatted"
+}
+
+fun formatIndianNumber(value: Double): String {
+    val rounded = kotlin.math.round(value * 100.0) / 100.0
+    val whole = rounded.toLong()
+    val frac = kotlin.math.round((rounded - whole) * 100.0).toInt()
+    val s = whole.toString()
+    val intPart = if (s.length <= 3) {
+        s
+    } else {
+        val last3 = s.takeLast(3)
+        val rest = s.dropLast(3)
+        val sb = StringBuilder()
+        var i = rest.length
+        while (i > 0) {
+            val start = maxOf(0, i - 2)
+            if (sb.isNotEmpty()) sb.insert(0, ',')
+            sb.insert(0, rest.substring(start, i))
+            i = start
+        }
+        "$sb,$last3"
+    }
+    return if (frac == 0) intPart else "$intPart.${frac.toString().padStart(2, '0')}"
+}

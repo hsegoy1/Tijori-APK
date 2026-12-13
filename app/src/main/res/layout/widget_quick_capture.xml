@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingHorizontal="10dp"
+    android:paddingVertical="8dp">
+
+    <TextView
+        android:id="@+id/qc_expense"
+        android:layout_width="0dp"
+        android:layout_height="36dp"
+        android:layout_weight="1"
+        android:layout_marginEnd="6dp"
+        android:background="@drawable/widget_pill_accent"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxLines="1"
+        android:paddingHorizontal="6dp"
+        android:text="+ Log"
+        android:textColor="#E7E4DD"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/qc_bill"
+        android:layout_width="0dp"
+        android:layout_height="36dp"
+        android:layout_weight="1"
+        android:layout_marginEnd="6dp"
+        android:background="@drawable/widget_pill"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxLines="1"
+        android:paddingHorizontal="6dp"
+        android:text="Bill"
+        android:textColor="#E7E4DD"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/qc_habit_1"
+        android:layout_width="0dp"
+        android:layout_height="36dp"
+        android:layout_weight="1.15"
+        android:layout_marginEnd="6dp"
+        android:background="@drawable/widget_pill"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxLines="1"
+        android:paddingHorizontal="6dp"
+        android:text="Tea · 40"
+        android:textColor="#E7E4DD"
+        android:textSize="11sp" />
+
+    <TextView
+        android:id="@+id/qc_habit_2"
+        android:layout_width="0dp"
+        android:layout_height="36dp"
+        android:layout_weight="1.15"
+        android:background="@drawable/widget_pill"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxLines="1"
+        android:paddingHorizontal="6dp"
+        android:text="Khaja · 150"
+        android:textColor="#E7E4DD"
+        android:textSize="11sp" />
+</LinearLayout>
