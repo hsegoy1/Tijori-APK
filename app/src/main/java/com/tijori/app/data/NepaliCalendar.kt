@@ -17,7 +17,9 @@ data class BsDate(
 data class RentRemainingMonth(
     val absKey: Int,
     val remaining: Double
-)
+) {
+    val label: String get() = NepaliCalendar.absToLabel(absKey)
+}
 
 data class RentAllocationResult(
     val plan: List<RentAllocationItem>,
