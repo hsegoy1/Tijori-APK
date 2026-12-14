@@ -60,7 +60,7 @@ object FinanceEngine {
                 "adjustment" -> balances[e.account] = (balances[e.account] ?: 0.0) + amt
             }
         }
-     return balances
+        return balances
     }
 
     fun computeRawBalances(entries: List<Entry>): Pair<Double, Double> {
