@@ -60,8 +60,15 @@ object FinanceEngine {
                 "adjustment" -> balances[e.account] = (balances[e.account] ?: 0.0) + amt
             }
         }
-        return balances
+     return balances
     }
+
+    fun computeRawBalances(entries: List<Entry>): Pair<Double, Double> {
+        val bals = computeAccountBalances(entries)
+        return (bals["Bank"] ?: 0.0) to (bals["Credit Card"] ?: 0.0)
+    }
+
+    fun computeUnpaidCcItems(entries: List<Entry>): List<UnpaidCcItem> = getUnpaidCcItems(entries)
 
     fun computeSummary(entries: List<Entry>): BalancesSummary {
         val bals = computeAccountBalances(entries)
