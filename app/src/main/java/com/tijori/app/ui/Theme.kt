@@ -14,14 +14,20 @@ import androidx.compose.ui.unit.sp
 object TijoriColors {
     val Bg = Color(0xFF000000)
     val Surface = Color(0xFF161A1E)
-    val SurfaceAlt = Color(0xFF1E2329)
-    val Hairline = Color(0xFF222730)
+    val SurfaceAlt = Color(0xFF1F252C)
+    val SegActive = Color(0xFF2B3440)
+    val Hairline = Color(0xFF252C35)
     val Text = Color(0xFFE7E4DD)
-    val TextDim = Color(0xFF8B9099)
-    val Accent = Color(0xFF3E7C59)
-    val AccentSoft = Color(0xFF1B3327)
-    val Due = Color(0xFFC1613D)
-    val DueSoft = Color(0xFF331D16)
+    val TextBright = Color(0xFFF5F3EE)
+    val TextDim = Color(0xFF9399A3)
+    val Accent = Color(0xFF52B788)
+    val AccentSolid = Color(0xFF3E7C59)
+    val AccentSoft = Color(0xFF204231)
+    val AccentBorder = Color(0xFF52B788)
+    val Due = Color(0xFFE07A55)
+    val DueSolid = Color(0xFFC1613D)
+    val DueSoft = Color(0xFF3A2018)
+    val DueBorder = Color(0xFFE07A55)
     val ChartBarMuted = Color(0xFF343B45)
     val GridLine = Color(0x0FFFFFFF)
 }
@@ -35,7 +41,7 @@ object TijoriDimens {
 
 private val TijoriDarkScheme = darkColorScheme(
     primary = TijoriColors.Accent,
-    onPrimary = TijoriColors.Text,
+    onPrimary = TijoriColors.Bg,
     secondary = TijoriColors.TextDim,
     background = TijoriColors.Bg,
     onBackground = TijoriColors.Text,
@@ -59,14 +65,14 @@ private val TijoriTypography = Typography(
         fontSize = 38.sp,
         letterSpacing = (-1).sp,
         fontFeatureSettings = "tnum",
-        color = TijoriColors.Text
+        color = TijoriColors.TextBright
     ),
     headlineSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
         fontSize = 22.sp,
         letterSpacing = (-0.4).sp,
-        color = TijoriColors.Text
+        color = TijoriColors.TextBright
     ),
     titleMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,

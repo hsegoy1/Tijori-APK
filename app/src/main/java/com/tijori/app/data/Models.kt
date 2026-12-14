@@ -114,6 +114,8 @@ data class AiInsightDoc(
     val periodSpend: Double = 0.0,
     val periodIncome: Double = 0.0,
     val tip: String = "",
+    val widgetBrief: String = "",
+    val followUpCheck: String = "",
     val insights: List<InsightItem> = emptyList(),
     val patterns: List<PatternItem> = emptyList(),
     val lifestyleCoach: LifestyleCoach? = null,
@@ -250,4 +252,92 @@ fun formatIndianNumber(value: Double): String {
         "$sb,$last3"
     }
     return if (frac == 0) intPart else "$intPart.${frac.toString().padStart(2, '0')}"
+}
+
+data class DayRhythmPoint(
+    val isoDate: String,
+    val dayInitial: String,
+    val spend: Double,
+    val status: String // "NO_SPEND", "LIGHT", "HEAVY", "EMPTY"
+)
+
+data class SplitPersonInput(
+    val id: String = System.nanoTime().toString(),
+    val name: String = "",
+    val amountTxt: String = ""
+)
+
+/**
+ * Safe recursive-descent arithmetic evaluator for quick inline math like "250+180", "1200/3", "(150+50)*2".
+ * Returns null if blank or invalid.
+ */
+fun evaluateAmountExpr(raw: String): Double? {
+    val clean = raw.replace(",", "").replace(" ", "").trim()
+    if (clean.isEmpty()) return null
+    clean.toDoubleOrNull()?.let { return if (it.isFinite()) it else null }
+    var pos = 0
+    fun peek(): Char? = if (pos < clean.length) clean[pos] else null
+
+    fun parseNumber(): Double? {
+        val start = pos
+        if (peek() == '+' || peek() == '-') pos++
+        var dots = 0
+        while (pos < clean.length && (clean[pos].isDigit() || clean[pos] == '.')) {
+            if (clean[pos] == '.') dots++
+            pos++
+        }
+        if (pos == start || dots > 1) return null
+        return clean.substring(start, pos).toDoubleOrNull()
+    }
+
+    var parseExprFn: (() -> Double?)? = null
+
+    fun parseFactor(): Double? {
+        return when (peek()) {
+            '(' -> {
+                pos++
+                val v = parseExprFn?.invoke() ?: return null
+                if (peek() == ')') pos++
+                v
+            }
+            '+' -> { pos++; parseFactor() }
+            '-' -> { pos++; parseFactor()?.let { -it } }
+            else -> parseNumber()
+        }
+    }
+
+    fun parseTerm(): Double? {
+        var left = parseFactor() ?: return null
+        while (peek() == '*' || peek() == '/' || peek() == 'x' || peek() == 'X') {
+            val op = clean[pos++]
+            val right = parseFactor() ?: return null
+            left = if (op == '/') {
+                if (right == 0.0) return null else left / right
+            } else left * right
+        }
+        return left
+    }
+
+    parseExprFn = {
+        var left = parseTerm()
+        if (left != null) {
+            while (peek() == '+' || peek() == '-') {
+                val op = clean[pos++]
+                val right = parseTerm()
+                if (right == null) { left = null; break }
+                left = if (op == '+') left + right else left - right
+            }
+        }
+        left
+    }
+
+    val result = parseExprFn.invoke() ?: return null
+    if (pos != clean.length || !result.isFinite()) return null
+    return kotlin.math.round(result * 100.0) / 100.0
+}
+
+fun hasMathOperator(raw: String): Boolean {
+    val s = raw.trim()
+    if (s.length < 2) return false
+    return s.drop(1).any { it == '+' || it == '-' || it == '*' || it == '/' || it == 'x' || it == 'X' }
 }

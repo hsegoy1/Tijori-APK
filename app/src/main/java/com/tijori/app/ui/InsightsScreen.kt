@@ -93,12 +93,12 @@ fun InsightsScreen(vm: TijoriViewModel) {
                 listOf("daily" to "Daily", "weekly" to "Weekly", "monthly" to "Monthly").forEach { (key, lbl) ->
                     val active = period == key
                     val pillBg by animateColorAsState(
-                        targetValue = if (active) TijoriColors.SurfaceAlt else TijoriColors.Surface,
+                        targetValue = if (active) TijoriColors.SegActive else TijoriColors.Surface,
                         animationSpec = tween(200),
                         label = "insBg$key"
                     )
                     val txtCol by animateColorAsState(
-                        targetValue = if (active) TijoriColors.Accent else TijoriColors.TextDim,
+                        targetValue = if (active) TijoriColors.TextBright else TijoriColors.TextDim,
                         animationSpec = tween(200),
                         label = "insTxt$key"
                     )
@@ -216,7 +216,19 @@ fun InsightsScreen(vm: TijoriViewModel) {
                                 ) {
                                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Text("Next action", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Accent)
-                                        Text(doc.tip, fontSize = 13.sp, color = TijoriColors.Text)
+                                        Text(doc.tip, fontSize = 13.sp, color = TijoriColors.TextBright)
+                                    }
+                                }
+                            }
+                            if (doc.followUpCheck.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = TijoriColors.Bg,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("Follow-up vs prior report", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextDim)
+                                        Text(doc.followUpCheck, fontSize = 12.5.sp, color = TijoriColors.Text)
                                     }
                                 }
                             }

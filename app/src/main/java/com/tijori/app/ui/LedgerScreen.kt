@@ -6,6 +6,7 @@ import android.content.Intent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -18,6 +19,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,6 +42,7 @@ import java.util.Locale
 @Composable
 fun LedgerScreen(vm: TijoriViewModel) {
     val entries by vm.entries.collectAsState()
+    val isSyncing by vm.isSyncing.collectAsState()
     val hidden by vm.privacyHidden.collectAsState()
     val context = LocalContext.current
 
@@ -85,6 +88,11 @@ fun LedgerScreen(vm: TijoriViewModel) {
         }
     }
 
+    PullToRefreshBox(
+        isRefreshing = isSyncing,
+        onRefresh = { vm.syncNow(silent = false) },
+        modifier = Modifier.fillMaxSize()
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -242,6 +250,8 @@ fun LedgerScreen(vm: TijoriViewModel) {
                 }
             }
         }
+    }
+
     }
 
     if (confirmDeleteId != null) {

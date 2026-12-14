@@ -7,7 +7,6 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -15,6 +14,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -40,12 +41,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.fragment.app.FragmentActivity
 import com.tijori.app.ui.*
 import java.io.File
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val vm: TijoriViewModel by viewModels()
     private var pendingCameraFile: File? = null
+    private var isLockedState by mutableStateOf(false)
+    private var suppressNextRelock = false
 
     private val requestNotifPerm = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -93,16 +97,59 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        if (vm.repo.security.isLockEnabled()) {
+            isLockedState = true
+        }
+
         handleDeepLink(intent)
 
         setContent {
             TijoriTheme {
-                TijoriRootScaffold(
-                    vm = vm,
-                    onSnapBillClick = { startCameraCapture() },
-                    onPickGalleryClick = { startGalleryPick() }
-                )
+                Box(modifier = Modifier.fillMaxSize().background(TijoriColors.Bg)) {
+                    TijoriRootScaffold(
+                        vm = vm,
+                        onSnapBillClick = { startCameraCapture() },
+                        onPickGalleryClick = { startGalleryPick() }
+                    )
+
+                    AnimatedVisibility(
+                        visible = isLockedState,
+                        enter = fadeIn(tween(140)),
+                        exit = fadeOut(tween(180))
+                    ) {
+                        val bioAvailable = remember { canUseBiometric() && vm.repo.security.isBiometricEnabled() }
+                        LaunchedEffect(isLockedState) {
+                            if (isLockedState && bioAvailable) {
+                                triggerBiometricPrompt()
+                            }
+                        }
+                        AppLockOverlay(
+                            showBiometricButton = bioAvailable,
+                            onBiometricClick = { triggerBiometricPrompt() },
+                            onVerifyPin = { pin -> vm.repo.security.verifyPin(pin) },
+                            onUnlocked = { isLockedState = false }
+                        )
+                    }
+                }
             }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!suppressNextRelock && !isLockedState && vm.repo.security.isLockEnabled()) {
+            vm.repo.security.recordBackgroundTimestamp()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (suppressNextRelock) {
+            suppressNextRelock = false
+            return
+        }
+        if (!isLockedState && vm.repo.security.shouldRelockAfterBackground()) {
+            isLockedState = true
         }
     }
 
@@ -111,15 +158,47 @@ class MainActivity : ComponentActivity() {
         handleDeepLink(intent)
     }
 
+    private fun canUseBiometric(): Boolean {
+        val mgr = BiometricManager.from(this)
+        val res = mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK)
+        return res == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    private fun triggerBiometricPrompt() {
+        try {
+            val executor = ContextCompat.getMainExecutor(this)
+            val prompt = BiometricPrompt(
+                this,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        isLockedState = false
+                    }
+                }
+            )
+            val info = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock Tijori")
+                .setSubtitle("Use fingerprint or tap Use PIN")
+                .setNegativeButtonText("Use PIN")
+                .build()
+            prompt.authenticate(info)
+        } catch (ignored: Exception) {}
+    }
+
     private fun handleDeepLink(intent: Intent?) {
         when (intent?.getStringExtra(EXTRA_ACTION)) {
             ACTION_QUICK_LOG -> vm.openQuickLog()
             ACTION_SNAP_BILL -> startCameraCapture()
             ACTION_REVIEW_RECEIPT -> vm.openReceiptReviewById(intent.getStringExtra(EXTRA_RECEIPT_ID))
+            ACTION_OPEN_RENT -> vm.openRentTab()
+            ACTION_OPEN_PEOPLE -> vm.openPeopleTab()
+            ACTION_OPEN_PAY_CC -> vm.openPayCc()
+            ACTION_OPEN_INSIGHTS -> vm.openInsightsTab()
         }
     }
 
     private fun startCameraCapture() {
+        suppressNextRelock = true
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (granted) launchNativeCamera()
         else requestCameraPerm.launch(Manifest.permission.CAMERA)
@@ -127,6 +206,7 @@ class MainActivity : ComponentActivity() {
 
     private fun launchNativeCamera() {
         try {
+            suppressNextRelock = true
             val dir = File(filesDir, "receipts").apply { mkdirs() }
             val file = File(dir, "rcpt_${System.currentTimeMillis()}.jpg")
             pendingCameraFile = file
@@ -138,6 +218,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startGalleryPick() {
+        suppressNextRelock = true
         pickGalleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
 
@@ -158,6 +239,10 @@ class MainActivity : ComponentActivity() {
         const val ACTION_QUICK_LOG = "quick_log"
         const val ACTION_SNAP_BILL = "snap_bill"
         const val ACTION_REVIEW_RECEIPT = "review_receipt"
+        const val ACTION_OPEN_RENT = "open_rent"
+        const val ACTION_OPEN_PEOPLE = "open_people"
+        const val ACTION_OPEN_PAY_CC = "open_pay_cc"
+        const val ACTION_OPEN_INSIGHTS = "open_insights"
     }
 }
 
@@ -175,13 +260,11 @@ private fun TijoriRootScaffold(
     val showPayCc by vm.showPayCcSheet.collectAsState()
     val showReconcile by vm.showReconcileSheet.collectAsState()
     val showAiChat by vm.showAiChatSheet.collectAsState()
+    val showSettings by vm.showSettingsSheet.collectAsState()
     val reviewingReceipt by vm.reviewingReceipt.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
+    val lastDeleted by vm.lastDeletedEntry.collectAsState()
 
-    // Hardware / gesture Back button navigation:
-    // Any open sheet/dialog intercepts Back first automatically.
-    // On Insights / Rent / Ledger -> returns smoothly to Home instead of exiting.
-    // Inside Spend Detail -> closes detail back to Home.
     BackHandler(enabled = !showSpendDetail && tab != AppTab.Home) {
         vm.selectTab(AppTab.Home)
     }
@@ -190,10 +273,20 @@ private fun TijoriRootScaffold(
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
-    LaunchedEffect(toastMsg) {
+    LaunchedEffect(toastMsg, lastDeleted) {
         val m = toastMsg
         if (!m.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(m, duration = SnackbarDuration.Short)
+            val canUndo = lastDeleted != null
+            val res = snackbarHostState.showSnackbar(
+                message = m,
+                actionLabel = if (canUndo) "Undo" else null,
+                duration = if (canUndo) SnackbarDuration.Long else SnackbarDuration.Short
+            )
+            if (res == SnackbarResult.ActionPerformed && canUndo) {
+                vm.undoDelete()
+            } else {
+                vm.clearUndoBuffer()
+            }
             vm.clearToast()
         }
     }
@@ -205,7 +298,8 @@ private fun TijoriRootScaffold(
                 Snackbar(
                     snackbarData = data,
                     containerColor = TijoriColors.SurfaceAlt,
-                    contentColor = TijoriColors.Text
+                    contentColor = TijoriColors.TextBright,
+                    actionColor = TijoriColors.Accent
                 )
             }
         },
@@ -224,8 +318,8 @@ private fun TijoriRootScaffold(
                 FloatingActionButton(
                     onClick = { vm.openQuickLog() },
                     shape = CircleShape,
-                    containerColor = TijoriColors.Accent,
-                    contentColor = TijoriColors.Text,
+                    containerColor = TijoriColors.AccentSolid,
+                    contentColor = TijoriColors.TextBright,
                     elevation = FloatingActionButtonDefaults.elevation(0.dp, 0.dp, 0.dp, 0.dp)
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = "Add entry", modifier = Modifier.size(26.dp))
@@ -253,7 +347,7 @@ private fun TijoriRootScaffold(
                             icon = { Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp)) },
                             label = { Text(label, fontSize = 11.sp) },
                             colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = TijoriColors.Accent,
+                                selectedIconColor = TijoriColors.TextBright,
                                 selectedTextColor = TijoriColors.Accent,
                                 unselectedIconColor = TijoriColors.TextDim,
                                 unselectedTextColor = TijoriColors.TextDim,
@@ -340,5 +434,8 @@ private fun TijoriRootScaffold(
     }
     if (showAiChat) {
         AiChatSheet(vm = vm)
+    }
+    if (showSettings) {
+        SecurityAndAiSettingsSheet(vm = vm)
     }
 }

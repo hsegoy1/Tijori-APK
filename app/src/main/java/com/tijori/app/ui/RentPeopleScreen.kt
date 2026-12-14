@@ -19,6 +19,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -67,7 +68,7 @@ fun RentPeopleScreen(vm: TijoriViewModel) {
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(if (active) TijoriColors.SurfaceAlt else TijoriColors.Surface)
+                            .background(if (active) TijoriColors.SegActive else TijoriColors.Surface)
                             .clickable { vm.setRentPeopleSubTab(idx) }
                             .padding(vertical = 10.dp),
                         contentAlignment = Alignment.Center
@@ -76,7 +77,7 @@ fun RentPeopleScreen(vm: TijoriViewModel) {
                             text = lbl,
                             fontSize = 13.5.sp,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (active) TijoriColors.Accent else TijoriColors.TextDim
+                            color = if (active) TijoriColors.TextBright else TijoriColors.TextDim
                         )
                     }
                 }

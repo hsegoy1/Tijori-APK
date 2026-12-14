@@ -295,8 +295,60 @@ object FirestoreRestClient {
             add("periodSpend", fsNum(doc.periodSpend))
             add("periodIncome", fsNum(doc.periodIncome))
             add("tip", fsStr(doc.tip))
+            if (doc.widgetBrief.isNotBlank()) add("widgetBrief", fsStr(doc.widgetBrief))
+            if (doc.followUpCheck.isNotBlank()) add("followUpCheck", fsStr(doc.followUpCheck))
             add("insights", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", insArr) }) })
             add("patterns", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", patArr) }) })
+
+            doc.lifestyleCoach?.let { lc ->
+                val swapsArr = JsonArray()
+                for (s in lc.smartSwaps) {
+                    val sf = JsonObject().apply {
+                        add("insteadOf", fsStr(s.insteadOf))
+                        add("tryThis", fsStr(s.tryThis))
+                        add("monthlySavingRs", fsNum(s.monthlySavingRs))
+                        add("lifeBenefit", fsStr(s.lifeBenefit))
+                    }
+                    swapsArr.add(JsonObject().apply { add("mapValue", JsonObject().apply { add("fields", sf) }) })
+                }
+                val lcf = JsonObject().apply {
+                    add("foodAudit", fsStr(lc.foodAudit))
+                    add("healthAndFitness", fsStr(lc.healthAndFitness))
+                    add("spendingHabits", fsStr(lc.spendingHabits))
+                    add("smartSwaps", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", swapsArr) }) })
+                }
+                add("lifestyleCoach", JsonObject().apply { add("mapValue", JsonObject().apply { add("fields", lcf) }) })
+            }
+
+            doc.forecast?.let { fc ->
+                val fcf = JsonObject().apply {
+                    add("expectedTotal", fsNum(fc.expectedTotal))
+                    add("rationale", fsStr(fc.rationale))
+                    add("upcomingFixed", fsStr(fc.upcomingFixed))
+                    add("riskDays", fsStr(fc.riskDays))
+                }
+                add("forecast", JsonObject().apply { add("mapValue", JsonObject().apply { add("fields", fcf) }) })
+            }
+
+            doc.trajectory?.let { tr ->
+                val trf = JsonObject().apply {
+                    add("direction", fsStr(tr.direction))
+                    add("evidence", fsStr(tr.evidence))
+                }
+                add("trajectory", JsonObject().apply { add("mapValue", JsonObject().apply { add("fields", trf) }) })
+            }
+
+            if (doc.watchlist.isNotEmpty()) {
+                val wlArr = JsonArray()
+                for (w in doc.watchlist) {
+                    val wf = JsonObject().apply {
+                        add("what", fsStr(w.what))
+                        add("threshold", fsStr(w.threshold))
+                    }
+                    wlArr.add(JsonObject().apply { add("mapValue", JsonObject().apply { add("fields", wf) }) })
+                }
+                add("watchlist", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", wlArr) }) })
+            }
         }
         val payload = JsonObject().apply { add("fields", fields) }
         val req = Request.Builder()
@@ -369,6 +421,8 @@ object FirestoreRestClient {
             periodSpend = readDouble(f, "periodSpend", 0.0) ?: 0.0,
             periodIncome = readDouble(f, "periodIncome", 0.0) ?: 0.0,
             tip = readStr(f, "tip", readStr(f, "tomorrowTip")),
+            widgetBrief = readStr(f, "widgetBrief", ""),
+            followUpCheck = readStr(f, "followUpCheck", ""),
             insights = insightsList,
             patterns = patternsList,
             lifestyleCoach = lc,

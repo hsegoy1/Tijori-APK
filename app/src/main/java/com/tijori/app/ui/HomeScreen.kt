@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,6 +90,11 @@ fun HomeScreen(
         )
     }
 
+    PullToRefreshBox(
+        isRefreshing = isSyncing,
+        onRefresh = { vm.syncNow(silent = false) },
+        modifier = Modifier.fillMaxSize()
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -164,12 +170,20 @@ fun HomeScreen(
                         modifier = Modifier.size(20.dp)
                     )
                 }
-                IconButton(onClick = { vm.togglePrivacy() }) {
+                IconButton(onClick = { vm.togglePrivacy() }, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = if (hidden) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                         contentDescription = "Toggle privacy",
                         tint = TijoriColors.TextDim,
                         modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(onClick = { vm.openSettings() }, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = "Lock & AI Settings",
+                        tint = TijoriColors.TextDim,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
@@ -510,6 +524,7 @@ fun HomeScreen(
 
         Spacer(Modifier.height(76.dp))
     }
+    }
 }
 
 @Composable
@@ -602,12 +617,12 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                 listOf("W", "M", "6M").forEach { opt ->
                     val active = opt == range
                     val pillBg by animateColorAsState(
-                        targetValue = if (active) TijoriColors.SurfaceAlt else TijoriColors.Surface,
+                        targetValue = if (active) TijoriColors.SegActive else TijoriColors.Surface,
                         animationSpec = tween(200),
                         label = "rangeBg$opt"
                     )
                     val txtColor by animateColorAsState(
-                        targetValue = if (active) TijoriColors.Accent else TijoriColors.TextDim,
+                        targetValue = if (active) TijoriColors.TextBright else TijoriColors.TextDim,
                         animationSpec = tween(200),
                         label = "rangeTxt$opt"
                     )

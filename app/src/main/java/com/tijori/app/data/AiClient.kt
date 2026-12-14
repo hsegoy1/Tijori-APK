@@ -31,34 +31,59 @@ data class ReceiptScanOutcome(
 )
 
 object AiClient {
-    private const val GEMINI_API_KEY = "AQ.Ab8RN6JmuqPFYWKL_lgMKXTka2j76dsdxlC03HR5o0okloP5Xg"
-    private const val OPENROUTER_API_KEY = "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"
+    private const val DEFAULT_GEMINI_KEY = "AQ.Ab8RN6JmuqPFYWKL_lgMKXTka2j76dsdxlC03HR5o0okloP5Xg"
+    private const val DEFAULT_OPENROUTER_KEY = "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"
     private const val OR_URL = "https://openrouter.ai/api/v1/chat/completions"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val gson = Gson()
     private val chatHistory = mutableListOf<Pair<String, String>>()
+
+    @Volatile private var userGeminiKeys: List<String> = emptyList()
+    @Volatile private var userOpenRouterKey: String = ""
+
+    fun configureKeys(geminiKeys: List<String>, openRouterKey: String) {
+        userGeminiKeys = geminiKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        userOpenRouterKey = openRouterKey.trim()
+    }
+
+    fun getEffectiveGeminiKeys(): List<String> {
+        val list = mutableListOf<String>()
+        list.addAll(userGeminiKeys)
+        if (DEFAULT_GEMINI_KEY !in list) list.add(DEFAULT_GEMINI_KEY)
+        return list
+    }
+
+    fun getEffectiveOpenRouterKey(): String = userOpenRouterKey.ifBlank { DEFAULT_OPENROUTER_KEY }
+
     fun clearChatHistory() { chatHistory.clear() }
 
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(75, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private val VISION_CHAIN = listOf(
-        "gemini" to "gemini-2.5-flash",
-        "gemini" to "gemini-2.5-pro",
-        "openrouter" to "moonshotai/kimi-vl-a3b-thinking:free",
-        "openrouter" to "qwen/qwen2.5-vl-72b-instruct:free",
-        "openrouter" to "google/gemma-3-27b-it:free"
+    // Reserved strictly for deep Daily / Weekly / Monthly financial analysis
+    private val DEEP_ANALYSIS_CHAIN = listOf(
+        "gemini" to "gemini-4-hydrogen",
+        "gemini" to "gemini-3.8-flash",
+        "openrouter" to "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "openrouter" to "google/gemma-4-31b-it:free"
     )
 
-    private val ANALYSIS_CHAIN = listOf(
-        "gemini" to "gemini-2.5-flash",
-        "openrouter" to "deepseek/deepseek-chat-v3-0324:free",
-        "openrouter" to "moonshotai/kimi-k2:free",
-        "openrouter" to "qwen/qwen3-235b-a22b:free",
-        "openrouter" to "meta-llama/llama-3.3-70b-instruct:free"
+    // Fast high-quota models for receipt OCR (preserves Hydrogen quota strictly for analysis)
+    private val FAST_VISION_CHAIN = listOf(
+        "gemini" to "gemini-3.5-flash-lite",
+        "gemini" to "gemini-3.1-flash-lite",
+        "openrouter" to "google/gemma-4-31b-it:free",
+        "openrouter" to "qwen/qwen2.5-vl-72b-instruct:free"
+    )
+
+    // Fast high-quota models for quick AI spending logging & chat
+    private val FAST_ENTRY_CHAIN = listOf(
+        "gemini" to "gemini-3.5-flash-lite",
+        "gemini" to "gemini-3.1-flash-lite",
+        "openrouter" to "google/gemma-4-31b-it:free"
     )
 
     fun compressReceiptToBase64(imagePath: String, maxSide: Int = 1280, quality: Int = 82): String {
@@ -114,26 +139,33 @@ object AiClient {
             Extract the store/vendor name and EVERY priced line item (or single total if one item).
             Respond ONLY with valid JSON (no markdown):
             {
-              "vendor": "Store or restaurant name",
+              "vendor": "Store/restaurant name",
+              "totalAmount": 1250,
               "date": "$today",
-              "total": 0,
               "category": "Food & Dining|Groceries|Transport|Housing & Utilities|Health & Fitness|Home & Kitchen|Family & Social|Personal Care|Shopping|Finance & Fees|Miscellaneous",
-              "subcategory": "best fit",
+              "subcategory": "best matching subcategory",
               "items": [
-                {"note": "item name", "amount": 0, "category": "Food & Dining", "subcategory": "Eating Out"}
+                {"note": "Item name", "amount": 450, "category": "Groceries", "subcategory": "Vegetables & Fruits", "date": "$today"}
               ]
             }
-            Rules: amounts in Nepalese Rupees (Rs); if discount shown use final price; date = $today unless clearly visible on receipt.
+            Rules:
+            - Currency is Nepali Rupees (NPR / Rs.). Strip Rs/NPR/commas.
+            - If the receipt shows a clear date (AD YYYY-MM-DD), use it; otherwise use "$today".
+            - Never invent items. Keep item notes concise.
         """.trimIndent()
 
-        var lastErr = "All vision models busy"
-        for ((provider, model) in VISION_CHAIN) {
+        var lastErr = "All AI vision models busy — tap Retry when online"
+        for ((provider, model) in FAST_VISION_CHAIN) {
             try {
-                val raw = if (provider == "gemini") {
-                    callGemini(model, null, prompt, b64)
-                } else {
-                    callOpenRouter(model, null, prompt, b64)
-                } ?: continue
+                val raw = callModelWithRotation(
+                    provider = provider,
+                    model = model,
+                    systemText = "You extract structured receipt line items into strict JSON.",
+                    userText = prompt,
+                    imageB64 = b64,
+                    expectJson = true,
+                    maxTokens = 2048
+                ) ?: continue
                 val obj = parseJsonObject(raw) ?: continue
                 val vendor = obj.get("vendor")?.asString?.trim().orEmpty().ifBlank { "Scanned receipt" }
                 val date = obj.get("date")?.asString?.trim()?.takeIf { it.length == 10 } ?: today
@@ -148,26 +180,28 @@ object AiClient {
                         val io = el.asJsonObject
                         val amt = io.get("amount")?.asDouble ?: 0.0
                         if (amt > 0.0) {
-                            val icat = io.get("category")?.asString?.takeIf { it.isNotBlank() } ?: cat
-                            val isub = io.get("subcategory")?.asString?.takeIf { it.isNotBlank() } ?: sub
+                            val icat = io.get("category")?.asString?.trim()?.takeIf { TijoriCategories.EXPENSE.containsKey(it) } ?: cat
+                            val isub = io.get("subcategory")?.asString?.trim()?.takeIf { it.isNotBlank() }
+                                ?: (TijoriCategories.EXPENSE[icat]?.firstOrNull() ?: sub)
                             parsedItems.add(
                                 QueuedReceiptItem(
                                     note = io.get("note")?.asString?.trim().orEmpty().ifBlank { vendor },
                                     amount = amt,
                                     category = icat,
                                     subcategory = isub,
-                                    date = date
+                                    date = io.get("date")?.asString?.trim()?.takeIf { it.length == 10 } ?: date
                                 )
                             )
                         }
                     }
                 }
-                val total = obj.get("total")?.asDouble?.takeIf { it > 0.0 }
+                val total = obj.get("totalAmount")?.asDouble?.takeIf { it > 0.0 }
                     ?: parsedItems.sumOf { it.amount }
                 if (total <= 0.0 && parsedItems.isEmpty()) continue
                 val finalItems = if (parsedItems.isEmpty()) {
                     listOf(QueuedReceiptItem(vendor, total, cat, sub, date))
                 } else parsedItems
+
                 return ReceiptScanOutcome(
                     vendor = vendor,
                     totalAmount = if (total > 0) total else finalItems.sumOf { it.amount },
@@ -187,7 +221,9 @@ object AiClient {
     fun generatePeriodInsight(
         periodType: String,
         entries: List<Entry>,
-        rentLedger: RentLedger?
+        rentLedger: RentLedger?,
+        confirmedNoSpendToday: Boolean = false,
+        priorReport: AiInsightDoc? = null
     ): AiInsightDoc {
         val today = LocalDate.now()
         val todayStr = today.toString()
@@ -205,78 +241,120 @@ object AiClient {
         val periodEntries = deduped.filter { it.date >= startDate && it.date <= todayStr }
         val periodSpend = periodEntries.filter { it.type == "expense" || it.type == "split" }.sumOf { it.amount }
         val periodIncome = periodEntries.filter { it.type == "income" }.sumOf { it.amount }
-        val summary = FinanceEngine.computeSummary(entries)
-        val rentRem = rentLedger?.let { NepaliCalendar.rentRemainingMonths(it, entries) }.orEmpty()
 
-        val recent30 = deduped.filter { (it.type == "expense" || it.type == "split") && it.date >= today.minusDays(30).toString() }
-            .sortedByDescending { it.date }
-            .take(60)
-            .map { mapOf("d" to it.date, "amt" to it.amount.toInt(), "cat" to it.category, "sub" to it.subcategory, "note" to it.note, "acc" to it.account) }
-
-        val ctx = mapOf(
-            "periodType" to periodType,
-            "periodLabel" to periodLabel,
-            "periodSpend" to periodSpend.toInt(),
-            "periodIncome" to periodIncome.toInt(),
-            "bank" to summary.bank.toInt(),
-            "ccDue" to summary.ccDue.toInt(),
-            "monthSpend" to summary.monthSpend.toInt(),
-            "prevMonthSameDaySpend" to summary.prevMonthSameDaySpend.toInt(),
-            "rentRemainingMonths" to rentRem.size,
-            "rentRemainingRs" to rentRem.sumOf { it.remaining }.toInt(),
-            "recent30DaysItems" to recent30
+        val dossier = FinanceEngine.buildAnalysisDossier(
+            periodType = periodType,
+            entries = entries,
+            rentLedger = rentLedger,
+            confirmedNoSpendToday = confirmedNoSpendToday,
+            priorReport = priorReport
         )
 
-        val prompt = """
-            You are Tijori AI — a sharp, calm personal financial analyst for someone in Kathmandu, Nepal.
-            Review their $periodType window ($periodLabel) using exact numbers from DATA. Do not nag about budgets.
-            Focus on actual spending habits, food quality (whole/protein vs khaja/tea), CC usage, rent readiness, and actionable costed swaps.
+        val systemInstruction = """
+            You are Tijori's flagship personal financial analyst for a single working professional living in Kathmandu, Nepal (currency: Rs. / NPR).
+            Tone: candid, calm, specific, zero fluff, zero generic budget lecturing.
 
-            DATA: ${gson.toJson(ctx)}
+            STRICT GROUNDING RULES:
+            1. Every claim MUST cite an exact Rs. figure, repeat count, or verbatim transaction description from <transactions> or <precomputed_stats>.
+            2. NEVER re-sum totals or invent numbers; trust <precomputed_stats> and <snapshot>.
+            3. NEVER write vague filler ("cook more", "track expenses", "exercise regularly"). If no health/gym spend exists in the data, do not invent gym commentary.
+            4. Check <prior_report>: if present, briefly evaluate whether the user followed the prior tip in "followUpCheck".
+            5. Use this exact 100-point scoring rubric for "healthScore":
+               - Spending pace vs comparable baseline (0-30 pts)
+               - Food & habit quality from actual descriptions: home groceries/protein vs khaja/tea/delivery (0-25 pts)
+               - Liquidity, Credit Card carry & BS Rent readiness (0-25 pts)
+               - Split collection & logging discipline (0-20 pts; reward confirmed_no_spend)
+            6. Output ONLY a single valid JSON object matching the exact requested keys. No markdown fences.
+        """.trimIndent()
 
-            Respond ONLY with valid JSON (no markdown):
+        val lensInstruction = when (periodType) {
+            "weekly" -> """
+                LENS: WEEKLY BEHAVIORAL AUDIT (7 days vs prior 7 days).
+                - Audit actual descriptions in <transactions>: home groceries & protein vs khaja/tea/eating out/delivery.
+                - Highlight weekday vs weekend patterns and top 2-3 repeated description leaks with counts & Rs.
+                - Give 2-3 realistic, costed smartSwaps referencing exact items from the user's own descriptions.
+            """.trimIndent()
+            "monthly" -> """
+                LENS: MONTHLY STRATEGIC CASHFLOW & FORECAST.
+                - Evaluate full-month inflow vs outflow, True Liquid shift, BS Rent & Credit Card carry, and overdue splits.
+                - Identify the top 3 recurring description drains across the full month and give realistic monthly savings swaps.
+                - Produce a grounded next-month expectedTotal forecast, upcoming fixed bills, and 2-3 sharp watchlist caps.
+            """.trimIndent()
+            else -> """
+                LENS: DAILY TACTICAL CHECK-IN (15-second evening brief).
+                - Inspect today's exact descriptions against the 7-day rhythm and 30-day daily average.
+                - Call out 1 real win or 1 real leak from today (or praise confirmed_no_spend / note if nothing logged yet).
+                - Flag any unpaid BS Rent, unpaid CC items, or overdue splits (>7 days) if actionable.
+                - Give 1 sharp, costed action for tomorrow in "tip" and a crisp <=110 char "widgetBrief" for the home-screen widget.
+            """.trimIndent()
+        }
+
+        val userPrompt = """
+            $lensInstruction
+
+            $dossier
+
+            Respond ONLY with valid JSON:
             {
               "healthScore": 0-100,
-              "healthSummary": "1 concise sentence with real Rs. numbers comparing pace",
-              "tip": "1 specific high-leverage action with a Rs. figure",
-              "insights": [{"type":"success|warning|danger|info|health","title":"short title","desc":"specific item/Rs evidence under 25 words","suggestion":"costed action"}],
-              "patterns": [{"title":"short","desc":"recurring pattern with count and Rs."}],
-              "lifestyleCoach": {
-                "foodAudit": "specific readout of whole/protein vs khaja/tea from descriptions",
-                "healthAndFitness": "brief health/gym/recovery note",
-                "spendingHabits": "micro-leaks or weekend patterns",
-                "smartSwaps": [{"insteadOf":"habit + Rs","tryThis":"swap","monthlySavingRs":500,"lifeBenefit":"benefit"}]
+              "healthSummary": "1 sharp sentence citing exact Rs. numbers and pace delta",
+              "widgetBrief": "Ultra-concise <=105 char insight + Rs. number for the 4x4 home-screen widget",
+              "tip": "1 concrete highest-leverage action with exact Rs. impact",
+              "followUpCheck": "1 short line checking progress vs prior_report tip, or empty string if none",
+              "findings": [
+                {"type":"win|leak|alert|pattern","title":"short title","desc":"specific description/Rs. evidence under 22 words","suggestion":"concrete costed action"}
+              ],
+              "foodAndHabits": {
+                "foodAudit": "specific readout comparing home groceries vs eating out/khaja using actual descriptions",
+                "spendingHabits": "micro-leaks, payment split, or weekday/weekend pattern with exact Rs.",
+                "smartSwaps": [
+                  {"insteadOf":"exact item/habit + Rs.","tryThis":"realistic Kathmandu swap","monthlySavingRs":600,"lifeBenefit":"concise benefit"}
+                ]
               },
-              "forecast": {"expectedTotal": 0, "rationale": "brief pace + upcoming rent/bills", "upcomingFixed": "rent or recurring due", "riskDays": "spike weekdays"},
-              "trajectory": {"direction": "improving|stable|declining", "evidence": "1 sentence with numbers"},
-              "watchlist": [{"what": "item to watch", "threshold": "Rs. cap"}]
+              "forecast": {"expectedTotal": 0, "rationale": "pace + upcoming rent/CC bills", "upcomingFixed": "exact rent or CC due", "riskDays": "spike weekdays"},
+              "trajectory": {"direction": "improving|stable|declining", "evidence": "1 sentence with exact numbers"},
+              "watchlist": [{"what": "specific item/description to watch", "threshold": "Rs. cap"}]
             }
         """.trimIndent()
 
-        var lastErr = "All AI models busy — try again shortly"
-        for ((provider, model) in ANALYSIS_CHAIN) {
+        var lastErr = "All AI analyst models busy — try again shortly"
+        for ((provider, model) in DEEP_ANALYSIS_CHAIN) {
             try {
-                val raw = if (provider == "gemini") {
-                    callGemini(model, "You are a financial analyst. Output ONLY valid JSON.", prompt, null)
-                } else {
-                    callOpenRouter(model, "You are a financial analyst. Output ONLY valid JSON.", prompt, null)
-                } ?: continue
+                val raw = callModelWithRotation(
+                    provider = provider,
+                    model = model,
+                    systemText = systemInstruction,
+                    userText = userPrompt,
+                    imageB64 = null,
+                    expectJson = true,
+                    maxTokens = 4096
+                ) ?: continue
                 val r = parseJsonObject(raw) ?: continue
                 val label = model.substringAfterLast("/").removeSuffix(":free")
-                val insights = r.getAsJsonArray("insights")?.mapNotNull { el ->
+
+                val findingsArr = r.getAsJsonArray("findings") ?: r.getAsJsonArray("insights")
+                val insights = findingsArr?.mapNotNull { el ->
                     val o = el.asJsonObject
+                    val rawType = o.get("type")?.asString ?: "info"
+                    val mappedType = when (rawType.lowercase()) {
+                        "win" -> "success"
+                        "leak", "alert" -> "warning"
+                        else -> rawType
+                    }
                     InsightItem(
-                        type = o.get("type")?.asString ?: "info",
+                        type = mappedType,
                         title = o.get("title")?.asString ?: "",
                         desc = o.get("desc")?.asString ?: "",
                         suggestion = o.get("suggestion")?.asString ?: ""
                     )
                 }.orEmpty()
+
                 val patterns = r.getAsJsonArray("patterns")?.mapNotNull { el ->
                     val o = el.asJsonObject
                     PatternItem(o.get("title")?.asString ?: "", o.get("desc")?.asString ?: "")
                 }.orEmpty()
-                val lcObj = r.getAsJsonObject("lifestyleCoach")
+
+                val lcObj = r.getAsJsonObject("foodAndHabits") ?: r.getAsJsonObject("lifestyleCoach")
                 val lc = if (lcObj != null) {
                     val swaps = lcObj.getAsJsonArray("smartSwaps")?.mapNotNull { el ->
                         val so = el.asJsonObject
@@ -294,6 +372,7 @@ object AiClient {
                         smartSwaps = swaps
                     )
                 } else null
+
                 val fcObj = r.getAsJsonObject("forecast")
                 val fc = if (fcObj != null) ForecastInfo(
                     expectedTotal = fcObj.get("expectedTotal")?.asDouble ?: 0.0,
@@ -301,15 +380,20 @@ object AiClient {
                     upcomingFixed = fcObj.get("upcomingFixed")?.asString ?: "",
                     riskDays = fcObj.get("riskDays")?.asString ?: ""
                 ) else null
+
                 val trObj = r.getAsJsonObject("trajectory")
                 val tr = if (trObj != null) TrajectoryInfo(
                     direction = trObj.get("direction")?.asString ?: "stable",
                     evidence = trObj.get("evidence")?.asString ?: ""
                 ) else null
+
                 val wl = r.getAsJsonArray("watchlist")?.mapNotNull { el ->
                     val wo = el.asJsonObject
                     WatchlistItem(wo.get("what")?.asString ?: "", wo.get("threshold")?.asString ?: "")
                 }.orEmpty()
+
+                val tipText = r.get("tip")?.asString ?: ""
+                val briefText = r.get("widgetBrief")?.asString?.trim().orEmpty().ifBlank { tipText.take(110) }
 
                 return AiInsightDoc(
                     periodType = periodType,
@@ -321,7 +405,9 @@ object AiClient {
                     healthSummary = r.get("healthSummary")?.asString ?: "",
                     periodSpend = periodSpend,
                     periodIncome = periodIncome,
-                    tip = r.get("tip")?.asString ?: "",
+                    tip = tipText,
+                    widgetBrief = briefText,
+                    followUpCheck = r.get("followUpCheck")?.asString?.trim().orEmpty(),
                     insights = insights,
                     patterns = patterns,
                     lifestyleCoach = lc,
@@ -382,7 +468,7 @@ object AiClient {
         }.ifBlank { "(No prior conversation)" }
 
         val systemPrompt = """
-            You are Tijori AI — a sharp, friendly financial assistant for someone in Kathmandu, Nepal. Warm casual Nepali-English tone ("bhai", plain language). You have access to ALL their real financial data below — use exact Rs. numbers, never guess.
+            You are Tijori AI — a sharp, concise financial assistant for someone in Kathmandu, Nepal. Use exact Rs. numbers from REAL DATA.
 
             === REAL DATA ===
             ${gson.toJson(ctx)}
@@ -392,30 +478,31 @@ object AiClient {
             INCOME: Salary, Gift Received, Found / Refund, Loan Repayment Received, Other Income
             ACCOUNTS: Bank (default), Credit Card (ONLY these two accounts exist)
 
-            === RENT RULES ===
-            Rent notes follow the pattern "Rent — MonthName YYYY" e.g. "Rent — Poush 2083". If asked to log rent, produce a "complete" entry with category "Housing & Utilities", subcategory "Rent", and note "Rent — MonthName Year".
-
-            === RESPOND WITH ONLY ONE VALID JSON OBJECT (no markdown, no backticks) ===
-            A) Log ONE transaction: {"type":"complete","message":"friendly confirm","data":{"type":"expense|income|collect|lending","amount":number,"account":"Bank|Credit Card","category":"...","subcategory":"...","date":"YYYY-MM-DD","note":"...","person":"only for lending/collect"}}
-            B) Need info: {"type":"clarify","message":"friendly","question":"ONE short question","suggestions":["opt1","opt2"]}
+            === RESPOND WITH ONLY ONE VALID JSON OBJECT (no markdown) ===
+            A) Log ONE transaction: {"type":"complete","message":"short confirm","data":{"type":"expense|income|collect|lending","amount":number,"account":"Bank|Credit Card","category":"...","subcategory":"...","date":"YYYY-MM-DD","note":"...","person":"only for lending/collect"}}
+            B) Need info: {"type":"clarify","message":"short","question":"ONE short question","suggestions":["opt1","opt2"]}
             C) Multiple transactions: {"type":"multi","message":"summary","entries":[{"type":"expense","amount":50,"date":"$today","note":"...","category":"...","subcategory":"...","account":"Bank"}]}
-            D) Question/analysis: {"type":"chat","message":"answer using exact REAL DATA numbers, concise and specific"}
+            D) Question/analysis: {"type":"chat","message":"answer using exact REAL DATA numbers"}
             E) Delete request: {"type":"action","action":"delete_last","targetId":"id from recentTransactions","message":"confirm what will be deleted"}
 
-            RULES: default account=Bank unless user says "card"/"credit card"/"cc"; default date=$today; "spent/bought/paid/ate/had"->expense; "got back/collected/received from [person]"->collect; "lent/gave [person]"->lending; "salary/bonus/received"->income; if user mentions 2+ items with prices (e.g. "200 tea and 350 momo"), use "multi".
+            RULES: default account=Bank unless user says "card"/"credit card"/"cc"; default date=$today; "spent/bought/paid/ate/had"->expense; "got back/collected/received from [person]"->collect; "lent/gave [person]"->lending; "salary/bonus"->income; 2+ items with prices -> "multi".
         """.trimIndent()
 
         val userPrompt = "=== HISTORY ===\n$historyText\n\n=== CURRENT MESSAGE ===\n\"$text\"\n\nRespond ONLY with the JSON object."
 
         chatHistory.add("user" to text)
         var lastErr = "AI is offline or busy — try again in a minute"
-        for ((provider, model) in ANALYSIS_CHAIN) {
+        for ((provider, model) in FAST_ENTRY_CHAIN) {
             try {
-                val raw = if (provider == "gemini") {
-                    callGemini(model, systemPrompt, userPrompt, null, expectJson = true)
-                } else {
-                    callOpenRouter(model, systemPrompt, userPrompt, null, expectJson = true)
-                } ?: continue
+                val raw = callModelWithRotation(
+                    provider = provider,
+                    model = model,
+                    systemText = systemPrompt,
+                    userText = userPrompt,
+                    imageB64 = null,
+                    expectJson = true,
+                    maxTokens = 1500
+                ) ?: continue
                 val obj = parseJsonObject(raw) ?: continue
                 val modelLabel = model.substringAfterLast("/").removeSuffix(":free")
                 val rType = obj.get("type")?.asString?.trim().orEmpty().ifBlank { "chat" }
@@ -472,14 +559,37 @@ object AiClient {
         throw RuntimeException(lastErr)
     }
 
-    private fun callGemini(
+    private fun callModelWithRotation(
+        provider: String,
         model: String,
         systemText: String?,
         userText: String,
         imageB64: String?,
-        expectJson: Boolean = true
+        expectJson: Boolean,
+        maxTokens: Int
     ): String? {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(model, "UTF-8")}:generateContent?key=${URLEncoder.encode(GEMINI_API_KEY, "UTF-8")}"
+        if (provider == "gemini") {
+            val keys = getEffectiveGeminiKeys()
+            for (apiKey in keys) {
+                val res = callGemini(apiKey, model, systemText, userText, imageB64, expectJson, maxTokens)
+                if (!res.isNullOrBlank()) return res
+            }
+            return null
+        } else {
+            return callOpenRouter(getEffectiveOpenRouterKey(), model, systemText, userText, imageB64, expectJson, maxTokens)
+        }
+    }
+
+    private fun callGemini(
+        apiKey: String,
+        model: String,
+        systemText: String?,
+        userText: String,
+        imageB64: String?,
+        expectJson: Boolean = true,
+        maxTokens: Int = 4096
+    ): String? {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(model, "UTF-8")}:generateContent?key=${URLEncoder.encode(apiKey, "UTF-8")}"
         val parts = JsonArray().apply {
             add(JsonObject().apply { addProperty("text", userText) })
             if (!imageB64.isNullOrBlank()) {
@@ -498,8 +608,8 @@ object AiClient {
         val payload = JsonObject().apply {
             add("contents", JsonArray().apply { add(content) })
             add("generationConfig", JsonObject().apply {
-                addProperty("temperature", 0.15)
-                addProperty("maxOutputTokens", 4096)
+                addProperty("temperature", 0.2)
+                addProperty("maxOutputTokens", maxTokens)
                 if (expectJson) addProperty("responseMimeType", "application/json")
             })
             if (!systemText.isNullOrBlank()) {
@@ -520,11 +630,13 @@ object AiClient {
     }
 
     private fun callOpenRouter(
+        apiKey: String,
         model: String,
         systemText: String?,
         userText: String,
         imageB64: String?,
-        expectJson: Boolean = true
+        expectJson: Boolean = true,
+        maxTokens: Int = 4000
     ): String? {
         val messages = JsonArray()
         if (!systemText.isNullOrBlank()) {
@@ -557,15 +669,15 @@ object AiClient {
         val payload = JsonObject().apply {
             addProperty("model", model)
             add("messages", messages)
-            addProperty("temperature", 0.15)
-            addProperty("max_tokens", 4000)
+            addProperty("temperature", 0.2)
+            addProperty("max_tokens", maxTokens)
             if (expectJson && imageB64 == null) {
                 add("response_format", JsonObject().apply { addProperty("type", "json_object") })
             }
         }
         val req = Request.Builder()
             .url(OR_URL)
-            .addHeader("Authorization", "Bearer $OPENROUTER_API_KEY")
+            .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("HTTP-Referer", "https://tijori-11a51.web.app")
             .addHeader("X-Title", "Tijori")
             .post(payload.toString().toRequestBody(JSON_MEDIA))

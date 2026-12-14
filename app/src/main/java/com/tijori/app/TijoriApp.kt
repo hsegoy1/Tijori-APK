@@ -9,14 +9,17 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import com.tijori.app.data.TijoriRepository
+import com.tijori.app.worker.AutoInsightWorker
 import com.tijori.app.worker.SyncWorker
 import java.util.concurrent.TimeUnit
 
 class TijoriApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        TijoriRepository.get(this)
         createChannels()
-        schedulePeriodicSync()
+        scheduleWorkers()
     }
 
     private fun createChannels() {
@@ -33,17 +36,28 @@ class TijoriApp : Application() {
         }
     }
 
-    private fun schedulePeriodicSync() {
+    private fun scheduleWorkers() {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
-        val req = PeriodicWorkRequestBuilder<SyncWorker>(1, TimeUnit.HOURS)
+
+        val syncReq = PeriodicWorkRequestBuilder<SyncWorker>(1, TimeUnit.HOURS)
             .setConstraints(constraints)
             .build()
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
             "tijori_periodic_sync",
             ExistingPeriodicWorkPolicy.KEEP,
-            req
+            syncReq
+        )
+
+        // Automated Daily / Weekly / Monthly AI Analyst (gemini-4-hydrogen)
+        val insightReq = PeriodicWorkRequestBuilder<AutoInsightWorker>(6, TimeUnit.HOURS)
+            .setConstraints(constraints)
+            .build()
+        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+            "tijori_auto_insights",
+            ExistingPeriodicWorkPolicy.KEEP,
+            insightReq
         )
     }
 

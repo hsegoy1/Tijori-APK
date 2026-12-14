@@ -43,6 +43,9 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     private val _editingEntry = MutableStateFlow<Entry?>(null)
     val editingEntry: StateFlow<Entry?> = _editingEntry.asStateFlow()
 
+    private val _prefillEntry = MutableStateFlow<Entry?>(null)
+    val prefillEntry: StateFlow<Entry?> = _prefillEntry.asStateFlow()
+
     private val _showPayCcSheet = MutableStateFlow(false)
     val showPayCcSheet: StateFlow<Boolean> = _showPayCcSheet.asStateFlow()
 
@@ -51,6 +54,9 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _showAiChatSheet = MutableStateFlow(false)
     val showAiChatSheet: StateFlow<Boolean> = _showAiChatSheet.asStateFlow()
+
+    private val _showSettingsSheet = MutableStateFlow(false)
+    val showSettingsSheet: StateFlow<Boolean> = _showSettingsSheet.asStateFlow()
 
     private val _reviewingReceipt = MutableStateFlow<QueuedReceipt?>(null)
     val reviewingReceipt: StateFlow<QueuedReceipt?> = _reviewingReceipt.asStateFlow()
@@ -64,20 +70,23 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    private val _lastDeletedEntry = MutableStateFlow<Entry?>(null)
+    val lastDeletedEntry: StateFlow<Entry?> = _lastDeletedEntry.asStateFlow()
+
     private val _isRegeneratingInsight = MutableStateFlow(false)
     val isRegeneratingInsight: StateFlow<Boolean> = _isRegeneratingInsight.asStateFlow()
 
     private val _aiChatResult = MutableStateFlow<AiChatActionResult?>(null)
     val aiChatResult: StateFlow<AiChatActionResult?> = _aiChatResult.asStateFlow()
 
-    private val _prefillEntry = MutableStateFlow<Entry?>(null)
-    val prefillEntry: StateFlow<Entry?> = _prefillEntry.asStateFlow()
-
     private val _aiChatLoading = MutableStateFlow(false)
     val aiChatLoading: StateFlow<Boolean> = _aiChatLoading.asStateFlow()
 
     init {
-        syncNow(silent = true)
+        viewModelScope.launch {
+            repo.syncWithFirestoreNow()
+            try { repo.runScheduledInsightsIfDue() } catch (ignored: Exception) {}
+        }
     }
 
     fun selectTab(tab: AppTab) {
@@ -95,6 +104,11 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         _showSpendDetail.value = false
         _rentPeopleSubTab.value = 1
         _selectedTab.value = AppTab.RentPeople
+    }
+
+    fun openInsightsTab() {
+        _showSpendDetail.value = false
+        _selectedTab.value = AppTab.Insights
     }
 
     fun setRentPeopleSubTab(idx: Int) { _rentPeopleSubTab.value = idx }
@@ -143,6 +157,9 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun openAiChat() { _showAiChatSheet.value = true }
     fun closeAiChat() { _showAiChatSheet.value = false }
 
+    fun openSettings() { _showSettingsSheet.value = true }
+    fun closeSettings() { _showSettingsSheet.value = false }
+
     fun openSpendDetail() { _showSpendDetail.value = true }
     fun closeSpendDetail() { _showSpendDetail.value = false }
 
@@ -155,7 +172,12 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun closeReceiptReview() { _reviewingReceipt.value = null }
 
     fun clearToast() { _toastMessage.value = null }
-    fun showMessage(msg: String) { _toastMessage.value = msg }
+    fun clearUndoBuffer() { _lastDeletedEntry.value = null }
+
+    fun showMessage(msg: String) {
+        _lastDeletedEntry.value = null
+        _toastMessage.value = msg
+    }
 
     fun syncNow(silent: Boolean = false) {
         viewModelScope.launch {
@@ -176,12 +198,20 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun saveSplitEntries(entriesList: List<Entry>) {
         repo.addEntriesOfflineFirst(entriesList)
         closeQuickLog()
-        showMessage("Split saved")
+        showMessage("Split saved (${entriesList.size} ${if (entriesList.size == 1) "person" else "people"})")
     }
 
     fun deleteEntry(id: String) {
-        repo.deleteEntryOfflineFirst(id)
-        showMessage("Deleted")
+        val deleted = repo.deleteEntryOfflineFirst(id)
+        _lastDeletedEntry.value = deleted
+        _toastMessage.value = "Entry deleted"
+    }
+
+    fun undoDelete() {
+        val item = _lastDeletedEntry.value ?: return
+        _lastDeletedEntry.value = null
+        repo.restoreEntryOfflineFirst(item)
+        showMessage("Restored entry")
     }
 
     fun payCreditCard(amount: Double, note: String) {
@@ -287,9 +317,24 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             _isRegeneratingInsight.value = true
             val res = repo.regenerateInsightNow(periodType)
             _isRegeneratingInsight.value = false
-            res.onSuccess { showMessage("AI analysis updated") }
+            res.onSuccess { showMessage("AI analysis updated (${it.model})") }
             res.onFailure { e -> showMessage(e.message ?: "Offline — try when online") }
         }
+    }
+
+    fun runAutoInsightCheckNow() {
+        if (_isRegeneratingInsight.value) return
+        viewModelScope.launch {
+            _isRegeneratingInsight.value = true
+            val ran = try { repo.runScheduledInsightsIfDue() } catch (ignored: Exception) { 0 }
+            _isRegeneratingInsight.value = false
+            showMessage(if (ran > 0) "Generated $ran scheduled report${if (ran > 1) "s" else ""}" else "All scheduled reports up to date")
+        }
+    }
+
+    fun saveApiKeys(geminiMultiline: String, openRouterKey: String) {
+        repo.saveApiKeys(geminiMultiline, openRouterKey)
+        showMessage("AI keys saved")
     }
 
     fun clearAiResult() {

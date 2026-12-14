@@ -16,11 +16,17 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.time.DayOfWeek
 import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.temporal.WeekFields
+import java.util.Locale
 import kotlin.math.max
 
 class TijoriRepository(private val appContext: Context) {
-    private val db = LocalDb(appContext)
+    val db = LocalDb(appContext)
+    val security = SecurityManager(db)
     private val gson = Gson()
 
     private val _entries = MutableStateFlow<List<Entry>>(emptyList())
@@ -42,6 +48,43 @@ class TijoriRepository(private val appContext: Context) {
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
     init {
+        loadAndApplyApiKeys()
+        reloadFromLocal()
+    }
+
+    fun loadAndApplyApiKeys() {
+        val rawGemini = db.getKv("user_gemini_keys").orEmpty()
+        val keys = rawGemini.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val orKey = db.getKv("user_openrouter_key").orEmpty()
+        AiClient.configureKeys(keys, orKey)
+    }
+
+    fun getUserGeminiKeysRaw(): String = db.getKv("user_gemini_keys").orEmpty()
+    fun getUserOpenRouterKey(): String = db.getKv("user_openrouter_key").orEmpty()
+
+    fun saveApiKeys(geminiMultiline: String, openRouterKey: String) {
+        db.putKv("user_gemini_keys", geminiMultiline.trim())
+        db.putKv("user_openrouter_key", openRouterKey.trim())
+        loadAndApplyApiKeys()
+    }
+
+    fun getNoSpendDates(): Set<String> {
+        val raw = db.getKv("no_spend_dates").orEmpty()
+        return raw.split(",").map { it.trim() }.filter { it.length == 10 }.toSet()
+    }
+
+    fun markNoSpendToday() {
+        val today = todayIso()
+        val updated = (getNoSpendDates() + today).sorted().takeLast(60)
+        db.putKv("no_spend_dates", updated.joinToString(","))
+        reloadFromLocal()
+    }
+
+    fun getWidgetCycleIndex(): Int = db.getKv("widget_cycle_idx")?.toIntOrNull() ?: 0
+
+    fun bumpWidgetCycleIndex() {
+        val next = (getWidgetCycleIndex() + 1) % 5
+        db.putKv("widget_cycle_idx", next.toString())
         reloadFromLocal()
     }
 
@@ -56,7 +99,7 @@ class TijoriRepository(private val appContext: Context) {
             db.loadInsight(p)?.let { insMap[p] = it }
         }
         _insights.value = insMap
-        WidgetUpdater.updateAll(appContext, list, _pendingSyncCount.value, _receipts.value)
+        WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap)
     }
 
     private fun seedLocalRentLedger(list: List<Entry>): RentLedger {
@@ -127,6 +170,20 @@ class TijoriRepository(private val appContext: Context) {
         reloadFromLocal()
         scheduleBackgroundSync()
         return existing
+    }
+
+    fun restoreEntryOfflineFirst(entry: Entry) {
+        val restored = entry.copy(syncStatus = "PENDING")
+        db.upsertEntry(restored)
+        db.enqueueSyncOp("UPSERT_ENTRY", restored.id, gson.toJson(restored))
+        if (restored.type == "expense" && !restored.rentAllocation.isNullOrEmpty()) {
+            val cur = db.loadRentLedger() ?: _rentLedger.value
+            val next = NepaliCalendar.applyRentPlan(cur, restored.rentAllocation)
+            db.saveRentLedger(next)
+            db.enqueueSyncOp("SAVE_RENT", "current", gson.toJson(next))
+        }
+        reloadFromLocal()
+        scheduleBackgroundSync()
     }
 
     fun saveRentLedgerOfflineFirst(ledger: RentLedger) {
@@ -310,7 +367,11 @@ class TijoriRepository(private val appContext: Context) {
 
             for (p in listOf("daily", "weekly", "monthly")) {
                 try {
-                    FirestoreRestClient.fetchLatestInsight(p)?.let { db.saveInsight(p, it) }
+                    val localDoc = db.loadInsight(p)
+                    val remoteDoc = FirestoreRestClient.fetchLatestInsight(p)
+                    if (remoteDoc != null && (localDoc == null || remoteDoc.generatedAt > localDoc.generatedAt)) {
+                        db.saveInsight(p, remoteDoc)
+                    }
                 } catch (ignored: Exception) {}
             }
 
@@ -329,20 +390,89 @@ class TijoriRepository(private val appContext: Context) {
 
     suspend fun regenerateInsightNow(periodType: String): Result<AiInsightDoc> = withContext(Dispatchers.IO) {
         try {
-            val doc = AiClient.generatePeriodInsight(periodType, _entries.value, _rentLedger.value)
+            val today = todayIso()
+            val confirmedNoSpend = today in getNoSpendDates()
+            val prior = db.loadInsight(periodType)
+            val doc = AiClient.generatePeriodInsight(
+                periodType = periodType,
+                entries = _entries.value,
+                rentLedger = _rentLedger.value,
+                confirmedNoSpendToday = confirmedNoSpend,
+                priorReport = prior
+            )
             db.saveInsight(periodType, doc)
             val docId = when (periodType) {
-                "weekly" -> "${todayIso()}_native_wk"
-                "monthly" -> "${todayIso().take(7)}_native"
-                else -> todayIso()
+                "weekly" -> "${today}_native_wk"
+                "monthly" -> "${today.take(7)}_native"
+                else -> today
             }
             try { FirestoreRestClient.saveInsightDoc(periodType, docId, doc) } catch (ignored: Exception) {}
+            db.putKv("last_auto_${periodType}_key", currentPeriodCycleKey(periodType))
+            db.putKv("last_auto_insight_at", Instant.now().toString())
             reloadFromLocal()
             Result.success(doc)
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
+
+    suspend fun runScheduledInsightsIfDue(): Int = withContext(Dispatchers.IO) {
+        if (_entries.value.isEmpty()) return@withContext 0
+        val nowDate = LocalDate.now()
+        val nowTime = LocalTime.now()
+        var ran = 0
+
+        val dailyKey = currentPeriodCycleKey("daily")
+        val lastDaily = db.getKv("last_auto_daily_key")
+        val existingDailyDay = db.loadInsight("daily")?.day.orEmpty()
+        val dailyDue = (nowTime.isAfter(LocalTime.of(20, 29)) && lastDaily != dailyKey && existingDailyDay != nowDate.toString()) ||
+            (existingDailyDay.isBlank() || existingDailyDay < nowDate.minusDays(1).toString())
+        if (dailyDue) {
+            val res = regenerateInsightNow("daily")
+            if (res.isSuccess) ran++
+        }
+
+        val weeklyKey = currentPeriodCycleKey("weekly")
+        val lastWeekly = db.getKv("last_auto_weekly_key")
+        val existingWeekly = db.loadInsight("weekly")
+        val weeklyStale = existingWeekly == null || existingWeekly.day < nowDate.minusDays(7).toString()
+        val weeklyDue = ((nowDate.dayOfWeek == DayOfWeek.SUNDAY && nowTime.isAfter(LocalTime.of(17, 59))) || weeklyStale) &&
+            lastWeekly != weeklyKey
+        if (weeklyDue) {
+            val res = regenerateInsightNow("weekly")
+            if (res.isSuccess) ran++
+        }
+
+        val monthlyKey = currentPeriodCycleKey("monthly")
+        val lastMonthly = db.getKv("last_auto_monthly_key")
+        val existingMonthly = db.loadInsight("monthly")
+        val monthlyMissing = existingMonthly == null || !existingMonthly.day.startsWith(nowDate.toString().take(7))
+        val monthlyDue = ((nowDate.dayOfMonth == 1 || nowDate.dayOfMonth == 15) || monthlyMissing) &&
+            lastMonthly != monthlyKey
+        if (monthlyDue) {
+            val res = regenerateInsightNow("monthly")
+            if (res.isSuccess) ran++
+        }
+
+        ran
+    }
+
+    private fun currentPeriodCycleKey(periodType: String): String {
+        val d = LocalDate.now()
+        return when (periodType) {
+            "weekly" -> {
+                val wf = WeekFields.of(Locale.US)
+                "${d.year}-W${d.get(wf.weekOfWeekBasedYear())}"
+            }
+            "monthly" -> {
+                val half = if (d.dayOfMonth >= 15) "H2" else "H1"
+                "${d.year}-${d.monthValue}-$half"
+            }
+            else -> d.toString()
+        }
+    }
+
+    fun getLastAutoInsightTimestamp(): String = db.getKv("last_auto_insight_at").orEmpty()
 
     suspend fun runAiCommand(text: String): Result<AiChatActionResult> = withContext(Dispatchers.IO) {
         try {
@@ -355,7 +485,10 @@ class TijoriRepository(private val appContext: Context) {
     fun clearAiChat() = AiClient.clearChatHistory()
 
     fun getPrivacyHidden(): Boolean = db.getKv("privacy_hidden") == "1"
-    fun setPrivacyHidden(hidden: Boolean) = db.putKv("privacy_hidden", if (hidden) "1" else "0")
+    fun setPrivacyHidden(hidden: Boolean) {
+        db.putKv("privacy_hidden", if (hidden) "1" else "0")
+        reloadFromLocal()
+    }
 
     fun exportCsvString(): String {
         val sb = StringBuilder("id,date,type,amount,totalAmount,category,subcategory,account,person,personShare,note\n")

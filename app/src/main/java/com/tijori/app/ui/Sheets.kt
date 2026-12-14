@@ -9,14 +9,19 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -27,13 +32,22 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tijori.app.data.*
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.round
@@ -46,10 +60,10 @@ fun QuickEntrySheet(
     onSnapBillClick: () -> Unit,
     onPickGalleryClick: () -> Unit
 ) {
+    val entries by vm.entries.collectAsState()
+    val habits = remember(entries) { FinanceEngine.computeTopHabits(entries, 6) }
+    val knownPeople = remember(entries) { FinanceEngine.computePeopleSummaries(entries).map { it.name }.take(8) }
     val seed = editing ?: prefill
-    val allEntries by vm.entries.collectAsState()
-    val habits = remember(allEntries) { FinanceEngine.computeTopHabits(allEntries, 6) }
-    val knownPeople = remember(allEntries) { FinanceEngine.getKnownPeople(allEntries) }
 
     var type by remember(seed) {
         mutableStateOf(
@@ -62,7 +76,11 @@ fun QuickEntrySheet(
         )
     }
     var amountTxt by remember(seed) {
-        mutableStateOf(seed?.let { if (it.type == "split") (it.totalAmount ?: it.amount) else it.amount }?.takeIf { it > 0.0 }?.let { formatCleanNum(it) } ?: "")
+        mutableStateOf(
+            seed?.let { if (it.type == "split") (it.totalAmount ?: it.amount) else it.amount }
+                ?.takeIf { it > 0.0 }
+                ?.let { formatCleanNum(it) } ?: ""
+        )
     }
     var account by remember(seed) {
         mutableStateOf(if (seed?.type == "lending") "Lending" else (seed?.account?.takeIf { it.isNotBlank() } ?: "Bank"))
@@ -75,17 +93,23 @@ fun QuickEntrySheet(
     var subcategory by remember(seed) {
         mutableStateOf(seed?.subcategory?.takeIf { it.isNotBlank() } ?: "Eating Out")
     }
+    var showSubPicker by remember { mutableStateOf(false) }
     var dateTxt by remember(seed) { mutableStateOf(seed?.date?.takeIf { it.length == 10 } ?: todayIso()) }
+    var showDatePicker by remember { mutableStateOf(false) }
     var noteTxt by remember(seed) { mutableStateOf(seed?.note ?: "") }
 
-    var yourShareTxt by remember(editing) {
-        mutableStateOf(if (editing?.type == "split") formatCleanNum(editing.amount) else "")
+    // Multi-person Split state
+    var myShareTxt by remember(seed) {
+        mutableStateOf(if (seed?.type == "split") formatCleanNum(seed.amount) else "")
     }
-    var splitPerson by remember(editing) {
-        mutableStateOf(if (editing?.type == "split") editing.person else "")
-    }
-    var theirShareTxt by remember(editing) {
-        mutableStateOf(if (editing?.type == "split") formatCleanNum(editing.personShare ?: 0.0) else "")
+    val splitPeople = remember(seed) {
+        mutableStateListOf<SplitPersonInput>().apply {
+            if (seed?.type == "split" && seed.person.isNotBlank()) {
+                add(SplitPersonInput(name = seed.person, amountTxt = formatCleanNum(seed.personShare ?: 0.0)))
+            } else {
+                add(SplitPersonInput())
+            }
+        }
     }
 
     val catMap = if (type == "income") TijoriCategories.INCOME else TijoriCategories.EXPENSE
@@ -96,272 +120,471 @@ fun QuickEntrySheet(
         }
     }
 
+    val evaluatedAmt = remember(amountTxt) { evaluateAmountExpr(amountTxt) }
+    val showMathPreview = remember(amountTxt, evaluatedAmt) { hasMathOperator(amountTxt) && evaluatedAmt != null }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    fun submitForm() {
+        val amt = evaluateAmountExpr(amountTxt) ?: 0.0
+        if (amt <= 0.0) {
+            vm.showMessage("Enter a valid amount")
+            return
+        }
+        val safeDate = if (dateTxt.length == 10) dateTxt else todayIso()
+        val id = editing?.id ?: System.currentTimeMillis().toString()
+
+        if (type == "split") {
+            val mine = evaluateAmountExpr(myShareTxt) ?: 0.0
+            val validFriends = splitPeople.mapNotNull { sp ->
+                val pName = sp.name.trim()
+                val pAmt = evaluateAmountExpr(sp.amountTxt) ?: 0.0
+                if (pName.isNotBlank() && pAmt > 0.0) pName to pAmt else null
+            }
+            val friendsSum = validFriends.sumOf { it.second }
+            if (validFriends.isEmpty() || abs(amt - mine - friendsSum) > 1.5) {
+                vm.showMessage("Shares must add up to ${fmtRs(amt)}")
+                return
+            }
+            val baseId = editing?.id?.toLongOrNull() ?: System.currentTimeMillis()
+            val groupId = editing?.splitGroupId ?: "sg$baseId"
+            val noteFinal = noteTxt.trim().ifBlank { "Split with ${validFriends.joinToString(", ") { it.first }}" }
+            val splitList = validFriends.mapIndexed { idx, (pName, pShare) ->
+                Entry(
+                    id = if (idx == 0 && editing != null) editing.id else (baseId + idx).toString(),
+                    date = safeDate,
+                    type = "split",
+                    amount = mine,
+                    totalAmount = amt,
+                    category = category,
+                    subcategory = subcategory,
+                    account = sourceAcc,
+                    person = pName,
+                    personShare = pShare,
+                    splitGroupId = groupId,
+                    note = noteFinal,
+                    syncStatus = "PENDING"
+                )
+            }
+            if (splitList.size == 1 && editing != null) {
+                vm.saveEntry(splitList.first(), isEdit = true)
+            } else {
+                vm.saveSplitEntries(splitList)
+            }
+        } else if (type == "expense" && account == "Lending") {
+            val pName = lendPerson.trim()
+            if (pName.isBlank()) {
+                vm.showMessage("Enter who you lent money to")
+                return
+            }
+            val entry = Entry(
+                id = id,
+                date = safeDate,
+                type = "lending",
+                amount = amt,
+                account = sourceAcc,
+                person = pName,
+                category = "Family & Social",
+                subcategory = "Family Support",
+                note = noteTxt.trim().ifBlank { "Lent to $pName" },
+                syncStatus = "PENDING"
+            )
+            vm.saveEntry(entry, isEdit = editing != null)
+        } else {
+            val entry = Entry(
+                id = id,
+                date = safeDate,
+                type = if (type == "income") "income" else "expense",
+                amount = amt,
+                category = category,
+                subcategory = subcategory,
+                account = if (type == "income") "Bank" else account,
+                note = noteTxt.trim().ifBlank { subcategory },
+                syncStatus = "PENDING"
+            )
+            vm.saveEntry(entry, isEdit = editing != null)
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = { vm.closeQuickLog() },
-        containerColor = TijoriColors.Surface
+        sheetState = sheetState,
+        containerColor = TijoriColors.Surface,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = TijoriColors.Hairline) }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // 1. Clean Top Bar: Full-width segmented control + 1 aligned Gallery button
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = TijoriColors.Bg,
-                    modifier = Modifier.weight(1f)
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(TijoriColors.Bg)
+                        .padding(3.dp)
                 ) {
-                    Row(modifier = Modifier.padding(4.dp)) {
-                        listOf("expense" to "Expense", "income" to "Income", "split" to "Split").forEach { (k, lbl) ->
-                            val sel = type == k
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(if (sel) TijoriColors.AccentSoft else TijoriColors.Bg)
-                                    .clickable { type = k }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(lbl, fontSize = 12.5.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) TijoriColors.Accent else TijoriColors.TextDim)
-                            }
+                    listOf("expense" to "Expense", "income" to "Income", "split" to "Split").forEach { (key, lbl) ->
+                        val sel = type == key
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (sel) TijoriColors.SegActive else TijoriColors.Bg)
+                                .clickable { type = key }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = lbl,
+                                fontSize = 13.sp,
+                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim
+                            )
                         }
                     }
                 }
                 if (editing == null) {
                     Surface(
-                        onClick = { vm.closeQuickLog(); onSnapBillClick() },
-                        shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.SurfaceAlt
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(Icons.Rounded.PhotoCamera, contentDescription = "Scan bill", tint = TijoriColors.Accent, modifier = Modifier.size(16.dp))
-                            Text("Bill", fontSize = 12.sp, color = TijoriColors.Text)
-                        }
-                    }
-                    Surface(
                         onClick = { vm.closeQuickLog(); onPickGalleryClick() },
                         shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.SurfaceAlt
+                        color = TijoriColors.SurfaceAlt,
+                        modifier = Modifier.border(1.dp, TijoriColors.Hairline, RoundedCornerShape(999.dp))
                     ) {
-                        Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
-                            Icon(Icons.Rounded.PhotoLibrary, contentDescription = "From gallery", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                        Box(modifier = Modifier.padding(10.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Pick receipt from gallery", tint = TijoriColors.Text, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
             }
 
+            // 2. Centered Borderless Hero Amount + Inline Math Preview
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                    Text(
+                        text = "Rs.",
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TijoriColors.TextDim,
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        if (amountTxt.isEmpty()) {
+                            Text(
+                                text = "0",
+                                style = TabularNumStyle.copy(fontSize = 44.sp, fontWeight = FontWeight.Bold),
+                                color = TijoriColors.TextDim.copy(alpha = 0.42f)
+                            )
+                        }
+                        BasicTextField(
+                            value = amountTxt,
+                            onValueChange = { raw ->
+                                amountTxt = raw.filter { it.isDigit() || it in "+-*/.() " }
+                            },
+                            singleLine = true,
+                            textStyle = TabularNumStyle.copy(
+                                fontSize = 44.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TijoriColors.TextBright,
+                                textAlign = TextAlign.Center
+                            ),
+                            cursorBrush = SolidColor(TijoriColors.Accent),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
+                            modifier = Modifier.widthIn(min = 64.dp, max = 260.dp)
+                        )
+                    }
+                }
+                if (showMathPreview && evaluatedAmt != null) {
+                    Text(
+                        text = "= ${fmtRs(evaluatedAmt)}",
+                        style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = TijoriColors.Accent
+                    )
+                }
+            }
+
+            // 3. Edge-to-Edge Auto-Capitalized Habits Row
             if (editing == null && type == "expense" && habits.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    habits.forEach { h ->
+                    items(habits) { h ->
+                        val niceLabel = h.note.replaceFirstChar { it.uppercase() }
                         Surface(
                             onClick = {
-                                amountTxt = formatCleanNum(h.amount)
-                                account = h.account
+                                amountTxt = h.amount.toInt().toString()
                                 category = h.category
                                 subcategory = h.subcategory
-                                noteTxt = h.note
+                                account = if (h.account == "Credit Card") "Credit Card" else "Bank"
+                                noteTxt = niceLabel
                             },
                             shape = RoundedCornerShape(999.dp),
-                            color = TijoriColors.Bg
+                            color = TijoriColors.SurfaceAlt
                         ) {
                             Text(
-                                "${h.note} · ${h.amount.toInt()}",
+                                text = "$niceLabel · ${h.amount.toInt()}",
                                 fontSize = 12.sp,
-                                color = TijoriColors.TextDim,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                color = TijoriColors.Text,
+                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
                             )
                         }
                     }
                 }
             }
 
-            OutlinedTextField(
-                value = amountTxt,
-                onValueChange = { amountTxt = it },
-                prefix = { Text("Rs. ", fontSize = 22.sp, color = TijoriColors.TextDim, fontWeight = FontWeight.SemiBold) },
-                placeholder = { Text(if (type == "split") "Total bill" else "0", fontSize = 26.sp, color = TijoriColors.TextDim) },
-                textStyle = TabularNumStyle.copy(fontSize = 28.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Text),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                singleLine = true,
-                shape = RoundedCornerShape(18.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = TijoriColors.Bg,
-                    unfocusedContainerColor = TijoriColors.Bg,
-                    focusedBorderColor = TijoriColors.Accent,
-                    unfocusedBorderColor = TijoriColors.Hairline
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            val accOptions = if (type == "expense") listOf("Bank", "Credit Card", "Lending") else listOf("Bank", "Credit Card")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                accOptions.forEach { acc ->
-                    val sel = account == acc
-                    val accentCol = if (acc == "Credit Card") TijoriColors.Due else TijoriColors.Accent
-                    val softCol = if (acc == "Credit Card") TijoriColors.DueSoft else TijoriColors.AccentSoft
-                    Surface(
-                        onClick = { account = acc },
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (sel) softCol else TijoriColors.Bg,
-                        modifier = Modifier
-                            .weight(1f)
-                            .border(1.dp, if (sel) accentCol else TijoriColors.Hairline, RoundedCornerShape(999.dp))
-                    ) {
-                        Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-                            Text(acc, fontSize = 12.5.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) accentCol else TijoriColors.TextDim)
-                        }
-                    }
-                }
-            }
-
-            if (account == "Credit Card") {
-                Text(
-                    "Logged on today's date. Only deducts from Bank when you settle CC due.",
-                    fontSize = 11.5.sp,
-                    color = TijoriColors.TextDim
-                )
-            }
-
-            if (type == "expense" && account == "Lending") {
-                if (knownPeople.isNotEmpty()) {
-                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        knownPeople.forEach { p ->
-                            val sel = lendPerson == p
-                            Surface(
-                                onClick = { lendPerson = p },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (sel) TijoriColors.AccentSoft else TijoriColors.Bg
-                            ) {
-                                Text(p, fontSize = 12.sp, color = if (sel) TijoriColors.Accent else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
-                            }
-                        }
-                    }
-                }
-                OutlinedTextField(
-                    value = lendPerson,
-                    onValueChange = { lendPerson = it },
-                    label = { Text("Lent to (name)") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("Bank", "Credit Card").forEach { src ->
-                        val sel = sourceAcc == src
-                        Surface(
-                            onClick = { sourceAcc = src },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (sel) TijoriColors.AccentSoft else TijoriColors.Bg,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                Text("From $src", fontSize = 12.sp, color = if (sel) TijoriColors.Accent else TijoriColors.TextDim)
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (type == "split") {
-                val totalVal = amountTxt.toDoubleOrNull() ?: 0.0
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Surface(
-                        onClick = {
-                            if (totalVal > 0) {
-                                val half = round((totalVal / 2.0) * 100.0) / 100.0
-                                yourShareTxt = formatCleanNum(half)
-                                theirShareTxt = formatCleanNum(round((totalVal - half) * 100.0) / 100.0)
-                            }
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.Bg,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                            Text("Split 50/50", fontSize = 12.sp, color = TijoriColors.Accent)
-                        }
-                    }
-                    Surface(
-                        onClick = {
-                            val mine = yourShareTxt.toDoubleOrNull() ?: 0.0
-                            if (totalVal > 0 && mine <= totalVal) {
-                                theirShareTxt = formatCleanNum(round((totalVal - mine) * 100.0) / 100.0)
-                            }
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.Bg,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                            Text("Fill remainder", fontSize = 12.sp, color = TijoriColors.TextDim)
-                        }
-                    }
-                }
-                if (knownPeople.isNotEmpty()) {
-                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        knownPeople.forEach { p ->
-                            val sel = splitPerson == p
-                            Surface(
-                                onClick = { splitPerson = p },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (sel) TijoriColors.AccentSoft else TijoriColors.Bg
-                            ) {
-                                Text(p, fontSize = 12.sp, color = if (sel) TijoriColors.Accent else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
-                            }
-                        }
-                    }
-                }
-                OutlinedTextField(
-                    value = splitPerson,
-                    onValueChange = { splitPerson = it },
-                    label = { Text("Split with (name)") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = yourShareTxt,
-                        onValueChange = { yourShareTxt = it },
-                        label = { Text("Your share") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = theirShareTxt,
-                        onValueChange = { theirShareTxt = it },
-                        label = { Text("Their share") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            if (!(type == "expense" && account == "Lending")) {
+            // 4. Connected Account Bar (Bank | Credit Card | Lending)
+            if (type == "expense") {
                 Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(TijoriColors.Bg)
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    catMap.keys.forEach { c ->
+                    listOf("Bank", "Credit Card", "Lending").forEach { acc ->
+                        val sel = account == acc
+                        val isCc = acc == "Credit Card"
+                        val bg = when {
+                            sel && isCc -> TijoriColors.DueSoft
+                            sel -> TijoriColors.AccentSoft
+                            else -> TijoriColors.Bg
+                        }
+                        val bdr = when {
+                            sel && isCc -> TijoriColors.DueBorder
+                            sel -> TijoriColors.AccentBorder
+                            else -> TijoriColors.Bg
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(bg)
+                                .border(if (sel) 1.5.dp else 0.dp, bdr, RoundedCornerShape(11.dp))
+                                .clickable { account = acc }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = acc,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Lending details
+            if (type == "expense" && account == "Lending") {
+                Column(modifier = Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("Bank", "Credit Card").forEach { s ->
+                            val sel = sourceAcc == s
+                            val isCc = s == "Credit Card"
+                            Surface(
+                                onClick = { sourceAcc = s },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (sel) (if (isCc) TijoriColors.DueSoft else TijoriColors.AccentSoft) else TijoriColors.SurfaceAlt,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .then(if (sel) Modifier.border(1.5.dp, if (isCc) TijoriColors.DueBorder else TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier)
+                            ) {
+                                Box(modifier = Modifier.padding(vertical = 9.dp), contentAlignment = Alignment.Center) {
+                                    Text("From $s", fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim)
+                                }
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = lendPerson,
+                        onValueChange = { lendPerson = it },
+                        placeholder = { Text("Who did you lend to?", color = TijoriColors.TextDim) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (knownPeople.isNotEmpty()) {
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            knownPeople.forEach { p ->
+                                Surface(
+                                    onClick = { lendPerson = p },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (lendPerson.equals(p, ignoreCase = true)) TijoriColors.AccentSoft else TijoriColors.SurfaceAlt
+                                ) {
+                                    Text(p, fontSize = 12.sp, color = TijoriColors.Text, modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Multi-Person Split Details
+            if (type == "split") {
+                val totalVal = evaluatedAmt ?: 0.0
+                Column(modifier = Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("Bank", "Credit Card").forEach { s ->
+                            val sel = sourceAcc == s
+                            val isCc = s == "Credit Card"
+                            Surface(
+                                onClick = { sourceAcc = s },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (sel) (if (isCc) TijoriColors.DueSoft else TijoriColors.AccentSoft) else TijoriColors.SurfaceAlt,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .then(if (sel) Modifier.border(1.5.dp, if (isCc) TijoriColors.DueBorder else TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier)
+                            ) {
+                                Box(modifier = Modifier.padding(vertical = 9.dp), contentAlignment = Alignment.Center) {
+                                    Text("Paid via $s", fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            onClick = {
+                                if (totalVal > 0.0) {
+                                    val count = 1 + splitPeople.size
+                                    val each = round((totalVal / count) * 100.0) / 100.0
+                                    val mine = round((totalVal - each * splitPeople.size) * 100.0) / 100.0
+                                    myShareTxt = formatCleanNum(mine)
+                                    for (i in splitPeople.indices) {
+                                        splitPeople[i] = splitPeople[i].copy(amountTxt = formatCleanNum(each))
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = TijoriColors.SurfaceAlt
+                        ) {
+                            Text("Split equally", fontSize = 12.sp, color = TijoriColors.Text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
+                        }
+                        Surface(
+                            onClick = {
+                                val mine = evaluateAmountExpr(myShareTxt) ?: 0.0
+                                val rem = max(0.0, totalVal - mine)
+                                if (splitPeople.isNotEmpty()) {
+                                    val each = round((rem / splitPeople.size) * 100.0) / 100.0
+                                    for (i in splitPeople.indices) {
+                                        val put = if (i == splitPeople.lastIndex) round((rem - each * (splitPeople.size - 1)) * 100.0) / 100.0 else each
+                                        splitPeople[i] = splitPeople[i].copy(amountTxt = formatCleanNum(max(0.0, put)))
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = TijoriColors.SurfaceAlt
+                        ) {
+                            Text("Fill remainder", fontSize = 12.sp, color = TijoriColors.Text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = myShareTxt,
+                        onValueChange = { myShareTxt = it.filter { c -> c.isDigit() || c in "+-*/. " } },
+                        label = { Text("Your share (Rs.)", fontSize = 11.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
+                        shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    splitPeople.forEachIndexed { idx, sp ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = sp.name,
+                                onValueChange = { v -> splitPeople[idx] = sp.copy(name = v) },
+                                placeholder = { Text("Friend ${idx + 1}", color = TijoriColors.TextDim, fontSize = 13.sp) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                                colors = tijoriInputColors(),
+                                modifier = Modifier.weight(1.25f)
+                            )
+                            OutlinedTextField(
+                                value = sp.amountTxt,
+                                onValueChange = { v -> splitPeople[idx] = sp.copy(amountTxt = v.filter { c -> c.isDigit() || c in "+-*/. " }) },
+                                placeholder = { Text("Rs.", color = TijoriColors.TextDim, fontSize = 13.sp) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                                shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                                colors = tijoriInputColors(),
+                                modifier = Modifier.weight(0.85f)
+                            )
+                            if (splitPeople.size > 1) {
+                                IconButton(onClick = { splitPeople.removeAt(idx) }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Remove person", tint = TijoriColors.TextDim, modifier = Modifier.size(17.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        TextButton(onClick = { splitPeople.add(SplitPersonInput()) }) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, tint = TijoriColors.Accent, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add person", fontSize = 12.5.sp, color = TijoriColors.Accent)
+                        }
+                        if (knownPeople.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                knownPeople.take(4).forEach { p ->
+                                    Surface(
+                                        onClick = {
+                                            val emptyIdx = splitPeople.indexOfFirst { it.name.isBlank() }
+                                            if (emptyIdx >= 0) splitPeople[emptyIdx] = splitPeople[emptyIdx].copy(name = p)
+                                            else splitPeople.add(SplitPersonInput(name = p))
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = TijoriColors.SurfaceAlt
+                                    ) {
+                                        Text(p, fontSize = 11.5.sp, color = TijoriColors.Text, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Edge-to-Edge Category Row + Compact Tap-to-Pick Subcategory Row
+            if (!(type == "expense" && account == "Lending")) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(catMap.keys.toList()) { c ->
                         val sel = c == category
                         Surface(
                             onClick = {
@@ -369,160 +592,232 @@ fun QuickEntrySheet(
                                 subcategory = catMap[c]?.firstOrNull() ?: "Uncategorized"
                             },
                             shape = RoundedCornerShape(999.dp),
-                            color = if (sel) TijoriColors.AccentSoft else TijoriColors.Bg
+                            color = if (sel) TijoriColors.AccentSoft else TijoriColors.SurfaceAlt,
+                            modifier = if (sel) Modifier.border(1.5.dp, TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier
                         ) {
                             Text(
-                                c,
-                                fontSize = 12.sp,
+                                text = if (sel) "✓ $c" else c,
+                                fontSize = 12.5.sp,
                                 fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (sel) TijoriColors.Accent else TijoriColors.TextDim,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim,
+                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp)
                             )
                         }
                     }
                 }
+
                 val subs = catMap[category].orEmpty()
-                if (subs.size > 1) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        subs.forEach { s ->
-                            val sel = s == subcategory
-                            Surface(
-                                onClick = { subcategory = s },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (sel) TijoriColors.SurfaceAlt else TijoriColors.Bg
+                if (subs.isNotEmpty()) {
+                    Column(modifier = Modifier.padding(horizontal = 20.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(TijoriColors.SurfaceAlt)
+                                .clickable { showSubPicker = !showSubPicker }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Subcategory", fontSize = 12.sp, color = TijoriColors.TextDim)
+                                Text("·", fontSize = 12.sp, color = TijoriColors.TextDim)
+                                Text(subcategory, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright)
+                            }
+                            Icon(
+                                imageVector = if (showSubPicker) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = TijoriColors.TextDim,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        AnimatedVisibility(
+                            visible = showSubPicker,
+                            enter = expandVertically(tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
+                            exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+                        ) {
+                            FlowRow(
+                                modifier = Modifier.padding(top = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                verticalArrangement = Arrangement.spacedBy(7.dp)
                             ) {
-                                Text(
-                                    s,
-                                    fontSize = 11.5.sp,
-                                    color = if (sel) TijoriColors.Text else TijoriColors.TextDim,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
+                                subs.forEach { s ->
+                                    val sel = s == subcategory
+                                    Surface(
+                                        onClick = { subcategory = s; showSubPicker = false },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (sel) TijoriColors.AccentSoft else TijoriColors.Bg,
+                                        modifier = if (sel) Modifier.border(1.2.dp, TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier
+                                    ) {
+                                        Text(
+                                            text = if (sel) "✓ $s" else s,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = noteTxt,
-                    onValueChange = { noteTxt = it },
-                    placeholder = { Text("Note (e.g. Momo, Milk)", color = TijoriColors.TextDim) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                    modifier = Modifier.weight(1.4f)
-                )
-                OutlinedTextField(
-                    value = dateTxt,
-                    onValueChange = { dateTxt = it },
-                    label = { Text("Date", fontSize = 11.sp) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                    modifier = Modifier.weight(1f)
-                )
+            // 6. Full-Width Single-Line Note Input
+            OutlinedTextField(
+                value = noteTxt,
+                onValueChange = { noteTxt = it },
+                placeholder = { Text("Note (e.g. Momo, Petrol, Milk)", color = TijoriColors.TextDim, fontSize = 13.5.sp) },
+                singleLine = true,
+                shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submitForm() }),
+                colors = tijoriInputColors(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+            )
+
+            // 7. Quick Date Chips (Today | Yesterday | Pick date) -> Native Material 3 Calendar
+            val todayStr = todayIso()
+            val yestStr = LocalDate.now().minusDays(1).toString()
+            val isCustomDate = dateTxt != todayStr && dateTxt != yestStr
+            val customLabel = remember(dateTxt) {
+                try {
+                    LocalDate.parse(dateTxt).format(DateTimeFormatter.ofPattern("d MMM", Locale.US))
+                } catch (ignored: Exception) { dateTxt }
             }
 
-            Button(
-                onClick = {
-                    val amt = amountTxt.toDoubleOrNull()
-                    if (amt == null || amt <= 0.0) {
-                        vm.showMessage("Enter a valid amount")
-                        return@Button
-                    }
-                    val safeDate = if (dateTxt.length == 10) dateTxt else todayIso()
-                    val baseId = editing?.id ?: System.currentTimeMillis().toString()
-                    when {
-                        type == "split" -> {
-                            val pName = splitPerson.trim()
-                            val mine = yourShareTxt.toDoubleOrNull() ?: 0.0
-                            val theirs = theirShareTxt.toDoubleOrNull() ?: 0.0
-                            if (pName.isBlank() || theirs <= 0.0 || abs(amt - mine - theirs) > 1.0) {
-                                vm.showMessage("Check split name & shares equal total")
-                                return@Button
-                            }
-                            val entry = Entry(
-                                id = baseId,
-                                date = safeDate,
-                                type = "split",
-                                amount = mine,
-                                totalAmount = amt,
-                                category = category,
-                                subcategory = subcategory,
-                                account = if (account == "Credit Card") "Credit Card" else "Bank",
-                                person = pName,
-                                personShare = theirs,
-                                splitGroupId = editing?.splitGroupId ?: "sg$baseId",
-                                note = noteTxt.trim().ifBlank { "Split with $pName" },
-                                syncStatus = "PENDING"
-                            )
-                            vm.saveEntry(entry, isEdit = editing != null)
-                        }
-                        type == "expense" && account == "Lending" -> {
-                            val pName = lendPerson.trim()
-                            if (pName.isBlank()) {
-                                vm.showMessage("Enter person's name")
-                                return@Button
-                            }
-                            val entry = Entry(
-                                id = baseId,
-                                date = safeDate,
-                                type = "lending",
-                                amount = amt,
-                                account = sourceAcc,
-                                person = pName,
-                                note = noteTxt.trim().ifBlank { "Lent to $pName" },
-                                syncStatus = "PENDING"
-                            )
-                            vm.saveEntry(entry, isEdit = editing != null)
-                        }
-                        else -> {
-                            val entry = Entry(
-                                id = baseId,
-                                date = safeDate,
-                                type = type,
-                                amount = amt,
-                                category = category,
-                                subcategory = subcategory,
-                                account = if (account == "Credit Card") "Credit Card" else "Bank",
-                                note = noteTxt.trim().ifBlank { "—" },
-                                syncStatus = "PENDING"
-                            )
-                            vm.saveEntry(entry, isEdit = editing != null)
-                        }
-                    }
-                },
-                shape = RoundedCornerShape(999.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Accent, contentColor = TijoriColors.Text),
-                modifier = Modifier.fillMaxWidth().height(52.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(if (editing != null) "Save changes" else "Save entry", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                listOf(
+                    Triple(todayStr, "Today", dateTxt == todayStr),
+                    Triple(yestStr, "Yesterday", dateTxt == yestStr)
+                ).forEach { (iso, lbl, sel) ->
+                    Surface(
+                        onClick = { dateTxt = iso },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (sel) TijoriColors.SegActive else TijoriColors.SurfaceAlt,
+                        modifier = Modifier
+                            .weight(1f)
+                            .then(if (sel) Modifier.border(1.dp, TijoriColors.Hairline, RoundedCornerShape(999.dp)) else Modifier)
+                    ) {
+                        Box(modifier = Modifier.padding(vertical = 9.dp), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = lbl,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    onClick = { showDatePicker = true },
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (isCustomDate) TijoriColors.AccentSoft else TijoriColors.SurfaceAlt,
+                    modifier = Modifier
+                        .weight(1.1f)
+                        .then(if (isCustomDate) Modifier.border(1.5.dp, TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 9.dp, horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(Icons.Rounded.CalendarToday, contentDescription = null, tint = if (isCustomDate) TijoriColors.Accent else TijoriColors.TextDim, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (isCustomDate) customLabel else "Pick date",
+                            fontSize = 12.5.sp,
+                            fontWeight = if (isCustomDate) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isCustomDate) TijoriColors.TextBright else TijoriColors.TextDim
+                        )
+                    }
+                }
             }
 
-            Text(
-                "Works offline · syncs to Firestore automatically",
-                fontSize = 11.5.sp,
-                color = TijoriColors.TextDim,
-                modifier = Modifier.align(Alignment.CenterHorizontally)
+            // 8. Clean Primary Save Button
+            Button(
+                onClick = { submitForm() },
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = TijoriColors.AccentSolid,
+                    contentColor = TijoriColors.TextBright
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .height(52.dp)
+            ) {
+                Text(
+                    text = if (editing != null) "Save changes" else "Save entry",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+    }
+
+    if (showDatePicker) {
+        val initialMillis = remember(dateTxt) {
+            try {
+                LocalDate.parse(dateTxt).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+            } catch (ignored: Exception) {
+                System.currentTimeMillis()
+            }
+        }
+        val dpState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    dpState.selectedDateMillis?.let { ms ->
+                        dateTxt = Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate().toString()
+                    }
+                    showDatePicker = false
+                }) {
+                    Text("OK", color = TijoriColors.Accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) {
+                    Text("Cancel", color = TijoriColors.TextDim)
+                }
+            },
+            colors = DatePickerDefaults.colors(containerColor = TijoriColors.Surface)
+        ) {
+            DatePicker(
+                state = dpState,
+                colors = DatePickerDefaults.colors(
+                    containerColor = TijoriColors.Surface,
+                    selectedDayContainerColor = TijoriColors.AccentSolid,
+                    selectedDayContentColor = TijoriColors.TextBright,
+                    todayDateBorderColor = TijoriColors.Accent,
+                    todayContentColor = TijoriColors.Accent
+                )
             )
         }
     }
 }
 
+/* ── Scanned Receipt Review Sheet ── */
 @Composable
 fun ReceiptReviewSheet(
     vm: TijoriViewModel,
     receipt: QueuedReceipt
 ) {
     val entries by vm.entries.collectAsState()
-    val knownPeople = remember(entries) { FinanceEngine.getKnownPeople(entries) }
-
+    val knownPeople = remember(entries) { FinanceEngine.computePeopleSummaries(entries).map { it.name }.take(8) }
     val items = remember(receipt.id) { mutableStateListOf<QueuedReceiptItem>().apply { addAll(receipt.items) } }
     var account by remember(receipt.id) { mutableStateOf("Bank") }
-    var extraNote by remember(receipt.id) { mutableStateOf("") }
-    var doSplit by remember(receipt.id) { mutableStateOf(false) }
+    var extraNote by remember(receipt.id) { mutableStateOf(receipt.vendor) }
+    var isSplit by remember(receipt.id) { mutableStateOf(false) }
     var splitPerson by remember(receipt.id) { mutableStateOf("") }
     var yourShareTxt by remember(receipt.id) { mutableStateOf("") }
 
@@ -533,14 +828,18 @@ fun ReceiptReviewSheet(
         } catch (ignored: Exception) { null }
     }
     val liveTotal = items.sumOf { it.amount }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
         onDismissRequest = { vm.closeReceiptReview() },
+        sheetState = sheetState,
         containerColor = TijoriColors.Surface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
@@ -548,61 +847,53 @@ fun ReceiptReviewSheet(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Review scanned receipt", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
-                Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.AccentSoft) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         "Scanned · ${receipt.modelUsed.ifBlank { "AI" }}",
-                        fontSize = 11.sp,
+                        fontSize = 11.5.sp,
                         color = TijoriColors.Accent,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(receipt.vendor, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                }
+                Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.AccentSoft) {
+                    Text(
+                        fmtRs(liveTotal),
+                        style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                        color = TijoriColors.TextBright,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
             }
 
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = TijoriColors.Bg,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (thumbBmp != null) {
-                        Image(
-                            bitmap = thumbBmp,
-                            contentDescription = "Receipt thumbnail",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.size(64.dp).clip(RoundedCornerShape(12.dp))
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(receipt.vendor, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
-                        Text(
-                            fmtRs(liveTotal),
-                            style = TabularNumStyle.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold),
-                            color = TijoriColors.Text
-                        )
-                        Text("${receipt.category} · ${receipt.date}", fontSize = 12.sp, color = TijoriColors.TextDim)
-                    }
-                }
+            if (thumbBmp != null) {
+                Image(
+                    bitmap = thumbBmp,
+                    contentDescription = "Receipt photo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                )
             }
 
+            Text("Line items (${items.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
             items.forEachIndexed { idx, it ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     OutlinedTextField(
                         value = it.note,
                         onValueChange = { v -> items[idx] = it.copy(note = v) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
                         modifier = Modifier.weight(1.4f)
                     )
                     OutlinedTextField(
@@ -611,32 +902,31 @@ fun ReceiptReviewSheet(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
                         modifier = Modifier.weight(0.75f)
                     )
                     if (items.size > 1) {
-                        IconButton(onClick = { items.removeAt(idx) }, modifier = Modifier.size(28.dp)) {
+                        IconButton(onClick = { items.removeAt(idx) }, modifier = Modifier.size(30.dp)) {
                             Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
                         }
                     }
                 }
             }
 
-            Text("Paid with", fontSize = 12.5.sp, color = TijoriColors.TextDim)
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("Bank", "Credit Card").forEach { acc ->
                     val sel = account == acc
-                    val c = if (acc == "Credit Card") TijoriColors.Due else TijoriColors.Accent
-                    val soft = if (acc == "Credit Card") TijoriColors.DueSoft else TijoriColors.AccentSoft
+                    val isCc = acc == "Credit Card"
                     Surface(
                         onClick = { account = acc },
                         shape = RoundedCornerShape(999.dp),
-                        color = if (sel) soft else TijoriColors.Bg,
+                        color = if (sel) (if (isCc) TijoriColors.DueSoft else TijoriColors.AccentSoft) else TijoriColors.SurfaceAlt,
                         modifier = Modifier
                             .weight(1f)
-                            .border(1.dp, if (sel) c else TijoriColors.Hairline, RoundedCornerShape(999.dp))
+                            .then(if (sel) Modifier.border(1.5.dp, if (isCc) TijoriColors.DueBorder else TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier)
                     ) {
-                        Box(modifier = Modifier.padding(vertical = 11.dp), contentAlignment = Alignment.Center) {
-                            Text(acc, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) c else TijoriColors.TextDim)
+                        Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+                            Text(acc, fontSize = 13.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim)
                         }
                     }
                 }
@@ -645,9 +935,10 @@ fun ReceiptReviewSheet(
             OutlinedTextField(
                 value = extraNote,
                 onValueChange = { extraNote = it },
-                placeholder = { Text("Add note (optional)", color = TijoriColors.TextDim) },
+                label = { Text("Vendor / extra note", fontSize = 11.sp) },
                 singleLine = true,
                 shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                colors = tijoriInputColors(),
                 modifier = Modifier.fillMaxWidth()
             )
 
@@ -656,11 +947,11 @@ fun ReceiptReviewSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Split with someone?", fontSize = 14.sp, color = TijoriColors.Text)
+                Text("Split this bill with someone", fontSize = 13.5.sp, color = TijoriColors.Text)
                 Switch(
-                    checked = doSplit,
+                    checked = isSplit,
                     onCheckedChange = {
-                        doSplit = it
+                        isSplit = it
                         if (it && yourShareTxt.isBlank() && liveTotal > 0) {
                             yourShareTxt = formatCleanNum(round((liveTotal / 2.0) * 100.0) / 100.0)
                         }
@@ -668,37 +959,44 @@ fun ReceiptReviewSheet(
                 )
             }
 
-            if (doSplit) {
-                if (knownPeople.isNotEmpty()) {
-                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        knownPeople.forEach { p ->
-                            val sel = splitPerson == p
-                            Surface(
-                                onClick = { splitPerson = p },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (sel) TijoriColors.AccentSoft else TijoriColors.Bg
-                            ) {
-                                Text(p, fontSize = 12.sp, color = if (sel) TijoriColors.Accent else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+            if (isSplit) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (knownPeople.isNotEmpty()) {
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            knownPeople.forEach { p ->
+                                val sel = splitPerson.equals(p, ignoreCase = true)
+                                Surface(
+                                    onClick = { splitPerson = p },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (sel) TijoriColors.AccentSoft else TijoriColors.SurfaceAlt,
+                                    modifier = if (sel) Modifier.border(1.dp, TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier
+                                ) {
+                                    Text(p, fontSize = 12.sp, color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp))
+                                }
                             }
                         }
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = splitPerson,
-                        onValueChange = { splitPerson = it },
-                        label = { Text("Person") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1.2f)
-                    )
-                    OutlinedTextField(
-                        value = yourShareTxt,
-                        onValueChange = { yourShareTxt = it },
-                        label = { Text("Your share") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = splitPerson,
+                            onValueChange = { splitPerson = it },
+                            label = { Text("Person", fontSize = 11.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                            colors = tijoriInputColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = yourShareTxt,
+                            onValueChange = { yourShareTxt = it },
+                            label = { Text("Your share", fontSize = 11.sp) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                            colors = tijoriInputColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
 
@@ -706,9 +1004,9 @@ fun ReceiptReviewSheet(
                 OutlinedButton(
                     onClick = { vm.discardReceipt(receipt.id) },
                     shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier.weight(0.75f).height(50.dp)
+                    modifier = Modifier.weight(0.7f).height(50.dp)
                 ) {
-                    Text("Discard", color = TijoriColors.TextDim)
+                    Text("Discard", color = TijoriColors.Due)
                 }
                 Button(
                     onClick = {
@@ -717,89 +1015,110 @@ fun ReceiptReviewSheet(
                             items = items.toList(),
                             account = account,
                             extraNote = extraNote,
-                            splitPerson = if (doSplit) splitPerson.trim().takeIf { it.isNotBlank() } else null,
-                            yourShare = if (doSplit) yourShareTxt.toDoubleOrNull() else null
+                            splitPerson = if (isSplit) splitPerson.trim() else null,
+                            yourShare = if (isSplit) yourShareTxt.toDoubleOrNull() else null
                         )
                     },
                     shape = RoundedCornerShape(999.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Accent, contentColor = TijoriColors.Text),
-                    modifier = Modifier.weight(1.4f).height(50.dp)
+                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
+                    modifier = Modifier.weight(1.3f).height(50.dp)
                 ) {
-                    Text("Save transaction", fontWeight = FontWeight.SemiBold)
+                    Text(if (isSplit) "Log split" else "Log ${items.size} item${if (items.size > 1) "s" else ""}", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
     }
 }
 
+/* ── Pay Credit Card Bill Sheet ── */
 @Composable
 fun PayCreditCardSheet(vm: TijoriViewModel) {
     val entries by vm.entries.collectAsState()
     val summary = remember(entries) { FinanceEngine.computeSummary(entries) }
-    val unpaid = remember(entries) { FinanceEngine.getUnpaidCcItems(entries) }
-
+    val unpaid = remember(entries) { FinanceEngine.computeUnpaidCcItems(entries) }
     var payAmtTxt by remember { mutableStateOf(if (summary.ccDue > 0) summary.ccDue.toInt().toString() else "") }
-    var noteTxt by remember { mutableStateOf("") }
+    var noteTxt by remember { mutableStateOf("Credit card bill payment") }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    fun submitPay() {
+        val v = payAmtTxt.toDoubleOrNull() ?: 0.0
+        if (v > 0) vm.payCreditCard(v, noteTxt.trim())
+    }
 
     ModalBottomSheet(
         onDismissRequest = { vm.closePayCc() },
+        sheetState = sheetState,
         containerColor = TijoriColors.Surface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Credit card settlement", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
-            if (summary.ccDue < 1.0) {
-                Text("Your credit card balance is settled (Rs. 0 due). Bank balance: ${fmtRs(summary.bank)}.", fontSize = 13.5.sp, color = TijoriColors.Accent)
-            } else {
-                val p = max(0.0, payAmtTxt.toDoubleOrNull() ?: 0.0)
-                val nextBank = summary.bank - p
-                val nextCc = max(0.0, summary.ccDue - p)
-                Text("Deducts from Bank today without double-counting your purchase dates.", fontSize = 12.5.sp, color = TijoriColors.TextDim)
-                OutlinedTextField(
-                    value = payAmtTxt,
-                    onValueChange = { payAmtTxt = it },
-                    label = { Text("Payment amount (Rs.)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    singleLine = true,
-                    shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Surface(shape = RoundedCornerShape(14.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Bank: ${fmtRs(summary.bank)} → ${fmtRs(nextBank)}", fontSize = 12.5.sp, color = TijoriColors.Text)
-                        Text("CC due: ${fmtRs(summary.ccDue)} → ${fmtRs(nextCc)}", fontSize = 12.5.sp, color = if (nextCc < 0.5) TijoriColors.Accent else TijoriColors.Due)
-                    }
-                }
-                OutlinedTextField(
-                    value = noteTxt,
-                    onValueChange = { noteTxt = it },
-                    placeholder = { Text("Note (optional)", color = TijoriColors.TextDim) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Button(
-                    onClick = { if (p > 0) vm.payCreditCard(p, noteTxt) },
-                    shape = RoundedCornerShape(999.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Accent, contentColor = TijoriColors.Text),
-                    modifier = Modifier.fillMaxWidth().height(50.dp)
-                ) {
-                    Text("Settle from Bank", fontWeight = FontWeight.SemiBold)
-                }
+            Text("Settle Credit Card", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+            Text(
+                "Current CC due: ${fmtRs(summary.ccDue)} · Bank: ${fmtRs(summary.bank)}",
+                fontSize = 12.5.sp,
+                color = TijoriColors.TextDim
+            )
 
-                if (unpaid.isNotEmpty()) {
-                    Text("Unpaid card charges (${unpaid.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextDim)
-                    unpaid.take(8).forEach { item ->
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("${item.date.drop(5)} · ${item.note}", fontSize = 12.5.sp, color = TijoriColors.TextDim, modifier = Modifier.weight(1f))
-                            Text(fmtRs(item.amount), style = TabularNumStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Text)
+            val p = max(0.0, payAmtTxt.toDoubleOrNull() ?: 0.0)
+            val nextBank = summary.bank - p
+            val nextCc = max(0.0, summary.ccDue - p)
+
+            OutlinedTextField(
+                value = payAmtTxt,
+                onValueChange = { payAmtTxt = it },
+                label = { Text("Payment amount (Rs.)", fontSize = 12.sp) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
+                singleLine = true,
+                shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                colors = tijoriInputColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                "After payment → Bank ${fmtRs(nextBank)} · CC due ${fmtRs(nextCc)}",
+                fontSize = 12.sp,
+                color = TijoriColors.Accent
+            )
+
+            OutlinedTextField(
+                value = noteTxt,
+                onValueChange = { noteTxt = it },
+                label = { Text("Note", fontSize = 12.sp) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submitPay() }),
+                shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                colors = tijoriInputColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Button(
+                onClick = { submitPay() },
+                enabled = (payAmtTxt.toDoubleOrNull() ?: 0.0) > 0,
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
+                modifier = Modifier.fillMaxWidth().height(50.dp)
+            ) {
+                Text("Pay from Bank", fontWeight = FontWeight.SemiBold)
+            }
+
+            if (unpaid.isNotEmpty()) {
+                HorizontalDivider(color = TijoriColors.Hairline)
+                Text("Unpaid CC charges (${unpaid.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
+                unpaid.forEach { u ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(u.note, fontSize = 13.sp, color = TijoriColors.Text)
+                            Text("${u.date} · ${u.category}", fontSize = 11.sp, color = TijoriColors.TextDim)
                         }
+                        Text(fmtRs(u.amount), style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Due)
                     }
                 }
             }
@@ -807,99 +1126,125 @@ fun PayCreditCardSheet(vm: TijoriViewModel) {
     }
 }
 
+/* ── Reconcile Bank / CC Balance Sheet ── */
 @Composable
 fun ReconcileSheet(vm: TijoriViewModel) {
     val entries by vm.entries.collectAsState()
-    val bals = remember(entries) { FinanceEngine.computeAccountBalances(entries) }
-    val bankBal = bals["Bank"] ?: 0.0
-    val ccRaw = bals["Credit Card"] ?: 0.0
+    val (bankBal, ccRaw) = remember(entries) { FinanceEngine.computeRawBalances(entries) }
     val ccDue = if (ccRaw < -0.5) abs(ccRaw) else 0.0
 
     var target by remember { mutableStateOf("Bank") }
     var actualTxt by remember(target) {
         mutableStateOf(if (target == "Bank") bankBal.toInt().toString() else ccDue.toInt().toString())
     }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    fun submitRecon() {
+        val v = actualTxt.toDoubleOrNull() ?: return
+        val diff = if (target == "Bank") v - bankBal else -abs(v) - ccRaw
+        if (abs(diff) < 1.0) {
+            vm.showMessage("Already matches!")
+            vm.closeReconcile()
+            return
+        }
+        vm.reconcileBalance(target, diff, "Balance adjustment ($target)")
+    }
 
     ModalBottomSheet(
         onDismissRequest = { vm.closeReconcile() },
+        sheetState = sheetState,
         containerColor = TijoriColors.Surface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Reconcile balance", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
+            Text("Adjust balance", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+            Text(
+                "Enter your real Bank balance or CC bill due so Tijori stays aligned without affecting spend reports.",
+                fontSize = 12.5.sp,
+                color = TijoriColors.TextDim
+            )
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("Bank", "Credit Card").forEach { acc ->
                     val sel = target == acc
+                    val isCc = acc == "Credit Card"
                     Surface(
                         onClick = { target = acc },
                         shape = RoundedCornerShape(999.dp),
-                        color = if (sel) TijoriColors.AccentSoft else TijoriColors.Bg,
-                        modifier = Modifier.weight(1f)
+                        color = if (sel) (if (isCc) TijoriColors.DueSoft else TijoriColors.AccentSoft) else TijoriColors.SurfaceAlt,
+                        modifier = Modifier
+                            .weight(1f)
+                            .then(if (sel) Modifier.border(1.5.dp, if (isCc) TijoriColors.DueBorder else TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier)
                     ) {
                         Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-                            Text(acc, color = if (sel) TijoriColors.Accent else TijoriColors.TextDim, fontWeight = FontWeight.Medium)
+                            Text(acc, fontSize = 13.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim)
                         }
                     }
                 }
             }
-            Text(
-                if (target == "Bank") "Enter exact balance shown in your mobile banking app. Unpaid CC (${fmtRs(ccDue)}) stays separate."
-                else "Enter actual unpaid CC bill from your bank statement (0 if fully paid).",
-                fontSize = 12.sp,
-                color = TijoriColors.TextDim
-            )
+
             OutlinedTextField(
                 value = actualTxt,
                 onValueChange = { actualTxt = it },
-                label = { Text(if (target == "Bank") "Actual Bank balance (Rs.)" else "Actual CC due (Rs.)") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                label = { Text(if (target == "Bank") "Actual Bank balance (Rs.)" else "Actual CC bill due (Rs.)", fontSize = 12.sp) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submitRecon() }),
                 singleLine = true,
                 shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                colors = tijoriInputColors(),
                 modifier = Modifier.fillMaxWidth()
             )
+
             Button(
-                onClick = {
-                    val v = actualTxt.toDoubleOrNull() ?: return@Button
-                    val diff = if (target == "Bank") v - bankBal else -abs(v) - ccRaw
-                    if (abs(diff) < 1.0) {
-                        vm.closeReconcile()
-                        vm.showMessage("Already matches")
-                    } else {
-                        vm.reconcileBalance(target, diff, "$target balance adjustment")
-                    }
-                },
+                onClick = { submitRecon() },
                 shape = RoundedCornerShape(999.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Accent, contentColor = TijoriColors.Text),
+                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
                 modifier = Modifier.fillMaxWidth().height(50.dp)
             ) {
-                Text("Save adjustment", fontWeight = FontWeight.SemiBold)
+                Text("Apply adjustment", fontWeight = FontWeight.SemiBold)
             }
         }
     }
 }
 
+/* ── AI Natural-Language Log & Chat Sheet ── */
 @Composable
 fun AiChatSheet(vm: TijoriViewModel) {
     val result by vm.aiChatResult.collectAsState()
     val loading by vm.aiChatLoading.collectAsState()
     val allEntries by vm.entries.collectAsState()
     var q by remember { mutableStateOf("") }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    fun submitQuery() {
+        val txt = q.trim()
+        if (txt.isNotBlank() && !loading) {
+            vm.sendAiCommand(txt)
+            q = ""
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = { vm.closeAiChat() },
+        sheetState = sheetState,
         containerColor = TijoriColors.Surface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
+                .padding(bottom = 26.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
@@ -908,8 +1253,8 @@ fun AiChatSheet(vm: TijoriViewModel) {
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column {
-                    Text("Tijori AI", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
-                    Text("Type any spending to log, or ask a question", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    Text("Tijori AI", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                    Text("Type spending to log, or ask any question", fontSize = 12.sp, color = TijoriColors.TextDim)
                 }
                 if (result != null) {
                     TextButton(onClick = { vm.clearAiResult() }) {
@@ -932,9 +1277,9 @@ fun AiChatSheet(vm: TijoriViewModel) {
                     Surface(
                         onClick = { q = prompt; vm.sendAiCommand(prompt) },
                         shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.Bg
+                        color = TijoriColors.SurfaceAlt
                     ) {
-                        Text(prompt, fontSize = 12.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
+                        Text(prompt, fontSize = 12.sp, color = TijoriColors.Text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
                     }
                 }
             }
@@ -946,24 +1291,13 @@ fun AiChatSheet(vm: TijoriViewModel) {
                     placeholder = { Text("e.g. '250 momo and 120 tea on CC'", color = TijoriColors.TextDim, fontSize = 13.5.sp) },
                     singleLine = true,
                     shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = TijoriColors.Bg,
-                        unfocusedContainerColor = TijoriColors.Bg,
-                        focusedBorderColor = TijoriColors.Accent,
-                        unfocusedBorderColor = TijoriColors.Hairline,
-                        focusedTextColor = TijoriColors.Text,
-                        unfocusedTextColor = TijoriColors.Text
-                    ),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { submitQuery() }),
+                    colors = tijoriInputColors(),
                     modifier = Modifier.weight(1f)
                 )
                 IconButton(
-                    onClick = {
-                        val txt = q.trim()
-                        if (txt.isNotBlank()) {
-                            vm.sendAiCommand(txt)
-                            q = ""
-                        }
-                    },
+                    onClick = { submitQuery() },
                     enabled = !loading && q.isNotBlank()
                 ) {
                     if (loading) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = TijoriColors.Accent)
@@ -978,46 +1312,20 @@ fun AiChatSheet(vm: TijoriViewModel) {
             ) {
                 result?.let { r ->
                     when {
-                        // A) Single Parsed Transaction -> Ready to Log in 1 Tap or Edit!
                         r.type == "complete" && r.data != null -> {
                             val d = r.data
                             var chosenAcc by remember(r) { mutableStateOf(if (d.account == "Credit Card") "Credit Card" else "Bank") }
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = TijoriColors.Bg,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
+                            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = r.message.ifBlank { "Ready to log" },
-                                            fontSize = 13.sp,
-                                            color = TijoriColors.Text,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (r.model.isNotBlank()) {
-                                            Text(r.model, fontSize = 10.5.sp, color = TijoriColors.TextDim)
-                                        }
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text(r.message.ifBlank { "Ready to log" }, fontSize = 13.sp, color = TijoriColors.Text, modifier = Modifier.weight(1f))
+                                        if (r.model.isNotBlank()) Text(r.model, fontSize = 10.5.sp, color = TijoriColors.TextDim)
                                     }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                         Column(modifier = Modifier.weight(1f)) {
+                                            Text(d.note.ifBlank { d.category }, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
                                             Text(
-                                                text = d.note.ifBlank { d.category },
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = TijoriColors.Text
-                                            )
-                                            Text(
-                                                text = buildString {
+                                                buildString {
                                                     append("${d.type.replaceFirstChar { it.uppercase() }} · ${d.category}")
                                                     if (d.person.isNotBlank()) append(" · ${d.person}")
                                                     append(" · ${d.date}")
@@ -1026,31 +1334,26 @@ fun AiChatSheet(vm: TijoriViewModel) {
                                                 color = TijoriColors.TextDim
                                             )
                                         }
-                                        Text(
-                                            text = fmtRs(d.amount),
-                                            style = TabularNumStyle.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold),
-                                            color = TijoriColors.Accent
-                                        )
+                                        Text(fmtRs(d.amount), style = TabularNumStyle.copy(fontSize = 20.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Accent)
                                     }
-
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         listOf("Bank", "Credit Card").forEach { acc ->
                                             val sel = chosenAcc == acc
-                                            val col = if (acc == "Credit Card") TijoriColors.Due else TijoriColors.Accent
-                                            val soft = if (acc == "Credit Card") TijoriColors.DueSoft else TijoriColors.AccentSoft
+                                            val isCc = acc == "Credit Card"
                                             Surface(
                                                 onClick = { chosenAcc = acc },
                                                 shape = RoundedCornerShape(999.dp),
-                                                color = if (sel) soft else TijoriColors.Surface,
-                                                modifier = Modifier.weight(1f)
+                                                color = if (sel) (if (isCc) TijoriColors.DueSoft else TijoriColors.AccentSoft) else TijoriColors.SurfaceAlt,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .then(if (sel) Modifier.border(1.5.dp, if (isCc) TijoriColors.DueBorder else TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier)
                                             ) {
                                                 Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                                    Text(acc, fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) col else TijoriColors.TextDim)
+                                                    Text(acc, fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim)
                                                 }
                                             }
                                         }
                                     }
-
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                         OutlinedButton(
                                             onClick = { vm.openQuickLogFromAi(d.copy(account = chosenAcc)) },
@@ -1062,7 +1365,7 @@ fun AiChatSheet(vm: TijoriViewModel) {
                                         Button(
                                             onClick = { vm.logAiParsedEntries(listOf(d), chosenAcc) },
                                             shape = RoundedCornerShape(999.dp),
-                                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Accent, contentColor = TijoriColors.Text),
+                                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
                                             modifier = Modifier.weight(1.4f).height(46.dp)
                                         ) {
                                             Text("Log ${fmtRs(d.amount)}", fontWeight = FontWeight.SemiBold)
@@ -1072,51 +1375,41 @@ fun AiChatSheet(vm: TijoriViewModel) {
                             }
                         }
 
-                        // B) Multiple Parsed Transactions -> Editable Multi-Review + Log All!
                         r.type == "multi" && r.entries.isNotEmpty() -> {
                             val multiItems = remember(r) { mutableStateListOf<AiParsedEntry>().apply { addAll(r.entries) } }
                             var chosenAcc by remember(r) {
                                 mutableStateOf(if (r.entries.firstOrNull()?.account == "Credit Card") "Credit Card" else "Bank")
                             }
                             val liveTotal = multiItems.sumOf { it.amount }
-
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = TijoriColors.Bg,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
+                            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text(r.message.ifBlank { "Review ${multiItems.size} items" }, fontSize = 13.sp, color = TijoriColors.Text)
-
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         listOf("Bank", "Credit Card").forEach { acc ->
                                             val sel = chosenAcc == acc
-                                            val col = if (acc == "Credit Card") TijoriColors.Due else TijoriColors.Accent
-                                            val soft = if (acc == "Credit Card") TijoriColors.DueSoft else TijoriColors.AccentSoft
+                                            val isCc = acc == "Credit Card"
                                             Surface(
                                                 onClick = { chosenAcc = acc },
                                                 shape = RoundedCornerShape(999.dp),
-                                                color = if (sel) soft else TijoriColors.Surface,
-                                                modifier = Modifier.weight(1f)
+                                                color = if (sel) (if (isCc) TijoriColors.DueSoft else TijoriColors.AccentSoft) else TijoriColors.SurfaceAlt,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .then(if (sel) Modifier.border(1.5.dp, if (isCc) TijoriColors.DueBorder else TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier)
                                             ) {
                                                 Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                                    Text(acc, fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) col else TijoriColors.TextDim)
+                                                    Text(acc, fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim)
                                                 }
                                             }
                                         }
                                     }
-
                                     multiItems.forEachIndexed { idx, item ->
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
+                                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             OutlinedTextField(
                                                 value = item.note,
                                                 onValueChange = { v -> multiItems[idx] = item.copy(note = v) },
                                                 singleLine = true,
                                                 shape = RoundedCornerShape(12.dp),
+                                                colors = tijoriInputColors(),
                                                 modifier = Modifier.weight(1.4f)
                                             )
                                             OutlinedTextField(
@@ -1125,6 +1418,7 @@ fun AiChatSheet(vm: TijoriViewModel) {
                                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                                 singleLine = true,
                                                 shape = RoundedCornerShape(12.dp),
+                                                colors = tijoriInputColors(),
                                                 modifier = Modifier.weight(0.75f)
                                             )
                                             if (multiItems.size > 1) {
@@ -1134,17 +1428,15 @@ fun AiChatSheet(vm: TijoriViewModel) {
                                             }
                                         }
                                     }
-
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         Text("${multiItems.size} items · $chosenAcc", fontSize = 12.sp, color = TijoriColors.TextDim)
-                                        Text(fmtRs(liveTotal), style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Text)
+                                        Text(fmtRs(liveTotal), style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.TextBright)
                                     }
-
                                     Button(
                                         onClick = { vm.logAiParsedEntries(multiItems.toList(), chosenAcc) },
                                         enabled = multiItems.any { it.amount > 0.0 },
                                         shape = RoundedCornerShape(999.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Accent, contentColor = TijoriColors.Text),
+                                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
                                         modifier = Modifier.fillMaxWidth().height(48.dp)
                                     ) {
                                         Text("Log ${multiItems.size} items", fontWeight = FontWeight.SemiBold)
@@ -1153,22 +1445,13 @@ fun AiChatSheet(vm: TijoriViewModel) {
                             }
                         }
 
-                        // C) Delete Last Action -> Confirm Button
                         r.type == "action" && r.action == "delete_last" && r.targetId.isNotBlank() -> {
                             val target = allEntries.find { it.id == r.targetId }
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = TijoriColors.Bg,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
+                            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text(r.message.ifBlank { "Delete this entry?" }, fontSize = 13.5.sp, color = TijoriColors.Text)
                                     if (target != null) {
-                                        Text(
-                                            "${target.note.ifBlank { target.category }} · ${fmtRs(target.amount)} (${target.date})",
-                                            fontSize = 12.5.sp,
-                                            color = TijoriColors.TextDim
-                                        )
+                                        Text("${target.note.ifBlank { target.category }} · ${fmtRs(target.amount)} (${target.date})", fontSize = 12.5.sp, color = TijoriColors.TextDim)
                                     }
                                     Button(
                                         onClick = {
@@ -1177,7 +1460,7 @@ fun AiChatSheet(vm: TijoriViewModel) {
                                             vm.closeAiChat()
                                         },
                                         shape = RoundedCornerShape(999.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Due, contentColor = TijoriColors.Text),
+                                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.DueSolid, contentColor = TijoriColors.TextBright),
                                         modifier = Modifier.fillMaxWidth().height(46.dp)
                                     ) {
                                         Text("Confirm delete", fontWeight = FontWeight.SemiBold)
@@ -1186,28 +1469,21 @@ fun AiChatSheet(vm: TijoriViewModel) {
                             }
                         }
 
-                        // D) Clarify -> Question + One-Tap Suggestion Chips
                         r.type == "clarify" -> {
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = TijoriColors.Bg,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
+                            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     if (r.message.isNotBlank()) Text(r.message, fontSize = 13.5.sp, color = TijoriColors.Text)
                                     if (r.question.isNotBlank()) Text(r.question, fontSize = 13.sp, color = TijoriColors.TextDim)
                                     if (r.suggestions.isNotEmpty()) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
+                                        Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             r.suggestions.forEach { sug ->
                                                 Surface(
                                                     onClick = { vm.sendAiCommand(sug) },
                                                     shape = RoundedCornerShape(999.dp),
-                                                    color = TijoriColors.AccentSoft
+                                                    color = TijoriColors.AccentSoft,
+                                                    modifier = Modifier.border(1.dp, TijoriColors.AccentBorder, RoundedCornerShape(999.dp))
                                                 ) {
-                                                    Text(sug, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Accent, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
+                                                    Text(sug, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
                                                 }
                                             }
                                         }
@@ -1216,18 +1492,11 @@ fun AiChatSheet(vm: TijoriViewModel) {
                             }
                         }
 
-                        // E) Standard Chat Answer
                         else -> {
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = TijoriColors.Bg,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
+                            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(r.message.ifBlank { r.question }, fontSize = 13.5.sp, lineHeight = 20.sp, color = TijoriColors.Text)
-                                    if (r.model.isNotBlank()) {
-                                        Text("via ${r.model}", fontSize = 10.5.sp, color = TijoriColors.TextDim)
-                                    }
+                                    if (r.model.isNotBlank()) Text("via ${r.model}", fontSize = 10.5.sp, color = TijoriColors.TextDim)
                                 }
                             }
                         }
@@ -1237,6 +1506,183 @@ fun AiChatSheet(vm: TijoriViewModel) {
         }
     }
 }
+
+/* ── Security (PIN + Fingerprint) & AI Keys / Auto-Analyst Sheet ── */
+@Composable
+fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
+    val sec = vm.repo.security
+    var lockEnabled by remember { mutableStateOf(sec.isLockEnabled()) }
+    var bioEnabled by remember { mutableStateOf(sec.isBiometricEnabled()) }
+    var hasPin by remember { mutableStateOf(sec.hasPin()) }
+    var newPinTxt by remember { mutableStateOf("") }
+
+    var geminiKeysTxt by remember { mutableStateOf(vm.repo.getUserGeminiKeysRaw()) }
+    var openRouterKeyTxt by remember { mutableStateOf(vm.repo.getUserOpenRouterKey()) }
+    val isRegen by vm.isRegeneratingInsight.collectAsState()
+    val lastAuto = remember { vm.repo.getLastAutoInsightTimestamp() }
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = { vm.closeSettings() },
+        sheetState = sheetState,
+        containerColor = TijoriColors.Surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text("Security & AI Engine", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+
+            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("App Lock (PIN + Fingerprint)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                            Text("30s background grace · Floating + card stays instant", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                        }
+                        Switch(
+                            checked = lockEnabled,
+                            onCheckedChange = { on ->
+                                if (on && !hasPin) {
+                                    vm.showMessage("Set a 4-digit PIN below first")
+                                } else {
+                                    lockEnabled = on
+                                    sec.setLockEnabled(on)
+                                    vm.showMessage(if (on) "App Lock enabled" else "App Lock disabled")
+                                }
+                            }
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = newPinTxt,
+                            onValueChange = { raw -> newPinTxt = raw.filter { it.isDigit() }.take(4) },
+                            placeholder = { Text(if (hasPin) "Change 4-digit PIN" else "Set 4-digit PIN", color = TijoriColors.TextDim, fontSize = 13.sp) },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = tijoriInputColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                if (newPinTxt.length == 4) {
+                                    sec.setPin(newPinTxt)
+                                    hasPin = true
+                                    lockEnabled = true
+                                    newPinTxt = ""
+                                    vm.showMessage("PIN saved & App Lock enabled")
+                                }
+                            },
+                            enabled = newPinTxt.length == 4,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright)
+                        ) {
+                            Text("Save PIN", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Unlock with S24 Ultra Fingerprint", fontSize = 13.sp, color = TijoriColors.Text)
+                        Switch(
+                            checked = bioEnabled,
+                            onCheckedChange = {
+                                bioEnabled = it
+                                sec.setBiometricEnabled(it)
+                            }
+                        )
+                    }
+                }
+            }
+
+            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Two-Tier AI Routing (Free Tier)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                    Text(
+                        "• Analysis (Daily / Weekly / Monthly): gemini-4-hydrogen\n• Receipt OCR & Quick AI Log: gemini-3.5-flash-lite",
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = TijoriColors.Accent
+                    )
+                    Text(
+                        "Add extra Google AI Studio keys from separate projects (1 per line) to auto-rotate past 429 rate limits:",
+                        fontSize = 11.5.sp,
+                        color = TijoriColors.TextDim
+                    )
+                    OutlinedTextField(
+                        value = geminiKeysTxt,
+                        onValueChange = { geminiKeysTxt = it },
+                        placeholder = { Text("AIzaSy... (one key per line)", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
+                        minLines = 2,
+                        maxLines = 4,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = openRouterKeyTxt,
+                        onValueChange = { openRouterKeyTxt = it },
+                        placeholder = { Text("Optional OpenRouter fallback key (sk-or-...)", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { vm.saveApiKeys(geminiKeysTxt, openRouterKeyTxt) },
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
+                            modifier = Modifier.weight(1f).height(44.dp)
+                        ) {
+                            Text("Save AI keys", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = { vm.runAutoInsightCheckNow() },
+                            enabled = !isRegen,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.weight(1f).height(44.dp)
+                        ) {
+                            Text(if (isRegen) "Running…" else "Run due AI", fontSize = 12.5.sp, color = TijoriColors.Text)
+                        }
+                    }
+                    if (lastAuto.isNotBlank()) {
+                        Text("Last auto-analysis: ${lastAuto.take(16).replace("T", " ")} UTC", fontSize = 11.sp, color = TijoriColors.TextDim)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun tijoriInputColors() = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = TijoriColors.SurfaceAlt,
+    unfocusedContainerColor = TijoriColors.SurfaceAlt,
+    focusedBorderColor = TijoriColors.AccentBorder,
+    unfocusedBorderColor = TijoriColors.Hairline,
+    focusedTextColor = TijoriColors.TextBright,
+    unfocusedTextColor = TijoriColors.Text,
+    focusedLabelColor = TijoriColors.Accent,
+    unfocusedLabelColor = TijoriColors.TextDim
+)
 
 private fun formatCleanNum(v: Double): String {
     return if (v % 1.0 == 0.0) v.toLong().toString() else String.format(java.util.Locale.US, "%.2f", v)

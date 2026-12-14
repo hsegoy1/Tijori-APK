@@ -11,6 +11,19 @@ import com.tijori.app.data.todayIso
 
 class QuickHabitReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val repo = TijoriRepository.get(context)
+        when (intent.action) {
+            ACTION_CYCLE_RADAR -> {
+                repo.bumpWidgetCycleIndex()
+                return
+            }
+            ACTION_MARK_NO_SPEND -> {
+                repo.markNoSpendToday()
+                Toast.makeText(context, "Marked today as No-spend ✓", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
+
         val note = intent.getStringExtra("note") ?: return
         val amount = intent.getDoubleExtra("amount", 0.0)
         if (amount <= 0.0) return
@@ -18,7 +31,6 @@ class QuickHabitReceiver : BroadcastReceiver() {
         val subcategory = intent.getStringExtra("subcategory") ?: "Khaja & Snacks"
         val account = intent.getStringExtra("account") ?: "Bank"
 
-        val repo = TijoriRepository.get(context)
         repo.addEntryOfflineFirst(
             Entry(
                 id = System.currentTimeMillis().toString(),
@@ -33,5 +45,10 @@ class QuickHabitReceiver : BroadcastReceiver() {
             )
         )
         Toast.makeText(context, "Logged $note (${fmtRs(amount)})", Toast.LENGTH_SHORT).show()
+    }
+
+    companion object {
+        const val ACTION_CYCLE_RADAR = "com.tijori.app.ACTION_CYCLE_RADAR"
+        const val ACTION_MARK_NO_SPEND = "com.tijori.app.ACTION_MARK_NO_SPEND"
     }
 }
