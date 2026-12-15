@@ -41,6 +41,15 @@
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.Tijori.Translucent" />
 
+        <activity
+            android:name=".QuickMealOverlayActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity="com.tijori.app.mealoverlay"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.Tijori.Translucent" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -51,6 +60,7 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <!-- 1x1 Quick Money Widget -->
         <receiver
             android:name=".widget.FloatingAddWidget"
             android:exported="true"
@@ -63,6 +73,20 @@
                 android:resource="@xml/widget_floating_add_info" />
         </receiver>
 
+        <!-- 1x1 Quick Meal Plate Widget -->
+        <receiver
+            android:name=".widget.FloatingMealWidget"
+            android:exported="true"
+            android:label="@string/widget_floating_meal_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_floating_meal_info" />
+        </receiver>
+
+        <!-- 4x2 Finance Smart Radar Widget -->
         <receiver
             android:name=".widget.SmartRadarWidget"
             android:exported="true"
@@ -73,6 +97,32 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_smart_radar_info" />
+        </receiver>
+
+        <!-- 4x2 Today's Chef Widget -->
+        <receiver
+            android:name=".widget.ChefRecipeWidget"
+            android:exported="true"
+            android:label="@string/widget_chef_recipe_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_chef_recipe_info" />
+        </receiver>
+
+        <!-- 4x2 Smart Shopping List Widget -->
+        <receiver
+            android:name=".widget.ShoppingListWidget"
+            android:exported="true"
+            android:label="@string/widget_shop_list_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_shop_list_info" />
         </receiver>
 
         <receiver

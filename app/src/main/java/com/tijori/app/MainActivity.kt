@@ -45,9 +45,20 @@ import androidx.fragment.app.FragmentActivity
 import com.tijori.app.ui.*
 import java.io.File
 
+private enum class CapturePurpose {
+    FINANCE_RECEIPT,
+    KITCHEN_ZONE_PHOTO,
+    KITCHEN_PANTRY_SCAN,
+    KITCHEN_MEAL_PLATE
+}
+
 class MainActivity : FragmentActivity() {
     private val vm: TijoriViewModel by viewModels()
     private var pendingCameraFile: File? = null
+    private var pendingPurpose: CapturePurpose = CapturePurpose.FINANCE_RECEIPT
+    private var pendingTargetZoneId: String = "z_fridge"
+    private var pendingMealHint: String = ""
+
     private var isLockedState by mutableStateOf(false)
     private var suppressNextRelock = false
 
@@ -68,7 +79,7 @@ class MainActivity : FragmentActivity() {
         val file = pendingCameraFile
         pendingCameraFile = null
         if (success && file != null && file.exists() && file.length() > 0) {
-            vm.onReceiptCaptured(file.absolutePath)
+            routeCapturedPhoto(file.absolutePath)
         } else {
             file?.delete()
         }
@@ -78,9 +89,18 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
-            copyUriToPrivateReceipts(uri)?.let { path ->
-                vm.onReceiptCaptured(path)
+            copyUriToPrivateDir(uri)?.let { path ->
+                routeCapturedPhoto(path)
             } ?: vm.showMessage("Could not read selected photo")
+        }
+    }
+
+    private fun routeCapturedPhoto(path: String) {
+        when (pendingPurpose) {
+            CapturePurpose.FINANCE_RECEIPT -> vm.onReceiptCaptured(path)
+            CapturePurpose.KITCHEN_ZONE_PHOTO -> vm.setZonePhoto(pendingTargetZoneId, path)
+            CapturePurpose.KITCHEN_PANTRY_SCAN -> vm.scanPantryImageForZone(pendingTargetZoneId, path)
+            CapturePurpose.KITCHEN_MEAL_PLATE -> vm.openMealSnapSheet(photoPath = path, hint = pendingMealHint)
         }
     }
 
@@ -108,8 +128,13 @@ class MainActivity : FragmentActivity() {
                 Box(modifier = Modifier.fillMaxSize().background(TijoriColors.Bg)) {
                     TijoriRootScaffold(
                         vm = vm,
-                        onSnapBillClick = { startCameraCapture() },
-                        onPickGalleryClick = { startGalleryPick() }
+                        onSnapBillClick = { startCameraFor(CapturePurpose.FINANCE_RECEIPT) },
+                        onPickGalleryClick = { startGalleryFor(CapturePurpose.FINANCE_RECEIPT) },
+                        onSnapZonePhoto = { zoneId -> startCameraFor(CapturePurpose.KITCHEN_ZONE_PHOTO, zoneId = zoneId) },
+                        onSnapPantryCamera = { zoneId -> startCameraFor(CapturePurpose.KITCHEN_PANTRY_SCAN, zoneId = zoneId) },
+                        onPickPantryGallery = { zoneId -> startGalleryFor(CapturePurpose.KITCHEN_PANTRY_SCAN, zoneId = zoneId) },
+                        onSnapMealCamera = { hint -> startCameraFor(CapturePurpose.KITCHEN_MEAL_PLATE, mealHint = hint) },
+                        onPickMealGallery = { hint -> startGalleryFor(CapturePurpose.KITCHEN_MEAL_PLATE, mealHint = hint) }
                     )
 
                     AnimatedVisibility(
@@ -187,17 +212,22 @@ class MainActivity : FragmentActivity() {
 
     private fun handleDeepLink(intent: Intent?) {
         when (intent?.getStringExtra(EXTRA_ACTION)) {
-            ACTION_QUICK_LOG -> vm.openQuickLog()
-            ACTION_SNAP_BILL -> startCameraCapture()
-            ACTION_REVIEW_RECEIPT -> vm.openReceiptReviewById(intent.getStringExtra(EXTRA_RECEIPT_ID))
-            ACTION_OPEN_RENT -> vm.openRentTab()
-            ACTION_OPEN_PEOPLE -> vm.openPeopleTab()
-            ACTION_OPEN_PAY_CC -> vm.openPayCc()
-            ACTION_OPEN_INSIGHTS -> vm.openInsightsTab()
+            ACTION_QUICK_LOG -> { vm.switchToSpace(AppSpace.Finance); vm.openQuickLog() }
+            ACTION_SNAP_BILL -> { vm.switchToSpace(AppSpace.Finance); startCameraFor(CapturePurpose.FINANCE_RECEIPT) }
+            ACTION_REVIEW_RECEIPT -> { vm.switchToSpace(AppSpace.Finance); vm.openReceiptReviewById(intent.getStringExtra(EXTRA_RECEIPT_ID)) }
+            ACTION_OPEN_RENT -> { vm.switchToSpace(AppSpace.Finance); vm.openRentTab() }
+            ACTION_OPEN_PEOPLE -> { vm.switchToSpace(AppSpace.Finance); vm.openPeopleTab() }
+            ACTION_OPEN_PAY_CC -> { vm.switchToSpace(AppSpace.Finance); vm.openPayCc() }
+            ACTION_OPEN_INSIGHTS -> { vm.switchToSpace(AppSpace.Finance); vm.openInsightsTab() }
+            ACTION_OPEN_KITCHEN_CHEF -> vm.selectKitchenTab(KitchenTab.Chef)
+            ACTION_OPEN_KITCHEN_SHOP -> vm.selectKitchenTab(KitchenTab.Shop)
         }
     }
 
-    private fun startCameraCapture() {
+    private fun startCameraFor(purpose: CapturePurpose, zoneId: String = "z_fridge", mealHint: String = "") {
+        pendingPurpose = purpose
+        pendingTargetZoneId = zoneId
+        pendingMealHint = mealHint
         suppressNextRelock = true
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (granted) launchNativeCamera()
@@ -207,8 +237,9 @@ class MainActivity : FragmentActivity() {
     private fun launchNativeCamera() {
         try {
             suppressNextRelock = true
-            val dir = File(filesDir, "receipts").apply { mkdirs() }
-            val file = File(dir, "rcpt_${System.currentTimeMillis()}.jpg")
+            val folder = if (pendingPurpose == CapturePurpose.FINANCE_RECEIPT) "receipts" else "kitchen"
+            val dir = File(filesDir, folder).apply { mkdirs() }
+            val file = File(dir, "img_${System.currentTimeMillis()}.jpg")
             pendingCameraFile = file
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
             takePictureLauncher.launch(uri)
@@ -217,15 +248,19 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun startGalleryPick() {
+    private fun startGalleryFor(purpose: CapturePurpose, zoneId: String = "z_fridge", mealHint: String = "") {
+        pendingPurpose = purpose
+        pendingTargetZoneId = zoneId
+        pendingMealHint = mealHint
         suppressNextRelock = true
         pickGalleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
 
-    private fun copyUriToPrivateReceipts(uri: Uri): String? {
+    private fun copyUriToPrivateDir(uri: Uri): String? {
         return try {
-            val dir = File(filesDir, "receipts").apply { mkdirs() }
-            val outFile = File(dir, "rcpt_${System.currentTimeMillis()}.jpg")
+            val folder = if (pendingPurpose == CapturePurpose.FINANCE_RECEIPT) "receipts" else "kitchen"
+            val dir = File(filesDir, folder).apply { mkdirs() }
+            val outFile = File(dir, "img_${System.currentTimeMillis()}.jpg")
             contentResolver.openInputStream(uri)?.use { input ->
                 outFile.outputStream().use { output -> input.copyTo(output) }
             }
@@ -243,6 +278,8 @@ class MainActivity : FragmentActivity() {
         const val ACTION_OPEN_PEOPLE = "open_people"
         const val ACTION_OPEN_PAY_CC = "open_pay_cc"
         const val ACTION_OPEN_INSIGHTS = "open_insights"
+        const val ACTION_OPEN_KITCHEN_CHEF = "open_kitchen_chef"
+        const val ACTION_OPEN_KITCHEN_SHOP = "open_kitchen_shop"
     }
 }
 
@@ -250,9 +287,17 @@ class MainActivity : FragmentActivity() {
 private fun TijoriRootScaffold(
     vm: TijoriViewModel,
     onSnapBillClick: () -> Unit,
-    onPickGalleryClick: () -> Unit
+    onPickGalleryClick: () -> Unit,
+    onSnapZonePhoto: (String) -> Unit,
+    onSnapPantryCamera: (String) -> Unit,
+    onPickPantryGallery: (String) -> Unit,
+    onSnapMealCamera: (String) -> Unit,
+    onPickMealGallery: (String) -> Unit
 ) {
+    val activeSpace by vm.activeSpace.collectAsState()
+    val kitchen by vm.kitchen.collectAsState()
     val tab by vm.selectedTab.collectAsState()
+    val kitchenTab by vm.kitchenTab.collectAsState()
     val showSpendDetail by vm.showSpendDetail.collectAsState()
     val showQuickLog by vm.showQuickLogSheet.collectAsState()
     val editingEntry by vm.editingEntry.collectAsState()
@@ -262,14 +307,22 @@ private fun TijoriRootScaffold(
     val showAiChat by vm.showAiChatSheet.collectAsState()
     val showSettings by vm.showSettingsSheet.collectAsState()
     val reviewingReceipt by vm.reviewingReceipt.collectAsState()
+    val pendingPantryScan by vm.pendingPantryScan.collectAsState()
+    val manualPantrySheet by vm.manualPantrySheet.collectAsState()
+    val mealSnapSheet by vm.mealSnapSheet.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
     val lastDeleted by vm.lastDeletedEntry.collectAsState()
 
-    BackHandler(enabled = !showSpendDetail && tab != AppTab.Home) {
+    val isKitchenReady = activeSpace == AppSpace.Kitchen && kitchen.profile.mappingCompleted
+
+    BackHandler(enabled = activeSpace == AppSpace.Finance && !showSpendDetail && tab != AppTab.Home) {
         vm.selectTab(AppTab.Home)
     }
-    BackHandler(enabled = showSpendDetail) {
+    BackHandler(enabled = activeSpace == AppSpace.Finance && showSpendDetail) {
         vm.closeSpendDetail()
+    }
+    BackHandler(enabled = isKitchenReady && kitchenTab != KitchenTab.Today) {
+        vm.selectKitchenTab(KitchenTab.Today)
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -299,13 +352,13 @@ private fun TijoriRootScaffold(
                     snackbarData = data,
                     containerColor = TijoriColors.SurfaceAlt,
                     contentColor = TijoriColors.TextBright,
-                    actionColor = TijoriColors.Accent
+                    actionColor = if (activeSpace == AppSpace.Kitchen) TijoriColors.KitchenAccent else TijoriColors.Accent
                 )
             }
         },
         floatingActionButton = {
             AnimatedVisibility(
-                visible = !showSpendDetail,
+                visible = (activeSpace == AppSpace.Finance && !showSpendDetail) || isKitchenReady,
                 enter = scaleIn(
                     animationSpec = spring(
                         dampingRatio = Spring.DampingRatioMediumBouncy,
@@ -315,45 +368,84 @@ private fun TijoriRootScaffold(
                 ) + fadeIn(tween(180)),
                 exit = scaleOut(tween(150), targetScale = 0.78f) + fadeOut(tween(130))
             ) {
-                FloatingActionButton(
-                    onClick = { vm.openQuickLog() },
-                    shape = CircleShape,
-                    containerColor = TijoriColors.AccentSolid,
-                    contentColor = TijoriColors.TextBright,
-                    elevation = FloatingActionButtonDefaults.elevation(0.dp, 0.dp, 0.dp, 0.dp)
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Add entry", modifier = Modifier.size(26.dp))
+                if (activeSpace == AppSpace.Finance) {
+                    FloatingActionButton(
+                        onClick = { vm.openQuickLog() },
+                        shape = CircleShape,
+                        containerColor = TijoriColors.AccentSolid,
+                        contentColor = TijoriColors.TextBright,
+                        elevation = FloatingActionButtonDefaults.elevation(0.dp, 0.dp, 0.dp, 0.dp)
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Add entry", modifier = Modifier.size(26.dp))
+                    }
+                } else {
+                    FloatingActionButton(
+                        onClick = { onSnapMealCamera("") },
+                        shape = CircleShape,
+                        containerColor = TijoriColors.KitchenSolid,
+                        contentColor = TijoriColors.Bg,
+                        elevation = FloatingActionButtonDefaults.elevation(0.dp, 0.dp, 0.dp, 0.dp)
+                    ) {
+                        Icon(Icons.Rounded.PhotoCamera, contentDescription = "Snap meal plate", modifier = Modifier.size(24.dp))
+                    }
                 }
             }
         },
         bottomBar = {
-            Column(modifier = Modifier.background(TijoriColors.Bg)) {
-                HorizontalDivider(thickness = 1.dp, color = TijoriColors.Hairline)
-                NavigationBar(
-                    containerColor = TijoriColors.Bg,
-                    tonalElevation = 0.dp
-                ) {
-                    val items = listOf(
-                        Triple(AppTab.Home, "Home", Icons.Rounded.Home),
-                        Triple(AppTab.Ledger, "Ledger", Icons.Rounded.ReceiptLong),
-                        Triple(AppTab.RentPeople, "Rent", Icons.Rounded.CalendarMonth),
-                        Triple(AppTab.Insights, "Insights", Icons.Rounded.AutoAwesome)
-                    )
-                    items.forEach { (itemTab, label, icon) ->
-                        val selected = tab == itemTab && !showSpendDetail
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = { vm.selectTab(itemTab) },
-                            icon = { Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp)) },
-                            label = { Text(label, fontSize = 11.sp) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = TijoriColors.TextBright,
-                                selectedTextColor = TijoriColors.Accent,
-                                unselectedIconColor = TijoriColors.TextDim,
-                                unselectedTextColor = TijoriColors.TextDim,
-                                indicatorColor = TijoriColors.AccentSoft
+            if (activeSpace == AppSpace.Finance || isKitchenReady) {
+                Column(modifier = Modifier.background(TijoriColors.Bg)) {
+                    HorizontalDivider(thickness = 1.dp, color = TijoriColors.Hairline)
+                    NavigationBar(
+                        containerColor = TijoriColors.Bg,
+                        tonalElevation = 0.dp
+                    ) {
+                        if (activeSpace == AppSpace.Finance) {
+                            val items = listOf(
+                                Triple(AppTab.Home, "Home", Icons.Rounded.Home),
+                                Triple(AppTab.Ledger, "Ledger", Icons.Rounded.ReceiptLong),
+                                Triple(AppTab.RentPeople, "Rent", Icons.Rounded.CalendarMonth),
+                                Triple(AppTab.Insights, "Insights", Icons.Rounded.AutoAwesome)
                             )
-                        )
+                            items.forEach { (itemTab, label, icon) ->
+                                val selected = tab == itemTab && !showSpendDetail
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { vm.selectTab(itemTab) },
+                                    icon = { Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp)) },
+                                    label = { Text(label, fontSize = 11.sp) },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = TijoriColors.TextBright,
+                                        selectedTextColor = TijoriColors.Accent,
+                                        unselectedIconColor = TijoriColors.TextDim,
+                                        unselectedTextColor = TijoriColors.TextDim,
+                                        indicatorColor = TijoriColors.AccentSoft
+                                    )
+                                )
+                            }
+                        } else {
+                            val kItems = listOf(
+                                Triple(KitchenTab.Today, "Today", Icons.Rounded.Restaurant),
+                                Triple(KitchenTab.Pantry, "Pantry", Icons.Rounded.Kitchen),
+                                Triple(KitchenTab.Chef, "Chef", Icons.Rounded.LocalFireDepartment),
+                                Triple(KitchenTab.Shop, "Shop", Icons.Rounded.ShoppingCart)
+                            )
+                            kItems.forEach { (kTab, label, icon) ->
+                                val selected = kitchenTab == kTab
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { vm.selectKitchenTab(kTab) },
+                                    icon = { Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp)) },
+                                    label = { Text(label, fontSize = 11.sp) },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = TijoriColors.TextBright,
+                                        selectedTextColor = TijoriColors.KitchenAccent,
+                                        unselectedIconColor = TijoriColors.TextDim,
+                                        unselectedTextColor = TijoriColors.TextDim,
+                                        indicatorColor = TijoriColors.KitchenSoft
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -366,47 +458,76 @@ private fun TijoriRootScaffold(
                 .padding(innerPadding)
         ) {
             AnimatedContent(
-                targetState = showSpendDetail,
-                transitionSpec = {
-                    if (targetState) {
-                        (slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { it / 4 } +
-                            fadeIn(tween(240)))
-                            .togetherWith(
-                                slideOutHorizontally(tween(250, easing = FastOutSlowInEasing)) { -it / 6 } +
-                                    fadeOut(tween(180))
-                            )
-                    } else {
-                        (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 6 } +
-                            fadeIn(tween(220)))
-                            .togetherWith(
-                                slideOutHorizontally(tween(250, easing = FastOutSlowInEasing)) { it / 4 } +
-                                    fadeOut(tween(180))
-                            )
-                    }
-                },
-                label = "detailTransition"
-            ) { inDetail ->
-                if (inDetail) {
-                    SpendDetailScreen(vm)
-                } else {
+                targetState = activeSpace,
+                transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(180)) },
+                label = "spaceTransition"
+            ) { space ->
+                if (space == AppSpace.Finance) {
                     AnimatedContent(
-                        targetState = tab,
+                        targetState = showSpendDetail,
                         transitionSpec = {
-                            val dir = if (targetState.ordinal >= initialState.ordinal) 1 else -1
-                            (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { dir * (it / 10) } +
-                                fadeIn(tween(220)))
-                                .togetherWith(
-                                    slideOutHorizontally(tween(200, easing = FastOutSlowInEasing)) { -dir * (it / 12) } +
-                                        fadeOut(tween(150))
-                                )
+                            if (targetState) {
+                                (slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { it / 4 } + fadeIn(tween(240)))
+                                    .togetherWith(slideOutHorizontally(tween(250, easing = FastOutSlowInEasing)) { -it / 6 } + fadeOut(tween(180)))
+                            } else {
+                                (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 6 } + fadeIn(tween(220)))
+                                    .togetherWith(slideOutHorizontally(tween(250, easing = FastOutSlowInEasing)) { it / 4 } + fadeOut(tween(180)))
+                            }
                         },
-                        label = "tabTransition"
-                    ) { activeTab ->
-                        when (activeTab) {
-                            AppTab.Home -> HomeScreen(vm, onSnapBillClick = onSnapBillClick)
-                            AppTab.Ledger -> LedgerScreen(vm)
-                            AppTab.RentPeople -> RentPeopleScreen(vm)
-                            AppTab.Insights -> InsightsScreen(vm)
+                        label = "detailTransition"
+                    ) { inDetail ->
+                        if (inDetail) {
+                            SpendDetailScreen(vm)
+                        } else {
+                            AnimatedContent(
+                                targetState = tab,
+                                transitionSpec = {
+                                    val dir = if (targetState.ordinal >= initialState.ordinal) 1 else -1
+                                    (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { dir * (it / 10) } + fadeIn(tween(220)))
+                                        .togetherWith(slideOutHorizontally(tween(200, easing = FastOutSlowInEasing)) { -dir * (it / 12) } + fadeOut(tween(150)))
+                                },
+                                label = "tabTransition"
+                            ) { activeTab ->
+                                when (activeTab) {
+                                    AppTab.Home -> HomeScreen(vm, onSnapBillClick = onSnapBillClick)
+                                    AppTab.Ledger -> LedgerScreen(vm)
+                                    AppTab.RentPeople -> RentPeopleScreen(vm)
+                                    AppTab.Insights -> InsightsScreen(vm)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (!kitchen.profile.mappingCompleted) {
+                        KitchenMappingScreen(
+                            vm = vm,
+                            onSnapZonePhoto = onSnapZonePhoto,
+                            onSnapPantryCamera = onSnapPantryCamera,
+                            onPickPantryGallery = onPickPantryGallery
+                        )
+                    } else {
+                        AnimatedContent(
+                            targetState = kitchenTab,
+                            transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
+                            label = "kitchenTabTransition"
+                        ) { kTab ->
+                            when (kTab) {
+                                KitchenTab.Today -> KitchenTodayScreen(
+                                    vm = vm,
+                                    onSnapMealCamera = onSnapMealCamera,
+                                    onPickMealGallery = onPickMealGallery
+                                )
+                                KitchenTab.Pantry -> KitchenPantryScreen(
+                                    vm = vm,
+                                    onSnapPantryCamera = onSnapPantryCamera,
+                                    onPickPantryGallery = onPickPantryGallery
+                                )
+                                KitchenTab.Chef -> KitchenChefScreen(
+                                    vm = vm,
+                                    onSnapMealCamera = onSnapMealCamera
+                                )
+                                KitchenTab.Shop -> KitchenShopScreen(vm = vm)
+                            }
                         }
                     }
                 }
@@ -414,6 +535,7 @@ private fun TijoriRootScaffold(
         }
     }
 
+    // Finance Modals
     if (showQuickLog) {
         QuickEntrySheet(
             vm = vm,
@@ -423,19 +545,20 @@ private fun TijoriRootScaffold(
             onPickGalleryClick = onPickGalleryClick
         )
     }
-    reviewingReceipt?.let { rcpt ->
-        ReceiptReviewSheet(vm = vm, receipt = rcpt)
+    reviewingReceipt?.let { rcpt -> ReceiptReviewSheet(vm = vm, receipt = rcpt) }
+    if (showPayCc) PayCreditCardSheet(vm = vm)
+    if (showReconcile) ReconcileSheet(vm = vm)
+    if (showAiChat) AiChatSheet(vm = vm)
+    if (showSettings) SecurityAndAiSettingsSheet(vm = vm)
+
+    // Kitchen Modals
+    pendingPantryScan?.let { (zId, list, photoPath) ->
+        PantryScanReviewSheet(vm = vm, zoneId = zId, scanned = list, photoPath = photoPath)
     }
-    if (showPayCc) {
-        PayCreditCardSheet(vm = vm)
+    manualPantrySheet?.let { (zId, dabbaId) ->
+        ManualPantryItemSheet(vm = vm, initialZoneId = zId, consumeDabbaId = dabbaId)
     }
-    if (showReconcile) {
-        ReconcileSheet(vm = vm)
-    }
-    if (showAiChat) {
-        AiChatSheet(vm = vm)
-    }
-    if (showSettings) {
-        SecurityAndAiSettingsSheet(vm = vm)
+    mealSnapSheet?.let { (photoPath, hint) ->
+        MealSnapReviewSheet(vm = vm, initialPhotoPath = photoPath, initialHint = hint)
     }
 }

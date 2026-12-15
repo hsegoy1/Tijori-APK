@@ -22,6 +22,15 @@ class QuickHabitReceiver : BroadcastReceiver() {
                 Toast.makeText(context, "Marked today as No-spend ✓", Toast.LENGTH_SHORT).show()
                 return
             }
+            ACTION_SWAP_CHEF_WIDGET -> {
+                repo.bumpChefWidgetSwapOffset()
+                return
+            }
+            ACTION_TOGGLE_SHOP_ITEM -> {
+                val itemId = intent.getStringExtra(EXTRA_SHOP_ITEM_ID) ?: return
+                repo.toggleShopItemChecked(itemId)
+                return
+            }
         }
 
         val note = intent.getStringExtra("note") ?: return
@@ -50,5 +59,8 @@ class QuickHabitReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_CYCLE_RADAR = "com.tijori.app.ACTION_CYCLE_RADAR"
         const val ACTION_MARK_NO_SPEND = "com.tijori.app.ACTION_MARK_NO_SPEND"
+        const val ACTION_SWAP_CHEF_WIDGET = "com.tijori.app.ACTION_SWAP_CHEF_WIDGET"
+        const val ACTION_TOGGLE_SHOP_ITEM = "com.tijori.app.ACTION_TOGGLE_SHOP_ITEM"
+        const val EXTRA_SHOP_ITEM_ID = "shop_item_id"
     }
 }

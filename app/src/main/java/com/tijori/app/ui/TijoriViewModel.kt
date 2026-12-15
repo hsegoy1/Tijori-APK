@@ -13,13 +13,25 @@ import com.tijori.app.data.QueuedReceiptItem
 import com.tijori.app.data.RentHistoryPoint
 import com.tijori.app.data.RentLedger
 import com.tijori.app.data.TijoriRepository
+import com.tijori.app.data.EmptyDabba
+import com.tijori.app.data.KitchenStateBlob
+import com.tijori.app.data.KitchenZone
+import com.tijori.app.data.MealLog
+import com.tijori.app.data.MealPhotoAnalysis
+import com.tijori.app.data.MealSlotPlan
+import com.tijori.app.data.PantryDeductionProposal
+import com.tijori.app.data.PantryItem
+import com.tijori.app.data.ScannedPantryItem
+import com.tijori.app.data.WeightEntry
 import com.tijori.app.data.todayIso
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+enum class AppSpace { Finance, Kitchen }
 enum class AppTab { Home, Ledger, RentPeople, Insights }
+enum class KitchenTab { Today, Pantry, Chef, Shop }
 
 class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val repo = TijoriRepository.get(app)
@@ -30,6 +42,34 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val pendingSyncCount: StateFlow<Int> = repo.pendingSyncCount
     val insights: StateFlow<Map<String, AiInsightDoc>> = repo.insights
     val isSyncing: StateFlow<Boolean> = repo.isSyncing
+    val kitchen: StateFlow<KitchenStateBlob> = repo.kitchen
+
+    private val _activeSpace = MutableStateFlow(if (repo.getActiveSpace() == "KITCHEN") AppSpace.Kitchen else AppSpace.Finance)
+    val activeSpace: StateFlow<AppSpace> = _activeSpace.asStateFlow()
+
+    private val _kitchenTab = MutableStateFlow(KitchenTab.Today)
+    val kitchenTab: StateFlow<KitchenTab> = _kitchenTab.asStateFlow()
+
+    private val _isScanningPantry = MutableStateFlow(false)
+    val isScanningPantry: StateFlow<Boolean> = _isScanningPantry.asStateFlow()
+
+    private val _pendingPantryScan = MutableStateFlow<Triple<String, List<ScannedPantryItem>, String>?>(null)
+    val pendingPantryScan: StateFlow<Triple<String, List<ScannedPantryItem>, String>?> = _pendingPantryScan.asStateFlow()
+
+    private val _manualPantrySheet = MutableStateFlow<Pair<String, String?>?>(null)
+    val manualPantrySheet: StateFlow<Pair<String, String?>?> = _manualPantrySheet.asStateFlow()
+
+    private val _isGeneratingMealPlan = MutableStateFlow(false)
+    val isGeneratingMealPlan: StateFlow<Boolean> = _isGeneratingMealPlan.asStateFlow()
+
+    private val _mealSnapSheet = MutableStateFlow<Pair<String?, String>?>(null)
+    val mealSnapSheet: StateFlow<Pair<String?, String>?> = _mealSnapSheet.asStateFlow()
+
+    private val _isAnalyzingMeal = MutableStateFlow(false)
+    val isAnalyzingMeal: StateFlow<Boolean> = _isAnalyzingMeal.asStateFlow()
+
+    private val _mealPhotoAnalysis = MutableStateFlow<MealPhotoAnalysis?>(null)
+    val mealPhotoAnalysis: StateFlow<MealPhotoAnalysis?> = _mealPhotoAnalysis.asStateFlow()
 
     private val _selectedTab = MutableStateFlow(AppTab.Home)
     val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()
@@ -380,4 +420,311 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         closeAiChat()
         showMessage(if (mapped.size == 1) "Logged ${com.tijori.app.data.fmtRs(mapped.first().amount)}" else "Logged ${mapped.size} items")
     }
+
+    // ═══════════════════════════════════════════════════════════════
+    // 2-IN-1 SPACE SWITCHING & KITCHEN ACTIONS
+    // ═══════════════════════════════════════════════════════════════
+
+    fun toggleSpace() {
+        val next = if (_activeSpace.value == AppSpace.Finance) AppSpace.Kitchen else AppSpace.Finance
+        _activeSpace.value = next
+        repo.setActiveSpace(if (next == AppSpace.Kitchen) "KITCHEN" else "FINANCE")
+    }
+
+    fun switchToSpace(space: AppSpace) {
+        _activeSpace.value = space
+        repo.setActiveSpace(if (space == AppSpace.Kitchen) "KITCHEN" else "FINANCE")
+    }
+
+    fun selectKitchenTab(tab: KitchenTab) {
+        _activeSpace.value = AppSpace.Kitchen
+        repo.setActiveSpace("KITCHEN")
+        _kitchenTab.value = tab
+    }
+
+    fun saveKitchenApiKeys(geminiMultiline: String, openRouterKey: String) {
+        repo.saveKitchenApiKeys(geminiMultiline, openRouterKey)
+        showMessage("Kitchen AI keys saved")
+    }
+
+    fun updateKitchenProfile(heightCm: Int, weightKg: Double, kcalTarget: Int, proteinTarget: Int) {
+        repo.updateKitchenState { k ->
+            k.copy(
+                profile = k.profile.copy(
+                    heightCm = heightCm.coerceIn(120, 220),
+                    weightKg = weightKg.coerceIn(35.0, 200.0),
+                    dailyKcalTarget = kcalTarget.coerceIn(1100, 4000),
+                    dailyProteinTarget = proteinTarget.coerceIn(50, 260)
+                )
+            )
+        }
+        showMessage("Profile saved")
+    }
+
+    fun logKitchenWeight(weightKg: Double) {
+        repo.updateKitchenState { k ->
+            val today = todayIso()
+            val hist = (k.profile.weightHistory.filterNot { it.date == today } + WeightEntry(today, weightKg)).takeLast(60)
+            k.copy(profile = k.profile.copy(weightKg = weightKg, weightHistory = hist))
+        }
+        showMessage("Logged $weightKg kg")
+    }
+
+    fun toggleKitchenGear(gear: String) {
+        repo.updateKitchenState { k ->
+            val cur = k.profile.equipment
+            val next = if (gear in cur) cur - gear else cur + gear
+            k.copy(profile = k.profile.copy(equipment = next))
+        }
+    }
+
+    fun addCustomKitchenGear(gear: String) {
+        repo.updateKitchenState { k ->
+            if (gear in k.profile.equipment) k else k.copy(profile = k.profile.copy(equipment = k.profile.equipment + gear))
+        }
+    }
+
+    fun addKitchenZone(name: String, kind: String) {
+        repo.updateKitchenState { k ->
+            k.copy(zones = k.zones + KitchenZone(id = "z_${System.currentTimeMillis()}", name = name, kind = kind))
+        }
+        showMessage("Zone added")
+    }
+
+    fun setZonePhoto(zoneId: String, photoPath: String) {
+        repo.updateKitchenState { k ->
+            k.copy(zones = k.zones.map { if (it.id == zoneId) it.copy(photoPath = photoPath) else it })
+        }
+        showMessage("Zone photo saved")
+    }
+
+    fun deleteKitchenZone(zoneId: String) {
+        repo.updateKitchenState { k ->
+            val remaining = k.zones.filterNot { it.id == zoneId }
+            val fallback = remaining.firstOrNull()?.id ?: ""
+            k.copy(
+                zones = remaining,
+                items = k.items.map { if (it.zoneId == zoneId) it.copy(zoneId = fallback) else it },
+                emptyDabbas = k.emptyDabbas.map { if (it.zoneId == zoneId) it.copy(zoneId = fallback) else it }
+            )
+        }
+    }
+
+    fun scanPantryImageForZone(zoneId: String, imagePath: String) {
+        if (_isScanningPantry.value) return
+        val zoneName = kitchen.value.zones.find { it.id == zoneId }?.name ?: "Kitchen"
+        viewModelScope.launch {
+            _isScanningPantry.value = true
+            val res = repo.scanPantryPhotoNow(imagePath, zoneName)
+            _isScanningPantry.value = false
+            res.onSuccess { list ->
+                _pendingPantryScan.value = Triple(zoneId, list, imagePath)
+            }
+            res.onFailure { e ->
+                showMessage(e.message ?: "Scan failed — check internet")
+            }
+        }
+    }
+
+    fun closePantryScanReview() { _pendingPantryScan.value = null }
+
+    fun commitScannedPantryItems(zoneId: String, items: List<ScannedPantryItem>, photoPath: String) {
+        val baseId = System.currentTimeMillis()
+        val today = todayIso()
+        repo.updateKitchenState { k ->
+            val nextItems = k.items.toMutableList()
+            val nextEmpty = k.emptyDabbas.toMutableList()
+            items.forEachIndexed { idx, sc ->
+                if (sc.isEmptyContainer) {
+                    nextEmpty.add(
+                        0,
+                        EmptyDabba(
+                            id = "ed_${baseId + idx}",
+                            zoneId = zoneId,
+                            size = sc.dabbaSize.ifBlank { "Medium" },
+                            label = sc.name
+                        )
+                    )
+                } else {
+                    nextItems.add(
+                        0,
+                        PantryItem(
+                            id = "pi_${baseId + idx}",
+                            zoneId = zoneId,
+                            name = sc.name,
+                            category = sc.category,
+                            fillLevel = sc.fillLevel,
+                            estimatedPortions = sc.estimatedPortions.coerceAtLeast(1),
+                            portionUnit = sc.portionUnit,
+                            isPerishable = sc.isPerishable,
+                            addedDate = today,
+                            freshDays = sc.freshDays,
+                            dabbaSize = sc.dabbaSize,
+                            photoPath = photoPath
+                        )
+                    )
+                }
+            }
+            k.copy(items = nextItems, emptyDabbas = nextEmpty)
+        }
+        closePantryScanReview()
+        showMessage("Mapped ${items.size} item(s)")
+    }
+
+    fun openManualPantryItemSheet(zoneId: String, consumeDabbaId: String? = null) {
+        _manualPantrySheet.value = zoneId to consumeDabbaId
+    }
+
+    fun closeManualPantryItemSheet() { _manualPantrySheet.value = null }
+
+    fun addManualPantryItem(item: PantryItem, consumeDabbaId: String?) {
+        repo.updateKitchenState { k ->
+            k.copy(
+                items = listOf(item) + k.items,
+                emptyDabbas = if (consumeDabbaId != null) k.emptyDabbas.filterNot { it.id == consumeDabbaId } else k.emptyDabbas
+            )
+        }
+        closeManualPantryItemSheet()
+        showMessage("Added ${item.name}")
+    }
+
+    fun setPantryItemFill(itemId: String, nextFill: String) = repo.setPantryItemFill(itemId, nextFill)
+
+    fun deletePantryItem(itemId: String) {
+        repo.updateKitchenState { k -> k.copy(items = k.items.filterNot { it.id == itemId }) }
+    }
+
+    fun addEmptyDabba(zoneId: String, size: String, label: String) {
+        repo.updateKitchenState { k ->
+            k.copy(emptyDabbas = listOf(EmptyDabba(id = "ed_${System.currentTimeMillis()}", zoneId = zoneId, size = size, label = label)) + k.emptyDabbas)
+        }
+        showMessage("Registered empty $size dabba")
+    }
+
+    fun deleteEmptyDabba(dabbaId: String) {
+        repo.updateKitchenState { k -> k.copy(emptyDabbas = k.emptyDabbas.filterNot { it.id == dabbaId }) }
+    }
+
+    fun completeKitchenMappingAndLaunch() {
+        repo.updateKitchenState { k ->
+            k.copy(profile = k.profile.copy(mappingCompleted = true))
+        }
+        _kitchenTab.value = KitchenTab.Today
+        showMessage("Kitchen launched! Generating your 4-day meal plan…")
+        generateFourDayMealPlan()
+    }
+
+    fun reopenKitchenMappingWizard() {
+        repo.updateKitchenState { k ->
+            k.copy(profile = k.profile.copy(mappingCompleted = false))
+        }
+    }
+
+    fun generateFourDayMealPlan() {
+        if (_isGeneratingMealPlan.value) return
+        viewModelScope.launch {
+            _isGeneratingMealPlan.value = true
+            val res = repo.generateFourDayPlanNow()
+            _isGeneratingMealPlan.value = false
+            res.onSuccess { p -> showMessage("4-day plan ready (${p.model})") }
+            res.onFailure { e -> showMessage(e.message ?: "Offline — cached backup active") }
+        }
+    }
+
+    fun openMealSnapSheet(photoPath: String?, hint: String) {
+        _mealPhotoAnalysis.value = null
+        _mealSnapSheet.value = photoPath to hint
+    }
+
+    fun closeMealSnapSheet() {
+        _mealSnapSheet.value = null
+        _mealPhotoAnalysis.value = null
+    }
+
+    fun analyzeMealNow(photoPath: String?, hint: String, ateOutside: Boolean) {
+        if (_isAnalyzingMeal.value) return
+        viewModelScope.launch {
+            _isAnalyzingMeal.value = true
+            val res = repo.analyzeMealPlateNow(photoPath, hint, ateOutside)
+            _isAnalyzingMeal.value = false
+            res.onSuccess { _mealPhotoAnalysis.value = it }
+            res.onFailure { e -> showMessage(e.message ?: "Offline — AI needs internet") }
+        }
+    }
+
+    fun commitMealLog(meal: MealLog, deductions: List<PantryDeductionProposal>) {
+        repo.logMealAndApplyDeductions(meal, deductions)
+        closeMealSnapSheet()
+        showMessage("Logged ${meal.title} (${meal.kcal} kcal · ${meal.proteinG}g P)")
+    }
+
+    fun quickLogPlannedMeal(plan: MealSlotPlan) {
+        val k = kitchen.value
+        val deds = plan.usesPantryNames.mapNotNull { nm ->
+            k.items.firstOrNull { it.fillLevel != "EMPTY" && (it.name.equals(nm, ignoreCase = true) || nm.contains(it.name, ignoreCase = true)) }?.let { item ->
+                PantryDeductionProposal(
+                    pantryItemId = item.id,
+                    pantryItemName = item.name,
+                    currentFill = item.fillLevel,
+                    nextFill = com.tijori.app.data.KitchenDefaults.stepDownFill(item.fillLevel),
+                    portionsUsed = 1,
+                    selected = true
+                )
+            }
+        }
+        repo.logMealAndApplyDeductions(
+            meal = MealLog(
+                id = "meal_${System.currentTimeMillis()}",
+                date = todayIso(),
+                slot = plan.slot,
+                title = plan.title,
+                kcal = plan.kcal,
+                proteinG = plan.proteinG,
+                carbsG = plan.carbsG,
+                fatG = plan.fatG,
+                fiberG = plan.fiberG,
+                ateOutside = false,
+                feedback = plan.visceralFatWhy
+            ),
+            deductions = deds
+        )
+        showMessage("Marked eaten (${plan.kcal} kcal · ${plan.proteinG}g P)")
+    }
+
+    fun deleteMealLog(mealId: String) = repo.deleteMealLog(mealId)
+
+    fun toggleShopItemChecked(itemId: String) = repo.toggleShopItemChecked(itemId)
+
+    fun addShopItem(name: String, category: String = "Produce", quantityHint: String = "1 pack", reason: String = "Manual") =
+        repo.addShopItem(name, category, quantityHint, reason)
+
+    fun deleteShopItem(itemId: String) = repo.deleteShopItem(itemId)
+
+    fun restockCheckedShopItems(): Int {
+        val n = repo.restockCheckedShopItems()
+        if (n > 0) showMessage("Restocked $n item(s) into Pantry ✓")
+        return n
+    }
+
+    fun restockFromReceiptItems(names: List<String>) {
+        val n = repo.restockFromGroceryNames(names)
+        if (n > 0) showMessage("Restocked $n grocery item(s) in Kitchen ✓")
+    }
+
+    fun openGroceryExpenseInFinance() {
+        switchToSpace(AppSpace.Finance)
+        selectTab(AppTab.Home)
+        openQuickLogFromAi(
+            AiParsedEntry(
+                type = "expense",
+                amount = 0.0,
+                account = "Bank",
+                category = "Groceries",
+                subcategory = "Vegetables & Fruits",
+                date = todayIso(),
+                note = "Kitchen grocery restock"
+            )
+        )
+    }
+
 }

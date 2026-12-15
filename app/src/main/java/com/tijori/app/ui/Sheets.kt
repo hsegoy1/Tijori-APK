@@ -1016,6 +1016,7 @@ fun ReceiptReviewSheet(
                 }
                 Button(
                     onClick = {
+                        val groceryNames = items.filter { it.category == "Groceries" }.map { it.note }
                         vm.commitReceipt(
                             receiptId = receipt.id,
                             items = items.toList(),
@@ -1024,6 +1025,9 @@ fun ReceiptReviewSheet(
                             splitPerson = if (isSplit) splitPerson.trim() else null,
                             yourShare = if (isSplit) yourShareTxt.toDoubleOrNull() else null
                         )
+                        if (groceryNames.isNotEmpty()) {
+                            vm.restockFromReceiptItems(groceryNames)
+                        }
                     },
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
@@ -1734,6 +1738,53 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                     }
                     if (lastAuto.isNotBlank()) {
                         Text("Last auto-analysis: ${lastAuto.take(16).replace("T", " ")} UTC", fontSize = 11.sp, color = TijoriColors.TextDim)
+                    }
+                }
+            }
+
+            // 3. Dedicated Kitchen AI Keys (Second Google Account so Finance & Kitchen quotas stay separate!)
+            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
+                var kGeminiTxt by remember { mutableStateOf(vm.repo.getKitchenGeminiKeysRaw()) }
+                var kOrTxt by remember { mutableStateOf(vm.repo.getKitchenOpenRouterKey()) }
+                val kDiag = remember { vm.repo.getLastKitchenDiagnostic() }
+
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Kitchen AI Keys (Separate Account)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent)
+                    Text(
+                        "Paste Gemini Free Tier key(s) from your 2nd Google account here so Kitchen 4-day meal plans & plate scans never eat into Finance Hydrogen tokens. Falls back to Finance keys if left blank.",
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                        color = TijoriColors.TextDim
+                    )
+                    OutlinedTextField(
+                        value = kGeminiTxt,
+                        onValueChange = { kGeminiTxt = it },
+                        placeholder = { Text("2nd account Gemini key(s) — 1 per line", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
+                        minLines = 2,
+                        maxLines = 4,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = kOrTxt,
+                        onValueChange = { kOrTxt = it },
+                        placeholder = { Text("Optional Kitchen OpenRouter key (sk-or-...)", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = { vm.saveKitchenApiKeys(kGeminiTxt, kOrTxt) },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                    ) {
+                        Text("Save Kitchen AI keys", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                    if (kDiag.isNotBlank()) {
+                        Text("Last Kitchen AI status: $kDiag", fontSize = 11.sp, color = TijoriColors.TextDim)
                     }
                 }
             }

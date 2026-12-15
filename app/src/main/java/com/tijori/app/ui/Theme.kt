@@ -28,6 +28,10 @@ object TijoriColors {
     val DueSolid = Color(0xFFC1613D)
     val DueSoft = Color(0xFF3A2018)
     val DueBorder = Color(0xFFE07A55)
+    val KitchenAccent = Color(0xFFE5A14B)
+    val KitchenSolid = Color(0xFFD48D32)
+    val KitchenSoft = Color(0xFF332411)
+    val KitchenBorder = Color(0xFFE5A14B)
     val ChartBarMuted = Color(0xFF343B45)
     val GridLine = Color(0x0FFFFFFF)
 }

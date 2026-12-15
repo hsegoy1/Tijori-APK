@@ -448,4 +448,29 @@ object FirestoreRestClient {
             http.newCall(req).execute().close()
         } catch (ignored: Exception) {}
     }
+
+    fun saveKitchenStateJson(jsonBlob: String) {
+        val fields = JsonObject().apply {
+            add("blob", fsStr(jsonBlob))
+            add("updatedAt", fsStr(java.time.Instant.now().toString()))
+        }
+        val payload = JsonObject().apply { add("fields", fields) }
+        val req = Request.Builder()
+            .url("$BASE/kitchen/current")
+            .patch(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().close()
+    }
+
+    fun fetchKitchenStateJson(): String? {
+        val req = Request.Builder().url("$BASE/kitchen/current").get().build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return null
+            val body = res.body?.string().orEmpty()
+            val obj = JsonParser.parseString(body).asJsonObject
+            val f = obj.getAsJsonObject("fields") ?: return null
+            return readStr(f, "blob", "").takeIf { it.isNotBlank() }
+        }
+    }
+
 }

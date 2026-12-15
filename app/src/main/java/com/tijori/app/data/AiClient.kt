@@ -40,7 +40,10 @@ object AiClient {
 
     @Volatile private var userGeminiKeys: List<String> = emptyList()
     @Volatile private var userOpenRouterKey: String = ""
+    @Volatile private var kitchenGeminiKeys: List<String> = emptyList()
+    @Volatile private var kitchenOpenRouterKey: String = ""
     @Volatile var lastAnalysisDiagnostic: String = ""
+    @Volatile var lastKitchenDiagnostic: String = ""
 
     fun configureKeys(geminiKeys: List<String>, openRouterKey: String) {
         userGeminiKeys = geminiKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
@@ -55,6 +58,23 @@ object AiClient {
     }
 
     fun getEffectiveOpenRouterKey(): String = userOpenRouterKey.ifBlank { DEFAULT_OPENROUTER_KEY }
+
+    fun configureKitchenKeys(geminiKeys: List<String>, openRouterKey: String) {
+        kitchenGeminiKeys = geminiKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        kitchenOpenRouterKey = openRouterKey.trim()
+    }
+
+    fun getEffectiveKitchenGeminiKeys(): List<String> {
+        val list = mutableListOf<String>()
+        list.addAll(kitchenGeminiKeys)
+        // Fallback cleanly to finance keys only if Kitchen keys aren't provided or exhausted
+        for (k in getEffectiveGeminiKeys()) {
+            if (k !in list) list.add(k)
+        }
+        return list
+    }
+
+    fun getEffectiveKitchenOpenRouterKey(): String = kitchenOpenRouterKey.ifBlank { getEffectiveOpenRouterKey() }
 
     fun clearChatHistory() { chatHistory.clear() }
 
@@ -757,4 +777,31 @@ object AiClient {
         }
         return null
     }
+
+    internal fun callKitchenModel(
+        provider: String,
+        model: String,
+        systemText: String?,
+        userText: String,
+        imageB64: String?,
+        expectJson: Boolean,
+        maxTokens: Int,
+        thinkingLevel: String? = null
+    ): Pair<String?, String> {
+        if (provider == "gemini") {
+            val keys = getEffectiveKitchenGeminiKeys()
+            var lastDiag = "no Gemini keys"
+            for ((idx, apiKey) in keys.withIndex()) {
+                val (text, diag) = callGemini(apiKey, model, systemText, userText, imageB64, expectJson, maxTokens, thinkingLevel)
+                if (!text.isNullOrBlank()) return text to diag
+                lastDiag = "kKey#${idx + 1}: $diag"
+            }
+            return null to lastDiag
+        } else {
+            return callOpenRouter(getEffectiveKitchenOpenRouterKey(), model, systemText, userText, imageB64, expectJson, maxTokens)
+        }
+    }
+
+    internal fun parseJsonObjectShared(raw: String): JsonObject? = parseJsonObject(raw)
+
 }

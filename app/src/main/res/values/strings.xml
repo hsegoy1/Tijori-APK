@@ -1,6 +1,9 @@
 <resources>
     <string name="app_name">Tijori</string>
-    <string name="widget_floating_add_name">Tijori · Quick +</string>
-    <string name="widget_smart_radar_name">Tijori · Smart Radar (4x4)</string>
+    <string name="widget_floating_add_name">Tijori · Quick Money</string>
+    <string name="widget_floating_meal_name">Tijori · Quick Meal</string>
+    <string name="widget_smart_radar_name">Tijori · Finance Radar (4x2)</string>
+    <string name="widget_chef_recipe_name">Tijori · Today Chef (4x2)</string>
+    <string name="widget_shop_list_name">Tijori · Smart Shop (4x2)</string>
     <string name="quick_tile_label">Tijori +</string>
 </resources>

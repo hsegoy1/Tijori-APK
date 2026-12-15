@@ -47,6 +47,9 @@ class TijoriRepository(private val appContext: Context) {
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
+    private val _kitchen = MutableStateFlow(KitchenStateBlob(zones = KitchenDefaults.defaultZones()))
+    val kitchen: StateFlow<KitchenStateBlob> = _kitchen.asStateFlow()
+
     init {
         loadAndApplyApiKeys()
         reloadFromLocal()
@@ -57,14 +60,28 @@ class TijoriRepository(private val appContext: Context) {
         val keys = rawGemini.lines().map { it.trim() }.filter { it.isNotBlank() }
         val orKey = db.getKv("user_openrouter_key").orEmpty()
         AiClient.configureKeys(keys, orKey)
+
+        val kGemini = db.getKv("kitchen_gemini_keys").orEmpty()
+        val kKeys = kGemini.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val kOr = db.getKv("kitchen_openrouter_key").orEmpty()
+        AiClient.configureKitchenKeys(kKeys, kOr)
     }
 
     fun getUserGeminiKeysRaw(): String = db.getKv("user_gemini_keys").orEmpty()
     fun getUserOpenRouterKey(): String = db.getKv("user_openrouter_key").orEmpty()
+    fun getKitchenGeminiKeysRaw(): String = db.getKv("kitchen_gemini_keys").orEmpty()
+    fun getKitchenOpenRouterKey(): String = db.getKv("kitchen_openrouter_key").orEmpty()
+    fun getLastKitchenDiagnostic(): String = db.getKv("last_kitchen_diag").orEmpty().ifBlank { AiClient.lastKitchenDiagnostic }
 
     fun saveApiKeys(geminiMultiline: String, openRouterKey: String) {
         db.putKv("user_gemini_keys", geminiMultiline.trim())
         db.putKv("user_openrouter_key", openRouterKey.trim())
+        loadAndApplyApiKeys()
+    }
+
+    fun saveKitchenApiKeys(geminiMultiline: String, openRouterKey: String) {
+        db.putKv("kitchen_gemini_keys", geminiMultiline.trim())
+        db.putKv("kitchen_openrouter_key", openRouterKey.trim())
         loadAndApplyApiKeys()
     }
 
@@ -99,7 +116,8 @@ class TijoriRepository(private val appContext: Context) {
             db.loadInsight(p)?.let { insMap[p] = it }
         }
         _insights.value = insMap
-        WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap)
+        _kitchen.value = loadKitchenBlobLocal()
+        WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap, _kitchen.value)
     }
 
     private fun seedLocalRentLedger(list: List<Entry>): RentLedger {
@@ -353,6 +371,9 @@ class TijoriRepository(private val appContext: Context) {
                         val l = gson.fromJson(op.payloadJson, RentLedger::class.java)
                         FirestoreRestClient.saveRentLedger(l)
                     }
+                    "SAVE_KITCHEN" -> {
+                        FirestoreRestClient.saveKitchenStateJson(op.payloadJson)
+                    }
                 }
                 db.deleteSyncOp(op.opId)
             }
@@ -364,6 +385,17 @@ class TijoriRepository(private val appContext: Context) {
             if (remoteRent != null) {
                 db.saveRentLedger(remoteRent)
             }
+
+            try {
+                val remoteKitchenRaw = FirestoreRestClient.fetchKitchenStateJson()
+                if (!remoteKitchenRaw.isNullOrBlank()) {
+                    val remoteK = gson.fromJson(remoteKitchenRaw, KitchenStateBlob::class.java)
+                    val localK = loadKitchenBlobLocal()
+                    if (remoteK != null && remoteK.updatedAt > localK.updatedAt) {
+                        db.putKv("kitchen_state_blob", remoteKitchenRaw)
+                    }
+                }
+            } catch (ignored: Exception) {}
 
             for (p in listOf("daily", "weekly", "monthly")) {
                 try {
@@ -525,6 +557,360 @@ class TijoriRepository(private val appContext: Context) {
                 "entries" to _entries.value
             )
         )
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════
+    // KITCHEN INVENTORY, 4-DAY CHEF PLAN, MEAL TRACKING & SHOP
+    // ═══════════════════════════════════════════════════════════════
+
+    private fun loadKitchenBlobLocal(): KitchenStateBlob {
+        val raw = db.getKv("kitchen_state_blob")
+        if (!raw.isNullOrBlank()) {
+            try {
+                val parsed = gson.fromJson(raw, KitchenStateBlob::class.java)
+                if (parsed != null) {
+                    return if (parsed.zones.isEmpty()) parsed.copy(zones = KitchenDefaults.defaultZones()) else parsed
+                }
+            } catch (ignored: Exception) {}
+        }
+        return KitchenStateBlob(zones = KitchenDefaults.defaultZones())
+    }
+
+    fun updateKitchenState(transform: (KitchenStateBlob) -> KitchenStateBlob) {
+        val cur = loadKitchenBlobLocal()
+        val updated = transform(cur).copy(updatedAt = Instant.now().toString())
+        val json = gson.toJson(updated)
+        db.putKv("kitchen_state_blob", json)
+        db.enqueueSyncOp("SAVE_KITCHEN", "current", json)
+        _kitchen.value = updated
+        reloadFromLocal()
+        scheduleBackgroundSync()
+    }
+
+    fun getActiveSpace(): String = db.getKv("active_space") ?: "FINANCE"
+    fun setActiveSpace(space: String) { db.putKv("active_space", space) }
+
+    fun getChefWidgetSwapOffset(): Int = db.getKv("chef_widget_swap")?.toIntOrNull() ?: 0
+    fun bumpChefWidgetSwapOffset() {
+        val next = (getChefWidgetSwapOffset() + 1) % 12
+        db.putKv("chef_widget_swap", next.toString())
+        reloadFromLocal()
+    }
+
+    fun toggleShopItemChecked(itemId: String) {
+        updateKitchenState { k ->
+            k.copy(shopItems = k.shopItems.map { if (it.id == itemId) it.copy(checked = !it.checked) else it })
+        }
+    }
+
+    fun addShopItem(name: String, category: String = "Produce", quantityHint: String = "1 pack", reason: String = "Manual", targetZoneId: String = "") {
+        val clean = name.trim()
+        if (clean.isBlank()) return
+        updateKitchenState { k ->
+            if (k.shopItems.any { it.name.equals(clean, ignoreCase = true) && !it.checked }) k
+            else k.copy(
+                shopItems = listOf(
+                    ShopItem(
+                        id = "shop_${System.currentTimeMillis()}_${clean.hashCode()}",
+                        name = clean,
+                        category = category,
+                        quantityHint = quantityHint,
+                        reason = reason,
+                        checked = false,
+                        targetZoneId = targetZoneId
+                    )
+                ) + k.shopItems
+            )
+        }
+    }
+
+    fun deleteShopItem(itemId: String) {
+        updateKitchenState { k -> k.copy(shopItems = k.shopItems.filterNot { it.id == itemId }) }
+    }
+
+    /**
+     * Marks all checked shopping items as restocked into Pantry (filling matching items or empty dabbas).
+     */
+    fun restockCheckedShopItems(): Int {
+        val cur = loadKitchenBlobLocal()
+        val bought = cur.shopItems.filter { it.checked }
+        if (bought.isEmpty()) return 0
+        val defaultZone = cur.zones.firstOrNull()?.id ?: "z_fridge"
+        val itemsMut = cur.items.toMutableList()
+        val emptyMut = cur.emptyDabbas.toMutableList()
+        val today = todayIso()
+
+        for (s in bought) {
+            val idx = itemsMut.indexOfFirst { it.name.equals(s.name, ignoreCase = true) }
+            if (idx >= 0) {
+                val ex = itemsMut[idx]
+                itemsMut[idx] = ex.copy(
+                    fillLevel = "FULL",
+                    estimatedPortions = max(4, ex.estimatedPortions),
+                    addedDate = today
+                )
+            } else {
+                // Consume an empty dabba if dry item & one is free
+                val freeIdx = if (s.category == "Dry Dabba" || s.category == "Spice") emptyMut.indexOfFirst { true } else -1
+                val zoneForNew = if (freeIdx >= 0) {
+                    val d = emptyMut.removeAt(freeIdx)
+                    d.zoneId
+                } else {
+                    s.targetZoneId.ifBlank {
+                        if (s.category == "Produce" || s.category == "Meat & Eggs" || s.category == "Dairy & Other") "z_fridge" else defaultZone
+                    }
+                }
+                itemsMut.add(
+                    0,
+                    PantryItem(
+                        id = "pi_${System.currentTimeMillis()}_${s.name.hashCode()}",
+                        zoneId = zoneForNew,
+                        name = s.name,
+                        category = s.category,
+                        fillLevel = "FULL",
+                        estimatedPortions = 4,
+                        portionUnit = "servings",
+                        isPerishable = s.category in listOf("Produce", "Meat & Eggs", "Dairy & Other"),
+                        addedDate = today,
+                        freshDays = if (s.category == "Meat & Eggs") 3 else 5
+                    )
+                )
+            }
+        }
+        updateKitchenState { k ->
+            k.copy(
+                items = itemsMut,
+                emptyDabbas = emptyMut,
+                shopItems = k.shopItems.filterNot { it.checked }
+            )
+        }
+        return bought.size
+    }
+
+    /**
+     * Finance -> Kitchen bridge: restocks grocery line items from a scanned receipt straight into Pantry.
+     */
+    fun restockFromGroceryNames(names: List<String>): Int {
+        val clean = names.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (clean.isEmpty()) return 0
+        val today = todayIso()
+        updateKitchenState { k ->
+            val itemsMut = k.items.toMutableList()
+            val shopMut = k.shopItems.toMutableList()
+            val fallbackZone = k.zones.firstOrNull()?.id ?: "z_fridge"
+            for (nm in clean) {
+                val idx = itemsMut.indexOfFirst { it.name.equals(nm, ignoreCase = true) || nm.contains(it.name, ignoreCase = true) }
+                if (idx >= 0) {
+                    val ex = itemsMut[idx]
+                    itemsMut[idx] = ex.copy(fillLevel = "FULL", estimatedPortions = max(4, ex.estimatedPortions), addedDate = today)
+                } else {
+                    itemsMut.add(
+                        0,
+                        PantryItem(
+                            id = "pi_${System.currentTimeMillis()}_${nm.hashCode()}",
+                            zoneId = fallbackZone,
+                            name = nm,
+                            category = "Produce",
+                            fillLevel = "FULL",
+                            estimatedPortions = 4,
+                            isPerishable = true,
+                            addedDate = today,
+                            freshDays = 5
+                        )
+                    )
+                }
+                shopMut.removeAll { it.name.equals(nm, ignoreCase = true) }
+            }
+            k.copy(items = itemsMut, shopItems = shopMut)
+        }
+        return clean.size
+    }
+
+    /**
+     * Updates a PantryItem fill level; if moved to EMPTY, automatically registers an Empty Dabba (if container)
+     * and adds the item to the Shopping List!
+     */
+    fun setPantryItemFill(itemId: String, nextFill: String) {
+        updateKitchenState { k ->
+            val target = k.items.find { it.id == itemId } ?: return@updateKitchenState k
+            val nextItems = k.items.map {
+                if (it.id == itemId) {
+                    val nextPortions = when (nextFill) {
+                        "FULL" -> max(5, it.estimatedPortions)
+                        "THREE_QUARTER" -> max(3, it.estimatedPortions)
+                        "HALF" -> max(2, it.estimatedPortions / 2)
+                        "LOW" -> 1
+                        else -> 0
+                    }
+                    it.copy(fillLevel = nextFill, estimatedPortions = nextPortions)
+                } else it
+            }
+            val nextEmpty = k.emptyDabbas.toMutableList()
+            val nextShop = k.shopItems.toMutableList()
+            if (nextFill == "EMPTY" && target.fillLevel != "EMPTY") {
+                if (target.dabbaSize != "Packet") {
+                    nextEmpty.add(
+                        0,
+                        EmptyDabba(
+                            id = "ed_${System.currentTimeMillis()}",
+                            zoneId = target.zoneId,
+                            size = target.dabbaSize.ifBlank { "Medium" },
+                            label = "Was ${target.name}",
+                            lastHeld = target.name
+                        )
+                    )
+                }
+                if (nextShop.none { it.name.equals(target.name, ignoreCase = true) }) {
+                    nextShop.add(
+                        0,
+                        ShopItem(
+                            id = "shop_${System.currentTimeMillis()}",
+                            name = target.name,
+                            category = target.category,
+                            quantityHint = "Refill",
+                            reason = if (target.dabbaSize != "Packet") "Empty dabba" else "Out of stock",
+                            targetZoneId = target.zoneId
+                        )
+                    )
+                }
+            } else if (nextFill == "LOW" && nextShop.none { it.name.equals(target.name, ignoreCase = true) }) {
+                nextShop.add(
+                    0,
+                    ShopItem(
+                        id = "shop_${System.currentTimeMillis()}",
+                        name = target.name,
+                        category = target.category,
+                        quantityHint = "Restock",
+                        reason = "Low",
+                        targetZoneId = target.zoneId
+                    )
+                )
+            }
+            k.copy(items = nextItems, emptyDabbas = nextEmpty, shopItems = nextShop)
+        }
+    }
+
+    fun logMealAndApplyDeductions(meal: MealLog, deductions: List<PantryDeductionProposal>) {
+        updateKitchenState { k ->
+            val selectedIds = deductions.filter { it.selected }.associateBy { it.pantryItemId }
+            val nextEmpty = k.emptyDabbas.toMutableList()
+            val nextShop = k.shopItems.toMutableList()
+
+            val nextItems = k.items.map { item ->
+                val prop = selectedIds[item.id]
+                if (prop != null && !meal.ateOutside) {
+                    val remPortions = max(0, item.estimatedPortions - prop.portionsUsed)
+                    val nf = if (remPortions == 0) "EMPTY" else prop.nextFill
+                    if (nf == "EMPTY" && item.fillLevel != "EMPTY") {
+                        if (item.dabbaSize != "Packet") {
+                            nextEmpty.add(
+                                0,
+                                EmptyDabba(
+                                    id = "ed_${System.currentTimeMillis()}_${item.id.hashCode()}",
+                                    zoneId = item.zoneId,
+                                    size = item.dabbaSize.ifBlank { "Medium" },
+                                    label = "Was ${item.name}",
+                                    lastHeld = item.name
+                                )
+                            )
+                        }
+                        if (nextShop.none { it.name.equals(item.name, ignoreCase = true) }) {
+                            nextShop.add(
+                                0,
+                                ShopItem(
+                                    id = "shop_${System.currentTimeMillis()}_${item.id.hashCode()}",
+                                    name = item.name,
+                                    category = item.category,
+                                    quantityHint = "Refill",
+                                    reason = if (item.dabbaSize != "Packet") "Empty dabba" else "Finished",
+                                    targetZoneId = item.zoneId
+                                )
+                            )
+                        }
+                    } else if (nf == "LOW" && nextShop.none { it.name.equals(item.name, ignoreCase = true) }) {
+                        nextShop.add(
+                            0,
+                            ShopItem(
+                                id = "shop_${System.currentTimeMillis()}_${item.id.hashCode()}",
+                                name = item.name,
+                                category = item.category,
+                                quantityHint = "Restock",
+                                reason = "Low",
+                                targetZoneId = item.zoneId
+                            )
+                        )
+                    }
+                    item.copy(fillLevel = nf, estimatedPortions = remPortions)
+                } else item
+            }
+            val finalMeal = meal.copy(deductedItems = selectedIds.values.map { it.pantryItemName })
+            k.copy(
+                items = nextItems,
+                emptyDabbas = nextEmpty,
+                shopItems = nextShop,
+                mealLogs = listOf(finalMeal) + k.mealLogs.take(120)
+            )
+        }
+    }
+
+    fun deleteMealLog(mealId: String) {
+        updateKitchenState { k -> k.copy(mealLogs = k.mealLogs.filterNot { it.id == mealId }) }
+    }
+
+    suspend fun scanPantryPhotoNow(imagePath: String, zoneName: String): Result<List<ScannedPantryItem>> = withContext(Dispatchers.IO) {
+        try {
+            Result.success(KitchenAiClient.scanPantryPhoto(imagePath, zoneName))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun analyzeMealPlateNow(imagePath: String?, hint: String, ateOutside: Boolean): Result<MealPhotoAnalysis> = withContext(Dispatchers.IO) {
+        try {
+            val k = loadKitchenBlobLocal()
+            Result.success(KitchenAiClient.analyzeMealPlate(imagePath, hint, ateOutside, k.items))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun generateFourDayPlanNow(): Result<MealPlanBundle> = withContext(Dispatchers.IO) {
+        try {
+            val k = loadKitchenBlobLocal()
+            val plan = KitchenAiClient.generateFourDayMealPlan(
+                profile = k.profile,
+                zones = k.zones,
+                items = k.items,
+                emptyDabbas = k.emptyDabbas,
+                recentMeals = k.mealLogs
+            )
+            if (AiClient.lastKitchenDiagnostic.isNotBlank()) {
+                db.putKv("last_kitchen_diag", AiClient.lastKitchenDiagnostic)
+            }
+            updateKitchenState { cur -> cur.copy(mealPlan = plan) }
+            Result.success(plan)
+        } catch (e: Exception) {
+            if (AiClient.lastKitchenDiagnostic.isNotBlank()) {
+                db.putKv("last_kitchen_diag", AiClient.lastKitchenDiagnostic)
+            }
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Auto-refreshes the 4-day rolling backup meal plan if mapping is complete and <= 1 future day remains cached.
+     */
+    suspend fun refreshKitchenPlanIfLowBackup(): Boolean = withContext(Dispatchers.IO) {
+        val k = loadKitchenBlobLocal()
+        if (!k.profile.mappingCompleted) return@withContext false
+        val todayStr = todayIso()
+        val remainingDays = k.mealPlan?.days?.count { it.date >= todayStr } ?: 0
+        if (remainingDays <= 1) {
+            val res = generateFourDayPlanNow()
+            return@withContext res.isSuccess
+        }
+        false
     }
 
     companion object {

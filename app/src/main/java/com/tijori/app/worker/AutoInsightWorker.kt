@@ -39,6 +39,8 @@ class AutoInsightWorker(
             // Pull latest entries first so background brief reflects any cross-device edits
             try { repo.syncWithFirestoreNow() } catch (ignored: Exception) {}
             val ranPeriods = repo.runScheduledInsightsIfDue()
+            // Keep the 4-day rolling Kitchen meal plan topped up in background if <=1 day left
+            try { repo.refreshKitchenPlanIfLowBackup() } catch (ignored: Exception) {}
             if (ranPeriods.isNotEmpty()) {
                 val primaryPeriod = ranPeriods.first()
                 val doc = repo.insights.value[primaryPeriod]

@@ -178,6 +178,10 @@ fun HomeScreen(
                         modifier = Modifier.size(20.dp)
                     )
                 }
+                TactileSpaceToggle(
+                    isKitchen = false,
+                    onToggle = { vm.toggleSpace() }
+                )
                 IconButton(onClick = { vm.openSettings() }, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = Icons.Rounded.Shield,
