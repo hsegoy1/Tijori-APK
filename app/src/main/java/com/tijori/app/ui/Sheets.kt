@@ -2,7 +2,12 @@
 
 package com.tijori.app.ui
 
+import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -35,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -1614,13 +1620,76 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
 
             Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val ctx = LocalContext.current
+                    val pm = remember { ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager }
+                    var isUnrestricted by remember { mutableStateOf(pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true) }
+                    val lastDiag = remember(isRegen) { vm.repo.getLastAiDiagnostic() }
+
                     Text("Two-Tier AI Routing (Free Tier)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
                     Text(
-                        "• Analysis (Daily / Weekly / Monthly): gemini-4-hydrogen\n• Receipt OCR & Quick AI Log: gemini-3.5-flash-lite",
+                        "• Analysis (Daily / Weekly / Monthly): gemini-4-hydrogen (HIGH · 65k output)\n• Receipt OCR & Quick AI Log: gemini-3.5-flash-lite\n• Background Auto-Run: 8:45 PM daily · Sunday weekly · 1st & 15th monthly",
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
                         color = TijoriColors.Accent
                     )
+                    Surface(
+                        onClick = {
+                            try {
+                                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                    data = Uri.parse("package:${ctx.packageName}")
+                                }
+                                ctx.startActivity(intent)
+                            } catch (ignored: Exception) {
+                                try {
+                                    ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                } catch (ignored2: Exception) {}
+                            }
+                            isUnrestricted = pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isUnrestricted) TijoriColors.AccentSoft else TijoriColors.SurfaceAlt,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                1.dp,
+                                if (isUnrestricted) TijoriColors.AccentBorder else TijoriColors.Hairline,
+                                RoundedCornerShape(12.dp)
+                            )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isUnrestricted) "Background auto-run: Unrestricted ✓" else "Allow unrestricted background run",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TijoriColors.TextBright
+                                )
+                                Text(
+                                    text = if (isUnrestricted) "8:45 PM alarm runs silently even when Tijori is closed" else "Tap to stop Samsung One UI from sleeping nightly AI",
+                                    fontSize = 11.sp,
+                                    color = TijoriColors.TextDim
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Bolt,
+                                contentDescription = null,
+                                tint = if (isUnrestricted) TijoriColors.Accent else TijoriColors.TextDim,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    if (lastDiag.isNotBlank()) {
+                        Text(
+                            text = "Last AI status: $lastDiag",
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = TijoriColors.TextDim
+                        )
+                    }
                     Text(
                         "Add extra Google AI Studio keys from separate projects (1 per line) to auto-rotate past 429 rate limits:",
                         fontSize = 11.5.sp,

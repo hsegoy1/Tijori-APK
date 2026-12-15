@@ -11,6 +11,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.tijori.app.data.TijoriRepository
 import com.tijori.app.worker.AutoInsightWorker
+import com.tijori.app.worker.InsightScheduler
 import com.tijori.app.worker.SyncWorker
 import java.util.concurrent.TimeUnit
 
@@ -20,19 +21,28 @@ class TijoriApp : Application() {
         TijoriRepository.get(this)
         createChannels()
         scheduleWorkers()
+        InsightScheduler.scheduleNextEveningAlarm(this)
     }
 
     private fun createChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
+            val mgr = getSystemService(NotificationManager::class.java) ?: return
+            val receiptsCh = NotificationChannel(
                 CHANNEL_RECEIPTS,
                 "Scanned receipts",
                 NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
                 description = "Notifies quietly when an offline receipt finishes scanning"
             }
-            val mgr = getSystemService(NotificationManager::class.java)
-            mgr?.createNotificationChannel(ch)
+            val insightsCh = NotificationChannel(
+                CHANNEL_INSIGHTS,
+                "AI Financial Briefs",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Quiet evening notification when your scheduled Gemini 4 Hydrogen brief is ready"
+            }
+            mgr.createNotificationChannel(receiptsCh)
+            mgr.createNotificationChannel(insightsCh)
         }
     }
 
@@ -50,7 +60,7 @@ class TijoriApp : Application() {
             syncReq
         )
 
-        // Automated Daily / Weekly / Monthly AI Analyst (gemini-4-hydrogen)
+        // Periodic backup safety net alongside the 8:45 PM AlarmManager trigger
         val insightReq = PeriodicWorkRequestBuilder<AutoInsightWorker>(6, TimeUnit.HOURS)
             .setConstraints(constraints)
             .build()
@@ -63,5 +73,6 @@ class TijoriApp : Application() {
 
     companion object {
         const val CHANNEL_RECEIPTS = "tijori_receipts"
+        const val CHANNEL_INSIGHTS = "tijori_insights"
     }
 }

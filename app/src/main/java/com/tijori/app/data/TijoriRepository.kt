@@ -409,18 +409,24 @@ class TijoriRepository(private val appContext: Context) {
             try { FirestoreRestClient.saveInsightDoc(periodType, docId, doc) } catch (ignored: Exception) {}
             db.putKv("last_auto_${periodType}_key", currentPeriodCycleKey(periodType))
             db.putKv("last_auto_insight_at", Instant.now().toString())
+            if (AiClient.lastAnalysisDiagnostic.isNotBlank()) {
+                db.putKv("last_ai_diag", AiClient.lastAnalysisDiagnostic)
+            }
             reloadFromLocal()
             Result.success(doc)
         } catch (e: Exception) {
+            if (AiClient.lastAnalysisDiagnostic.isNotBlank()) {
+                db.putKv("last_ai_diag", AiClient.lastAnalysisDiagnostic)
+            }
             Result.failure(e)
         }
     }
 
-    suspend fun runScheduledInsightsIfDue(): Int = withContext(Dispatchers.IO) {
-        if (_entries.value.isEmpty()) return@withContext 0
+    suspend fun runScheduledInsightsIfDue(): List<String> = withContext(Dispatchers.IO) {
+        if (_entries.value.isEmpty()) return@withContext emptyList()
         val nowDate = LocalDate.now()
         val nowTime = LocalTime.now()
-        var ran = 0
+        val ran = mutableListOf<String>()
 
         val dailyKey = currentPeriodCycleKey("daily")
         val lastDaily = db.getKv("last_auto_daily_key")
@@ -429,7 +435,7 @@ class TijoriRepository(private val appContext: Context) {
             (existingDailyDay.isBlank() || existingDailyDay < nowDate.minusDays(1).toString())
         if (dailyDue) {
             val res = regenerateInsightNow("daily")
-            if (res.isSuccess) ran++
+            if (res.isSuccess) ran.add("daily")
         }
 
         val weeklyKey = currentPeriodCycleKey("weekly")
@@ -440,7 +446,7 @@ class TijoriRepository(private val appContext: Context) {
             lastWeekly != weeklyKey
         if (weeklyDue) {
             val res = regenerateInsightNow("weekly")
-            if (res.isSuccess) ran++
+            if (res.isSuccess) ran.add("weekly")
         }
 
         val monthlyKey = currentPeriodCycleKey("monthly")
@@ -451,7 +457,7 @@ class TijoriRepository(private val appContext: Context) {
             lastMonthly != monthlyKey
         if (monthlyDue) {
             val res = regenerateInsightNow("monthly")
-            if (res.isSuccess) ran++
+            if (res.isSuccess) ran.add("monthly")
         }
 
         ran
@@ -473,6 +479,7 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     fun getLastAutoInsightTimestamp(): String = db.getKv("last_auto_insight_at").orEmpty()
+    fun getLastAiDiagnostic(): String = db.getKv("last_ai_diag").orEmpty().ifBlank { AiClient.lastAnalysisDiagnostic }
 
     suspend fun runAiCommand(text: String): Result<AiChatActionResult> = withContext(Dispatchers.IO) {
         try {

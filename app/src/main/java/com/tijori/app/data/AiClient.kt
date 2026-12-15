@@ -40,6 +40,7 @@ object AiClient {
 
     @Volatile private var userGeminiKeys: List<String> = emptyList()
     @Volatile private var userOpenRouterKey: String = ""
+    @Volatile var lastAnalysisDiagnostic: String = ""
 
     fun configureKeys(geminiKeys: List<String>, openRouterKey: String) {
         userGeminiKeys = geminiKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
@@ -59,7 +60,7 @@ object AiClient {
 
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(75, TimeUnit.SECONDS)
+        .readTimeout(240, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
@@ -165,7 +166,7 @@ object AiClient {
                     imageB64 = b64,
                     expectJson = true,
                     maxTokens = 2048
-                ) ?: continue
+                ).first ?: continue
                 val obj = parseJsonObject(raw) ?: continue
                 val vendor = obj.get("vendor")?.asString?.trim().orEmpty().ifBlank { "Scanned receipt" }
                 val date = obj.get("date")?.asString?.trim()?.takeIf { it.length == 10 } ?: today
@@ -318,19 +319,35 @@ object AiClient {
         """.trimIndent()
 
         var lastErr = "All AI analyst models busy — try again shortly"
+        val trace = mutableListOf<String>()
         for ((provider, model) in DEEP_ANALYSIS_CHAIN) {
             try {
-                val raw = callModelWithRotation(
+                val thinkLvl = if (provider == "gemini" && model.startsWith("gemini-4")) "HIGH" else null
+                val maxTok = if (provider == "gemini") 65536 else 8192
+                val outcome = callModelWithRotation(
                     provider = provider,
                     model = model,
                     systemText = systemInstruction,
                     userText = userPrompt,
                     imageB64 = null,
                     expectJson = true,
-                    maxTokens = 4096
-                ) ?: continue
-                val r = parseJsonObject(raw) ?: continue
+                    maxTokens = maxTok,
+                    thinkingLevel = thinkLvl
+                )
+                val raw = outcome.first
+                if (raw.isNullOrBlank()) {
+                    trace.add("$model: ${outcome.second}")
+                    lastErr = outcome.second
+                    continue
+                }
+                val r = parseJsonObject(raw)
+                if (r == null) {
+                    trace.add("$model: invalid JSON (${outcome.second})")
+                    lastErr = "$model returned invalid JSON"
+                    continue
+                }
                 val label = model.substringAfterLast("/").removeSuffix(":free")
+                lastAnalysisDiagnostic = "$label${if (thinkLvl != null) " ($thinkLvl)" else ""} · OK"
 
                 val findingsArr = r.getAsJsonArray("findings") ?: r.getAsJsonArray("insights")
                 val insights = findingsArr?.mapNotNull { el ->
@@ -416,9 +433,12 @@ object AiClient {
                     watchlist = wl
                 )
             } catch (e: Exception) {
-                lastErr = e.message ?: "AI error"
+                val msg = e.message ?: "AI error"
+                trace.add("$model: $msg")
+                lastErr = msg
             }
         }
+        lastAnalysisDiagnostic = trace.joinToString(" | ").take(260)
         throw RuntimeException(lastErr)
     }
 
@@ -502,7 +522,7 @@ object AiClient {
                     imageB64 = null,
                     expectJson = true,
                     maxTokens = 1500
-                ) ?: continue
+                ).first ?: continue
                 val obj = parseJsonObject(raw) ?: continue
                 val modelLabel = model.substringAfterLast("/").removeSuffix(":free")
                 val rType = obj.get("type")?.asString?.trim().orEmpty().ifBlank { "chat" }
@@ -566,15 +586,18 @@ object AiClient {
         userText: String,
         imageB64: String?,
         expectJson: Boolean,
-        maxTokens: Int
-    ): String? {
+        maxTokens: Int,
+        thinkingLevel: String? = null
+    ): Pair<String?, String> {
         if (provider == "gemini") {
             val keys = getEffectiveGeminiKeys()
-            for (apiKey in keys) {
-                val res = callGemini(apiKey, model, systemText, userText, imageB64, expectJson, maxTokens)
-                if (!res.isNullOrBlank()) return res
+            var lastDiag = "no Gemini keys"
+            for ((idx, apiKey) in keys.withIndex()) {
+                val (text, diag) = callGemini(apiKey, model, systemText, userText, imageB64, expectJson, maxTokens, thinkingLevel)
+                if (!text.isNullOrBlank()) return text to diag
+                lastDiag = "key#${idx + 1}: $diag"
             }
-            return null
+            return null to lastDiag
         } else {
             return callOpenRouter(getEffectiveOpenRouterKey(), model, systemText, userText, imageB64, expectJson, maxTokens)
         }
@@ -587,9 +610,10 @@ object AiClient {
         userText: String,
         imageB64: String?,
         expectJson: Boolean = true,
-        maxTokens: Int = 4096
-    ): String? {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(model, "UTF-8")}:generateContent?key=${URLEncoder.encode(apiKey, "UTF-8")}"
+        maxTokens: Int = 4096,
+        thinkingLevel: String? = null
+    ): Pair<String?, String> {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(model, "UTF-8")}:generateContent"
         val parts = JsonArray().apply {
             add(JsonObject().apply { addProperty("text", userText) })
             if (!imageB64.isNullOrBlank()) {
@@ -605,27 +629,58 @@ object AiClient {
             addProperty("role", "user")
             add("parts", parts)
         }
+        val genCfg = JsonObject().apply {
+            addProperty("temperature", 0.2)
+            addProperty("maxOutputTokens", maxTokens)
+            if (expectJson) addProperty("responseMimeType", "application/json")
+            if (!thinkingLevel.isNullOrBlank() && model.startsWith("gemini-4")) {
+                add("thinkingConfig", JsonObject().apply {
+                    addProperty("thinkingLevel", thinkingLevel)
+                })
+            }
+        }
         val payload = JsonObject().apply {
             add("contents", JsonArray().apply { add(content) })
-            add("generationConfig", JsonObject().apply {
-                addProperty("temperature", 0.2)
-                addProperty("maxOutputTokens", maxTokens)
-                if (expectJson) addProperty("responseMimeType", "application/json")
-            })
+            add("generationConfig", genCfg)
             if (!systemText.isNullOrBlank()) {
                 add("systemInstruction", JsonObject().apply {
                     add("parts", JsonArray().apply { add(JsonObject().apply { addProperty("text", systemText) }) })
                 })
             }
         }
-        val req = Request.Builder().url(url).post(payload.toString().toRequestBody(JSON_MEDIA)).build()
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("x-goog-api-key", apiKey)
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
         http.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) return null
             val body = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                val errDetail = try {
+                    JsonParser.parseString(body).asJsonObject
+                        .getAsJsonObject("error")?.get("message")?.asString?.take(90)
+                } catch (ignored: Exception) { null }
+                return null to "HTTP ${res.code}${if (!errDetail.isNullOrBlank()) " ($errDetail)" else ""}"
+            }
             val root = JsonParser.parseString(body).asJsonObject
-            val cand = root.getAsJsonArray("candidates")?.firstOrNull()?.asJsonObject ?: return null
-            val textParts = cand.getAsJsonObject("content")?.getAsJsonArray("parts") ?: return null
-            return textParts.joinToString("") { it.asJsonObject.get("text")?.asString.orEmpty() }
+            val cand = root.getAsJsonArray("candidates")?.firstOrNull()?.asJsonObject
+                ?: return null to "empty candidates"
+            val finishReason = cand.get("finishReason")?.asString ?: "OK"
+            val textParts = cand.getAsJsonObject("content")?.getAsJsonArray("parts")
+                ?: return null to "empty parts ($finishReason)"
+
+            // Filter out internal thought parts ("thought": true) so only final JSON text is parsed
+            val nonThought = textParts.mapNotNull { el ->
+                val po = el.asJsonObject
+                val isThought = try { po.get("thought")?.asBoolean == true } catch (ignored: Exception) { false }
+                if (isThought) null else po.get("text")?.asString
+            }.joinToString("")
+
+            val finalTxt = nonThought.ifBlank {
+                textParts.mapNotNull { it.asJsonObject.get("text")?.asString }.joinToString("")
+            }
+            return finalTxt to finishReason
         }
     }
 
@@ -637,7 +692,7 @@ object AiClient {
         imageB64: String?,
         expectJson: Boolean = true,
         maxTokens: Int = 4000
-    ): String? {
+    ): Pair<String?, String> {
         val messages = JsonArray()
         if (!systemText.isNullOrBlank()) {
             messages.add(JsonObject().apply {
@@ -683,11 +738,12 @@ object AiClient {
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
         http.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) return null
             val body = res.body?.string().orEmpty()
+            if (!res.isSuccessful) return null to "OR HTTP ${res.code}"
             val root = JsonParser.parseString(body).asJsonObject
-            return root.getAsJsonArray("choices")?.firstOrNull()?.asJsonObject
+            val txt = root.getAsJsonArray("choices")?.firstOrNull()?.asJsonObject
                 ?.getAsJsonObject("message")?.get("content")?.asString
+            return txt to "OK"
         }
     }
 

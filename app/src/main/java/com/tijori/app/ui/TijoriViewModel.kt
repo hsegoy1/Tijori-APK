@@ -326,9 +326,9 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         if (_isRegeneratingInsight.value) return
         viewModelScope.launch {
             _isRegeneratingInsight.value = true
-            val ran = try { repo.runScheduledInsightsIfDue() } catch (ignored: Exception) { 0 }
+            val ran = try { repo.runScheduledInsightsIfDue() } catch (ignored: Exception) { emptyList() }
             _isRegeneratingInsight.value = false
-            showMessage(if (ran > 0) "Generated $ran scheduled report${if (ran > 1) "s" else ""}" else "All scheduled reports up to date")
+            showMessage(if (ran.isNotEmpty()) "Generated ${ran.joinToString(", ")} report${if (ran.size > 1) "s" else ""}" else "All scheduled reports up to date")
         }
     }
 
