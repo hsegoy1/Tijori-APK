@@ -599,11 +599,16 @@ object AiClient {
         thinkingLevel: String? = null
     ): Pair<String?, String> {
         if (provider == "gemini") {
-            val keys = getEffectiveGeminiKeys()
+            val ordered = AiModelRouter.orderKeysLeastUsed(getEffectiveGeminiKeys(), model)
             var lastDiag = "no Gemini keys"
-            for ((idx, apiKey) in keys.withIndex()) {
+            for ((idx, apiKey) in ordered) {
                 val (text, diag) = callGemini(apiKey, model, systemText, userText, imageB64, expectJson, maxTokens, thinkingLevel)
-                if (!text.isNullOrBlank()) return text to diag
+                if (!text.isNullOrBlank()) {
+                    AiModelRouter.recordCallSuccess(idx, model)
+                    return text to diag
+                }
+                if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(idx, model, 429)
+                else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(idx, model, 503)
                 lastDiag = "key#${idx + 1}: $diag"
             }
             return null to lastDiag
@@ -636,7 +641,7 @@ object AiClient {
                 expectJson = expectJson,
                 maxTokens = maxTokens,
                 thinkingLevel = thinkingLevel,
-                includeTemperature = !model.startsWith("gemini-4")
+                includeTemperature = !AiModelRouter.supportsThinkingConfig(model)
             )
             if (!firstTry.first.isNullOrBlank()) return firstTry.first to firstTry.second
 
@@ -698,7 +703,7 @@ object AiClient {
             if (includeTemperature) addProperty("temperature", 0.2)
             addProperty("maxOutputTokens", maxTokens)
             if (expectJson) addProperty("responseMimeType", "application/json")
-            if (!thinkingLevel.isNullOrBlank() && model.startsWith("gemini-4")) {
+            if (!thinkingLevel.isNullOrBlank() && AiModelRouter.supportsThinkingConfig(model)) {
                 add("thinkingConfig", JsonObject().apply {
                     addProperty("thinkingLevel", thinkingLevel)
                 })
@@ -975,17 +980,41 @@ object AiClient {
             {"proposals":[{"kind":"LINK_PAIR|MISSING_IN_TIJORI|LIKELY_DUPLICATE|WRONG_ACCOUNT|WALLET_FLOAT","statementRowId":"id or null","entryId":"id or null","title":"short <=45 chars","detail":"1 concise sentence","suggestedAmount":null}]}
         """.trimIndent()
 
-        for ((provider, model) in FAST_ENTRY_CHAIN) {
+        val heavyPlan = AiModelRouter.buildHeavyPlan(getEffectiveGeminiKeys(), getEffectiveOpenRouterKey())
+        for (cand in heavyPlan) {
             try {
-                val (raw, _) = callModelWithRotation(
-                    provider = provider,
-                    model = model,
-                    systemText = "You reconcile unmatched Nepali bank statement lines against personal ledger entries into strict JSON.",
-                    userText = prompt,
-                    imageB64 = null,
-                    expectJson = true,
-                    maxTokens = 2500
-                )
+                val isGem = cand.provider == "gemini"
+                val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "HIGH" else null
+                val maxTok = if (isGem) 32768 else 8192
+                val (raw, diag) = if (isGem) {
+                    callGemini(
+                        apiKey = cand.apiKey,
+                        model = cand.model,
+                        systemText = "You are a Personal Chartered Accountant reconciling unmatched Nepali bank/wallet statement lines against ledger entries into strict JSON.",
+                        userText = prompt,
+                        imageB64 = null,
+                        expectJson = true,
+                        maxTokens = maxTok,
+                        thinkingLevel = thinkLvl
+                    )
+                } else {
+                    callOpenRouter(
+                        apiKey = cand.apiKey,
+                        model = cand.model,
+                        systemText = "You are a Personal Chartered Accountant reconciling unmatched Nepali bank/wallet statement lines against ledger entries into strict JSON.",
+                        userText = prompt,
+                        imageB64 = null,
+                        expectJson = true,
+                        maxTokens = maxTok
+                    )
+                }
+                if (raw.isNullOrBlank()) {
+                    if (isGem && diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                    else if (isGem && diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                    continue
+                }
+                if (isGem) AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                lastAnalysisDiagnostic = "${cand.model.substringAfterLast("/").removeSuffix(":free")}${if (cand.keyIndex >= 0) " [Key #${cand.keyIndex + 1}]" else ""} · tally OK"
                 if (raw.isNullOrBlank()) continue
                 val obj = parseJsonObject(raw) ?: continue
                 val arr = obj.getAsJsonArray("proposals") ?: continue
@@ -1007,6 +1036,149 @@ object AiClient {
             } catch (ignored: Exception) {}
         }
         return emptyList()
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════
+    // PERSONAL CA / ECONOMIST REPORT (Strictly Heavy Tier: Helium / Hydrogen / Nemotron)
+    // ═══════════════════════════════════════════════════════════════
+    fun generateCaReport(
+        bundle: FactsBundle,
+        entries: List<Entry>,
+        unmatchedSmsCount: Int,
+        bankFeesInWindow: Double
+    ): CaReportDoc? {
+        val userPrompt = CaAnalystEngine.buildUserPrompt(bundle, entries, unmatchedSmsCount, bankFeesInWindow)
+        val plan = AiModelRouter.buildHeavyPlan(getEffectiveGeminiKeys(), getEffectiveOpenRouterKey())
+        val trace = mutableListOf<String>()
+
+        for (cand in plan) {
+            val label = cand.model.substringAfterLast("/").removeSuffix(":free")
+            val isGem = cand.provider == "gemini"
+            val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "HIGH" else null
+            val maxTok = if (isGem) 65536 else 8192
+            try {
+                val (raw, diag) = if (isGem) {
+                    callGemini(
+                        apiKey = cand.apiKey,
+                        model = cand.model,
+                        systemText = CaAnalystEngine.SYSTEM_PROMPT,
+                        userText = userPrompt,
+                        imageB64 = null,
+                        expectJson = true,
+                        maxTokens = maxTok,
+                        thinkingLevel = thinkLvl
+                    )
+                } else {
+                    callOpenRouter(
+                        apiKey = cand.apiKey,
+                        model = cand.model,
+                        systemText = CaAnalystEngine.SYSTEM_PROMPT,
+                        userText = userPrompt,
+                        imageB64 = null,
+                        expectJson = true,
+                        maxTokens = maxTok
+                    )
+                }
+                if (raw.isNullOrBlank()) {
+                    if (isGem && diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                    else if (isGem && diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                    trace.add("$label${if (cand.keyIndex >= 0) "#${cand.keyIndex + 1}" else ""}: $diag")
+                    continue
+                }
+                val parsed = CaAnalystEngine.parseResponse(raw, bundle, label, cand.keyIndex)
+                if (parsed != null) {
+                    if (isGem) AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                    lastAnalysisDiagnostic = AiModelRouter.formatDiagnostic(
+                        usedModel = label,
+                        primaryModel = AiModelRouter.PRIMARY_ANALYST_MODEL,
+                        thinkLevel = thinkLvl,
+                        failedTraces = trace,
+                        keySlot = cand.keyIndex
+                    )
+                    return parsed
+                } else {
+                    trace.add("$label: invalid JSON")
+                }
+            } catch (e: Exception) {
+                trace.add("$label: ${e.message ?: "error"}")
+            }
+        }
+        lastAnalysisDiagnostic = "heavy models unavailable · ${trace.joinToString(" | ")}".take(320)
+        return null
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // AUTONOMOUS DAILY SMS TALLY DETECTIVE (Strictly Heavy Tier: Helium / Hydrogen / Nemotron)
+    // ═══════════════════════════════════════════════════════════════
+    fun runDailySmsDetective(
+        unmatchedAlerts: List<ParsedSmsAlert>,
+        recentEntries: List<Entry>
+    ): List<AiDetectiveProposal>? {
+        if (unmatchedAlerts.isEmpty()) return emptyList()
+        val smsLines = unmatchedAlerts.take(15).joinToString("\n") { a ->
+            "${a.id}|${a.sender}|${a.account}|${a.date} ${a.timeLabel}|${a.direction}|Rs.${a.amount}|${a.merchant}"
+        }
+        val entryLines = FinanceEngine.dedupeSplitGroups(recentEntries)
+            .sortedByDescending { it.date }
+            .take(25)
+            .joinToString("\n") { e ->
+                "${e.id}|${e.date}|${e.account}|${e.type}|Rs.${e.totalAmount ?: e.amount}|${e.note.take(40)}"
+            }.ifBlank { "(none)" }
+
+        val prompt = """
+            You are Tijori's Personal CA reviewing today's UNMATCHED Bank & Credit Card SMS alerts against recent ledger entries.
+            Check each SMS alert one by one:
+            - MISSING_IN_TIJORI: real unlogged card swipe, QR payment, or direct eSewa payment that needs logging
+            - LINK_PAIR: SMS likely corresponds to an existing entry with a small fee/rounding/account difference
+            - LIKELY_DUPLICATE: alert already covered or duplicated
+
+            UNMATCHED SMS ALERTS:
+            $smsLines
+
+            RECENT LEDGER ENTRIES:
+            $entryLines
+
+            Respond ONLY with valid JSON:
+            {"proposals":[{"kind":"MISSING_IN_TIJORI|LINK_PAIR|LIKELY_DUPLICATE","statementRowId":"sms_id","entryId":"entry_id or null","title":"short <=45 chars","detail":"1 concise sentence explaining what needs action","suggestedAmount":null}]}
+        """.trimIndent()
+
+        val plan = AiModelRouter.buildHeavyPlan(getEffectiveGeminiKeys(), getEffectiveOpenRouterKey())
+        for (cand in plan) {
+            val isGem = cand.provider == "gemini"
+            val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "HIGH" else null
+            val maxTok = if (isGem) 16384 else 6000
+            try {
+                val (raw, diag) = if (isGem) {
+                    callGemini(cand.apiKey, cand.model, "You audit unmatched Nepali bank & credit card SMS alerts into strict JSON.", prompt, null, true, maxTok, thinkLvl)
+                } else {
+                    callOpenRouter(cand.apiKey, cand.model, "You audit unmatched Nepali bank & credit card SMS alerts into strict JSON.", prompt, null, true, maxTok)
+                }
+                if (raw.isNullOrBlank()) {
+                    if (isGem && diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                    else if (isGem && diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                    continue
+                }
+                val obj = parseJsonObject(raw) ?: continue
+                val arr = obj.getAsJsonArray("proposals") ?: continue
+                if (isGem) AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                return arr.mapNotNull { el ->
+                    val o = try { el.asJsonObject } catch (ignored: Exception) { return@mapNotNull null }
+                    val kind = o.get("kind")?.asString?.trim()?.uppercase().orEmpty()
+                    val title = o.get("title")?.asString?.trim().orEmpty()
+                    if (kind.isBlank() || title.isBlank()) return@mapNotNull null
+                    AiDetectiveProposal(
+                        kind = kind,
+                        statementRowId = o.get("statementRowId")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() },
+                        entryId = o.get("entryId")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() },
+                        title = title,
+                        detail = o.get("detail")?.asString?.trim().orEmpty(),
+                        suggestedAmount = o.get("suggestedAmount")?.takeIf { !it.isJsonNull }?.asDouble
+                    )
+                }
+            } catch (ignored: Exception) {}
+        }
+        return null
     }
 
 }

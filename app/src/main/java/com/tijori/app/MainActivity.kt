@@ -256,6 +256,7 @@ class MainActivity : FragmentActivity() {
             ACTION_OPEN_PEOPLE -> { vm.switchToSpace(AppSpace.Finance); vm.openPeopleTab() }
             ACTION_OPEN_PAY_CC -> { vm.switchToSpace(AppSpace.Finance); vm.openPayCc() }
             ACTION_OPEN_INSIGHTS -> { vm.switchToSpace(AppSpace.Finance); vm.openInsightsTab() }
+            ACTION_OPEN_TALLY -> { vm.switchToSpace(AppSpace.Finance); vm.openTallyScreen() }
             ACTION_OPEN_KITCHEN_CHEF -> vm.selectKitchenTab(KitchenTab.Chef)
             ACTION_OPEN_KITCHEN_SHOP -> vm.selectKitchenTab(KitchenTab.Shop)
         }
@@ -315,6 +316,7 @@ class MainActivity : FragmentActivity() {
         const val ACTION_OPEN_PEOPLE = "open_people"
         const val ACTION_OPEN_PAY_CC = "open_pay_cc"
         const val ACTION_OPEN_INSIGHTS = "open_insights"
+        const val ACTION_OPEN_TALLY = "open_tally"
         const val ACTION_OPEN_KITCHEN_CHEF = "open_kitchen_chef"
         const val ACTION_OPEN_KITCHEN_SHOP = "open_kitchen_shop"
     }

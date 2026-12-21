@@ -546,4 +546,55 @@ object FirestoreRestClient {
         return out
     }
 
+
+    data class RemoteAiKeyVault(
+        val googleKeys: List<String> = emptyList(),
+        val openRouterKey: String = "",
+        val kitchenGeminiKeys: List<String> = emptyList(),
+        val kitchenOpenRouterKey: String = "",
+        val updatedAt: String = ""
+    )
+
+    fun saveAiKeyVault(vault: RemoteAiKeyVault) {
+        val gArr = JsonArray().apply { vault.googleKeys.forEach { add(fsStr(it)) } }
+        val kArr = JsonArray().apply { vault.kitchenGeminiKeys.forEach { add(fsStr(it)) } }
+        val fields = JsonObject().apply {
+            add("googleKeys", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", gArr) }) })
+            add("openRouterKey", fsStr(vault.openRouterKey))
+            add("kitchenGeminiKeys", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", kArr) }) })
+            add("kitchenOpenRouterKey", fsStr(vault.kitchenOpenRouterKey))
+            add("updatedAt", fsStr(vault.updatedAt.ifBlank { java.time.Instant.now().toString() }))
+        }
+        val payload = JsonObject().apply { add("fields", fields) }
+        val req = Request.Builder()
+            .url("$BASE/config/ai_keys")
+            .patch(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().close()
+    }
+
+    fun fetchAiKeyVault(): RemoteAiKeyVault? {
+        val req = Request.Builder().url("$BASE/config/ai_keys").get().build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return null
+            val body = res.body?.string().orEmpty()
+            if (body.isBlank()) return null
+            val obj = JsonParser.parseString(body).asJsonObject
+            val f = obj.getAsJsonObject("fields") ?: return null
+            val gKeys = readArray(f, "googleKeys").mapNotNull { el ->
+                try { el.asJsonObject.get("stringValue")?.asString?.trim()?.takeIf { it.isNotBlank() } } catch (ignored: Exception) { null }
+            }
+            val kKeys = readArray(f, "kitchenGeminiKeys").mapNotNull { el ->
+                try { el.asJsonObject.get("stringValue")?.asString?.trim()?.takeIf { it.isNotBlank() } } catch (ignored: Exception) { null }
+            }
+            return RemoteAiKeyVault(
+                googleKeys = gKeys,
+                openRouterKey = readStr(f, "openRouterKey", ""),
+                kitchenGeminiKeys = kKeys,
+                kitchenOpenRouterKey = readStr(f, "kitchenOpenRouterKey", ""),
+                updatedAt = readStr(f, "updatedAt", "")
+            )
+        }
+    }
+
 }

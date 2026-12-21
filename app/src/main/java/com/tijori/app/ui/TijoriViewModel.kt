@@ -30,6 +30,9 @@ import com.tijori.app.data.PhraseRule
 import com.tijori.app.data.ResortPreviewItem
 import com.tijori.app.data.AiDetectiveProposal
 import com.tijori.app.data.AnalystV2Doc
+import com.tijori.app.data.CaReportDoc
+import com.tijori.app.data.SavedStatementBatch
+import com.tijori.app.worker.InsightScheduler
 import com.tijori.app.data.FactKind
 import com.tijori.app.data.FactsBundle
 import com.tijori.app.data.ParsedSmsAlert
@@ -59,19 +62,22 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val kitchen: StateFlow<KitchenStateBlob> = repo.kitchen
     val phraseRules: StateFlow<Map<String, PhraseRule>> = repo.phraseRules
     val analystV2Docs: StateFlow<Map<String, AnalystV2Doc>> = repo.analystV2Docs
+    val caReports: StateFlow<Map<String, CaReportDoc>> = repo.caReports
+    val savedStatementBatch: StateFlow<SavedStatementBatch?> = repo.savedStatementBatch
     val smsAlerts: StateFlow<List<ParsedSmsAlert>> = repo.smsAlerts
+    val smsAiProposals: StateFlow<List<AiDetectiveProposal>> = repo.smsAiProposals
     val plateDrafts: StateFlow<List<PlateDraft>> = repo.plateDrafts
 
     private val _showTallyScreen = MutableStateFlow(false)
     val showTallyScreen: StateFlow<Boolean> = _showTallyScreen.asStateFlow()
 
-    private val _uploadedStatements = MutableStateFlow<List<ParsedStatement>>(emptyList())
+    private val _uploadedStatements = MutableStateFlow<List<ParsedStatement>>(repo.savedStatementBatch.value?.statements.orEmpty())
     val uploadedStatements: StateFlow<List<ParsedStatement>> = _uploadedStatements.asStateFlow()
 
-    private val _tallyDays = MutableStateFlow(7)
+    private val _tallyDays = MutableStateFlow(repo.savedStatementBatch.value?.days ?: 7)
     val tallyDays: StateFlow<Int> = _tallyDays.asStateFlow()
 
-    private val _tallyPartialMode = MutableStateFlow(false)
+    private val _tallyPartialMode = MutableStateFlow(repo.savedStatementBatch.value?.partialMode ?: false)
     val tallyPartialMode: StateFlow<Boolean> = _tallyPartialMode.asStateFlow()
 
     private val _tallySession = MutableStateFlow<TallySessionResult?>(null)
@@ -496,9 +502,14 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         _kitchenTab.value = tab
     }
 
+    fun saveFourKeyVault(slots: List<String>, openRouterKey: String) {
+        repo.saveFourKeyVaultToFirebase(slots, openRouterKey)
+        showMessage("AI keys saved & synced to Firebase")
+    }
+
     fun saveKitchenApiKeys(geminiMultiline: String, openRouterKey: String) {
-        repo.saveKitchenApiKeys(geminiMultiline, openRouterKey)
-        showMessage("Kitchen AI keys saved")
+        repo.saveKitchenKeysWithFirebase(geminiMultiline, openRouterKey)
+        showMessage("Kitchen AI keys saved & synced")
     }
 
     fun updateKitchenProfile(heightCm: Int, weightKg: Double, kcalTarget: Int, proteinTarget: Int) {
@@ -909,8 +920,17 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     val combined = (_uploadedStatements.value.filterNot { ex -> list.any { it.fileName == ex.fileName } } + list)
                     _uploadedStatements.value = combined
+                    val batch = SavedStatementBatch(
+                        statements = combined,
+                        days = _tallyDays.value,
+                        partialMode = _tallyPartialMode.value,
+                        savedAt = java.time.Instant.now().toString(),
+                        aiStatus = "PENDING_AI"
+                    )
+                    repo.saveStatementBatchLocal(batch)
                     recomputeTally()
-                    showMessage("Loaded ${list.sumOf { it.rows.size }} rows from ${list.size} file(s)")
+                    showMessage("Saved ${list.sumOf { it.rows.size }} rows locally · starting heavy AI audit…")
+                    runAiTallyDetective()
                 }
             }
             res.onFailure { e -> showMessage("Parse error: ${e.message}") }
@@ -920,15 +940,18 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun clearUploadedStatements() {
         _uploadedStatements.value = emptyList()
         _tallySession.value = null
+        repo.saveStatementBatchLocal(null)
     }
 
     fun setTallyDays(days: Int) {
         _tallyDays.value = days
+        repo.savedStatementBatch.value?.let { b -> repo.saveStatementBatchLocal(b.copy(days = days)) }
         recomputeTally()
     }
 
     fun setTallyPartialMode(partial: Boolean) {
         _tallyPartialMode.value = partial
+        repo.savedStatementBatch.value?.let { b -> repo.saveStatementBatchLocal(b.copy(partialMode = partial)) }
         recomputeTally()
     }
 
@@ -938,23 +961,42 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             _tallySession.value = null
             return
         }
-        _tallySession.value = repo.runWeeklyTally(stmts, _tallyDays.value, _tallyPartialMode.value)
+        val persistedProps = repo.savedStatementBatch.value?.aiProposals.orEmpty()
+        _tallySession.value = repo.runWeeklyTally(stmts, _tallyDays.value, _tallyPartialMode.value).copy(aiProposals = persistedProps)
     }
 
     fun runAiTallyDetective() {
-        val sess = _tallySession.value ?: return
         if (_isRunningTallyAi.value) return
         viewModelScope.launch {
             _isRunningTallyAi.value = true
-            val res = repo.runTallyAiDetectiveNow(sess)
+            val ok = repo.runPendingStatementBatchAuditNow()
             _isRunningTallyAi.value = false
-            res.onSuccess { props ->
-                _tallySession.value = sess.copy(aiProposals = props)
-                showMessage(if (props.isEmpty()) "No extra AI discrepancies found" else "AI detective found ${props.size} clue(s)")
+            recomputeTally()
+            if (ok) {
+                val props = repo.savedStatementBatch.value?.aiProposals.orEmpty()
+                showMessage(if (props.isEmpty()) "All matched cleanly ✓" else "Heavy AI found ${props.size} item(s) to check")
+            } else {
+                InsightScheduler.scheduleNextOffPeakRetry(getApplication())
+                showMessage("Saved locally · queued for automatic off-peak Helium/Hydrogen audit")
             }
-            res.onFailure { e -> showMessage(e.message ?: "Offline — AI detective needs internet") }
         }
     }
+
+    fun runDailySmsAuditNow() {
+        viewModelScope.launch {
+            val (cnt, done) = repo.runAutonomousDailySmsAuditNow()
+            when {
+                cnt == 0 -> showMessage("All recent bank/card SMS match your ledger ✓")
+                done -> showMessage("AI audited $cnt unmatched SMS alert(s)")
+                else -> {
+                    InsightScheduler.scheduleNextOffPeakRetry(getApplication())
+                    showMessage("$cnt unmatched SMS saved · queued for off-peak AI check")
+                }
+            }
+        }
+    }
+
+    fun dismissSmsAiProposal(index: Int) = repo.dismissSmsAiProposal(index)
 
     fun logTallyStatementRow(row: StatementRow) {
         repo.logStatementRowAsEntry(row)

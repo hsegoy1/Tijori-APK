@@ -11,58 +11,77 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
+import java.time.DayOfWeek
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.util.concurrent.TimeUnit
 
 object InsightScheduler {
-    private const val ALARM_REQ_CODE = 7845
+    private const val ALARM_DAILY_REQ = 7845
+    private const val ALARM_SAT_TALLY_REQ = 7846
+    private const val ALARM_OFFPEAK_REQ = 7847
 
-    /**
-     * Schedules the next 8:45 PM local alarm using AlarmManager (Doze-aware, zero crash on Android 14/15).
-     */
     fun scheduleNextEveningAlarm(context: Context) {
-        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        scheduleDaily830Pm(context)
+        scheduleSaturday730PmReminder(context)
+    }
+
+    private fun scheduleDaily830Pm(context: Context) {
         val now = LocalDateTime.now()
-        var target = now.withHour(20).withMinute(45).withSecond(0).withNano(0)
-        if (!target.isAfter(now.plusMinutes(1))) {
+        var target = now.withHour(20).withMinute(30).withSecond(0).withNano(0)
+        if (!target.isAfter(now.plusMinutes(1))) target = target.plusDays(1)
+        scheduleAlarmAt(context, ALARM_DAILY_REQ, ScheduledInsightReceiver.ACTION_RUN_NIGHTLY, target)
+    }
+
+    fun scheduleSaturday730PmReminder(context: Context) {
+        val now = LocalDateTime.now()
+        var target = now.withHour(19).withMinute(30).withSecond(0).withNano(0)
+        while (target.dayOfWeek != DayOfWeek.SATURDAY || !target.isAfter(now.plusMinutes(1))) {
             target = target.plusDays(1)
         }
+        scheduleAlarmAt(context, ALARM_SAT_TALLY_REQ, ScheduledInsightReceiver.ACTION_SATURDAY_TALLY_REMINDER, target)
+    }
+
+    fun scheduleNextOffPeakRetry(context: Context) {
+        val now = LocalDateTime.now()
+        val candidates = listOf(
+            now.withHour(23).withMinute(15).withSecond(0).withNano(0),
+            now.plusDays(1).withHour(2).withMinute(30).withSecond(0).withNano(0),
+            now.plusDays(1).withHour(6).withMinute(45).withSecond(0).withNano(0),
+            now.withHour(2).withMinute(30).withSecond(0).withNano(0),
+            now.withHour(6).withMinute(45).withSecond(0).withNano(0)
+        ).filter { it.isAfter(now.plusMinutes(10)) }.sorted()
+        val nextSlot = candidates.firstOrNull() ?: now.plusHours(3)
+        scheduleAlarmAt(context, ALARM_OFFPEAK_REQ, ScheduledInsightReceiver.ACTION_OFFPEAK_RETRY, nextSlot)
+    }
+
+    private fun scheduleAlarmAt(context: Context, reqCode: Int, action: String, target: LocalDateTime) {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val triggerMs = target.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-
-        val intent = Intent(context, ScheduledInsightReceiver::class.java).apply {
-            action = ScheduledInsightReceiver.ACTION_RUN_NIGHTLY
-        }
-        val pi = PendingIntent.getBroadcast(
-            context,
-            ALARM_REQ_CODE,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
+        val intent = Intent(context, ScheduledInsightReceiver::class.java).apply { this.action = action }
+        val pi = PendingIntent.getBroadcast(context, reqCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         try {
             val canExact = if (Build.VERSION.SDK_INT >= 31) am.canScheduleExactAlarms() else true
-            if (canExact) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
-            } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
-            }
+            if (canExact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+            else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
         } catch (ignored: SecurityException) {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
         }
     }
 
-    /**
-     * Enqueues an expedited WorkManager run when network is connected (if offline, runs automatically on reconnect).
-     */
     fun enqueueImmediateAutoInsight(context: Context) {
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.CONNECTED)
-            .build()
+        val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
         val req = OneTimeWorkRequestBuilder<AutoInsightWorker>()
             .setConstraints(constraints)
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .build()
-        WorkManager.getInstance(context)
-            .enqueueUniqueWork("tijori_auto_insight_immediate", ExistingWorkPolicy.KEEP, req)
+        WorkManager.getInstance(context).enqueueUniqueWork("tijori_auto_insight_immediate", ExistingWorkPolicy.KEEP, req)
+    }
+
+    fun enqueueOffPeakWorker(context: Context, delayMinutes: Long = 0L) {
+        val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+        val builder = OneTimeWorkRequestBuilder<AutoInsightWorker>().setConstraints(constraints)
+        if (delayMinutes > 0L) builder.setInitialDelay(delayMinutes, TimeUnit.MINUTES)
+        WorkManager.getInstance(context).enqueueUniqueWork("tijori_offpeak_ai_retry", ExistingWorkPolicy.REPLACE, builder.build())
     }
 }

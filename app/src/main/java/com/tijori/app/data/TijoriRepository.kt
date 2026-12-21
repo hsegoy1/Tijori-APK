@@ -65,6 +65,15 @@ class TijoriRepository(private val appContext: Context) {
     private val _plateDrafts = MutableStateFlow<List<PlateDraft>>(emptyList())
     val plateDrafts: StateFlow<List<PlateDraft>> = _plateDrafts.asStateFlow()
 
+    private val _caReports = MutableStateFlow<Map<String, CaReportDoc>>(emptyMap())
+    val caReports: StateFlow<Map<String, CaReportDoc>> = _caReports.asStateFlow()
+
+    private val _savedStatementBatch = MutableStateFlow<SavedStatementBatch?>(null)
+    val savedStatementBatch: StateFlow<SavedStatementBatch?> = _savedStatementBatch.asStateFlow()
+
+    private val _smsAiProposals = MutableStateFlow<List<AiDetectiveProposal>>(emptyList())
+    val smsAiProposals: StateFlow<List<AiDetectiveProposal>> = _smsAiProposals.asStateFlow()
+
     init {
         loadAndApplyApiKeys()
         reloadFromLocal()
@@ -140,6 +149,13 @@ class TijoriRepository(private val appContext: Context) {
         _analystV2Docs.value = v2Map
         _smsAlerts.value = loadSmsAlertsLocal()
         _plateDrafts.value = loadPlateDraftsLocal()
+        val caMap = mutableMapOf<String, CaReportDoc>()
+        for (p in listOf("daily", "weekly", "monthly")) {
+            loadCaReportLocal(p)?.let { caMap[p] = it }
+        }
+        _caReports.value = caMap
+        _savedStatementBatch.value = loadSavedStatementBatchLocal()
+        _smsAiProposals.value = loadSmsAiProposalsLocal()
         WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap, _kitchen.value)
     }
 
@@ -453,6 +469,10 @@ class TijoriRepository(private val appContext: Context) {
                         val pr = gson.fromJson(op.payloadJson, PhraseRule::class.java)
                         FirestoreRestClient.upsertPhraseRule(pr)
                     }
+                    "SAVE_AI_KEYS" -> {
+                        val v = gson.fromJson(op.payloadJson, FirestoreRestClient.RemoteAiKeyVault::class.java)
+                        FirestoreRestClient.saveAiKeyVault(v)
+                    }
                 }
                 db.deleteSyncOp(op.opId)
             }
@@ -463,6 +483,32 @@ class TijoriRepository(private val appContext: Context) {
             try {
                 val remoteRules = FirestoreRestClient.fetchPhraseRules()
                 if (remoteRules.isNotEmpty()) db.mergeRemotePhraseRules(remoteRules)
+            } catch (ignored: Exception) {}
+
+            try {
+                val remoteVault = FirestoreRestClient.fetchAiKeyVault()
+                if (remoteVault != null) {
+                    val localUpdated = db.getKv("ai_keys_updated_at").orEmpty()
+                    val localEmpty = getUserGeminiKeysRaw().isBlank()
+                    if (localEmpty || remoteVault.updatedAt > localUpdated) {
+                        if (remoteVault.googleKeys.isNotEmpty()) {
+                            db.putKv("user_gemini_keys", remoteVault.googleKeys.joinToString("\n"))
+                        }
+                        if (remoteVault.openRouterKey.isNotBlank()) {
+                            db.putKv("user_openrouter_key", remoteVault.openRouterKey)
+                        }
+                        if (remoteVault.kitchenGeminiKeys.isNotEmpty()) {
+                            db.putKv("kitchen_gemini_keys", remoteVault.kitchenGeminiKeys.joinToString("\n"))
+                        }
+                        if (remoteVault.kitchenOpenRouterKey.isNotBlank()) {
+                            db.putKv("kitchen_openrouter_key", remoteVault.kitchenOpenRouterKey)
+                        }
+                        if (remoteVault.updatedAt.isNotBlank()) {
+                            db.putKv("ai_keys_updated_at", remoteVault.updatedAt)
+                        }
+                        loadAndApplyApiKeys()
+                    }
+                }
             } catch (ignored: Exception) {}
 
             val remoteRent = FirestoreRestClient.fetchRentLedger()
@@ -504,25 +550,34 @@ class TijoriRepository(private val appContext: Context) {
         }
     }
 
-    suspend fun regenerateInsightNow(periodType: String): Result<AnalystV2Doc> = withContext(Dispatchers.IO) {
+    suspend fun regenerateInsightNow(periodType: String): Result<CaReportDoc> = withContext(Dispatchers.IO) {
         try {
-            // Run pending batch categorization first if online so facts are crisp
             try { runPendingCategoryBatchNow() } catch (ignored: Exception) {}
             val bundle = buildFactsForPeriod(periodType)
-            val dismissedKinds = getDismissedFactKinds()
-            val doc = AiClient.generateAnalystV2(bundle, _entries.value, dismissedKinds)
-            saveAnalystV2Local(periodType, doc)
-            db.putKv("last_auto_${periodType}_key", currentPeriodCycleKey(periodType))
-            db.putKv("last_auto_insight_at", Instant.now().toString())
+            val unmatchedSms = _smsAlerts.value.count { it.status == "UNMATCHED" }
+            val bankFees = _savedStatementBatch.value?.statements
+                ?.flatMap { it.rows }
+                ?.filter { it.isBankFee }
+                ?.sumOf { it.amount } ?: 0.0
+
+            val doc = AiClient.generateCaReport(bundle, _entries.value, unmatchedSms, bankFees)
             if (AiClient.lastAnalysisDiagnostic.isNotBlank()) {
                 db.putKv("last_ai_diag", AiClient.lastAnalysisDiagnostic)
             }
-            reloadFromLocal()
-            Result.success(doc)
+            if (doc != null) {
+                saveCaReportLocal(periodType, doc)
+                db.putKv("last_auto_${periodType}_key", currentPeriodCycleKey(periodType))
+                db.putKv("last_auto_insight_at", Instant.now().toString())
+                db.putKv("ca_pending_$periodType", "0")
+                reloadFromLocal()
+                Result.success(doc)
+            } else {
+                db.putKv("ca_pending_$periodType", "1")
+                reloadFromLocal()
+                Result.failure(RuntimeException("Heavy models busy — queued for off-peak retry (${AiClient.lastAnalysisDiagnostic})"))
+            }
         } catch (e: Exception) {
-            if (AiClient.lastAnalysisDiagnostic.isNotBlank()) {
-                db.putKv("last_ai_diag", AiClient.lastAnalysisDiagnostic)
-            }
+            db.putKv("ca_pending_$periodType", "1")
             Result.failure(e)
         }
     }
@@ -535,7 +590,7 @@ class TijoriRepository(private val appContext: Context) {
 
         val dailyKey = currentPeriodCycleKey("daily")
         val lastDaily = db.getKv("last_auto_daily_key")
-        val existingDailyDay = loadAnalystV2Local("daily")?.asOfDate.orEmpty()
+        val existingDailyDay = loadCaReportLocal("daily")?.takeIf { !it.isOfflineFallback }?.asOfDate.orEmpty()
         val dailyDue = (nowTime.isAfter(LocalTime.of(20, 29)) && lastDaily != dailyKey && existingDailyDay != nowDate.toString()) ||
             (existingDailyDay.isBlank() || existingDailyDay < nowDate.minusDays(1).toString())
         if (dailyDue) {
@@ -545,7 +600,7 @@ class TijoriRepository(private val appContext: Context) {
 
         val weeklyKey = currentPeriodCycleKey("weekly")
         val lastWeekly = db.getKv("last_auto_weekly_key")
-        val existingWeekly = loadAnalystV2Local("weekly")
+        val existingWeekly = loadCaReportLocal("weekly")?.takeIf { !it.isOfflineFallback }
         val weeklyStale = existingWeekly == null || existingWeekly.asOfDate < nowDate.minusDays(7).toString()
         val weeklyDue = ((nowDate.dayOfWeek == DayOfWeek.SUNDAY && nowTime.isAfter(LocalTime.of(17, 59))) || weeklyStale) &&
             lastWeekly != weeklyKey
@@ -556,7 +611,7 @@ class TijoriRepository(private val appContext: Context) {
 
         val monthlyKey = currentPeriodCycleKey("monthly")
         val lastMonthly = db.getKv("last_auto_monthly_key")
-        val existingMonthly = loadAnalystV2Local("monthly")
+        val existingMonthly = loadCaReportLocal("monthly")?.takeIf { !it.isOfflineFallback }
         val monthlyMissing = existingMonthly == null || !existingMonthly.asOfDate.startsWith(nowDate.toString().take(7))
         val monthlyDue = ((nowDate.dayOfMonth == 1 || nowDate.dayOfMonth == 15) || monthlyMissing) &&
             lastMonthly != monthlyKey
@@ -1159,7 +1214,7 @@ class TijoriRepository(private val appContext: Context) {
             FactKind.values().firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
         }.toSet()
 
-   fun dismissFactId(factId: String) {
+    fun dismissFactId(factId: String) {
         val next = (getDismissedFactIds() + factId).toList().takeLast(120)
         db.putKv("dismissed_fact_ids", next.joinToString(","))
         reloadFromLocal()
@@ -1499,6 +1554,154 @@ class TijoriRepository(private val appContext: Context) {
     fun moveEntryToAccount(entryId: String, targetAccount: String) {
         val cur = _entries.value.find { it.id == entryId } ?: return
         updateEntryOfflineFirst(cur.copy(account = targetAccount))
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════
+    // v2.3: 4-KEY FIREBASE VAULT, CA REPORTS, PERSISTENT TALLY & AUTO SMS
+    // ═══════════════════════════════════════════════════════════════
+
+    fun getGoogleKeySlots(): List<String> {
+        val list = getUserGeminiKeysRaw().lines().map { it.trim() }.filter { it.isNotBlank() }
+        return List(4) { idx -> list.getOrNull(idx).orEmpty() }
+    }
+
+    fun saveFourKeyVaultToFirebase(slots: List<String>, openRouterKey: String) {
+        val cleanGoogle = slots.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val cleanOr = openRouterKey.trim()
+        val nowIso = Instant.now().toString()
+        db.putKv("user_gemini_keys", cleanGoogle.joinToString("\n"))
+        db.putKv("user_openrouter_key", cleanOr)
+        db.putKv("ai_keys_updated_at", nowIso)
+        loadAndApplyApiKeys()
+
+        val vault = FirestoreRestClient.RemoteAiKeyVault(
+            googleKeys = cleanGoogle,
+            openRouterKey = cleanOr,
+            kitchenGeminiKeys = getKitchenGeminiKeysRaw().lines().map { it.trim() }.filter { it.isNotBlank() },
+            kitchenOpenRouterKey = getKitchenOpenRouterKey(),
+            updatedAt = nowIso
+        )
+        db.enqueueSyncOp("SAVE_AI_KEYS", "ai_keys", gson.toJson(vault))
+        reloadFromLocal()
+        scheduleBackgroundSync()
+    }
+
+    fun saveKitchenKeysWithFirebase(geminiMultiline: String, openRouterKey: String) {
+        saveKitchenApiKeys(geminiMultiline, openRouterKey)
+        val nowIso = Instant.now().toString()
+        db.putKv("ai_keys_updated_at", nowIso)
+        val vault = FirestoreRestClient.RemoteAiKeyVault(
+            googleKeys = getGoogleKeySlots().filter { it.isNotBlank() },
+            openRouterKey = getUserOpenRouterKey(),
+            kitchenGeminiKeys = geminiMultiline.lines().map { it.trim() }.filter { it.isNotBlank() },
+            kitchenOpenRouterKey = openRouterKey.trim(),
+            updatedAt = nowIso
+        )
+        db.enqueueSyncOp("SAVE_AI_KEYS", "ai_keys", gson.toJson(vault))
+        scheduleBackgroundSync()
+    }
+
+    private fun saveCaReportLocal(periodType: String, doc: CaReportDoc) {
+        db.putKv("ca_report_$periodType", gson.toJson(doc))
+    }
+
+    fun loadCaReportLocal(periodType: String): CaReportDoc? {
+        val raw = db.getKv("ca_report_$periodType") ?: return null
+        return try { gson.fromJson(raw, CaReportDoc::class.java) } catch (ignored: Exception) { null }
+    }
+
+    fun loadSavedStatementBatchLocal(): SavedStatementBatch? {
+        val raw = db.getKv("saved_statement_batch") ?: return null
+        return try { gson.fromJson(raw, SavedStatementBatch::class.java) } catch (ignored: Exception) { null }
+    }
+
+    fun saveStatementBatchLocal(batch: SavedStatementBatch?) {
+        if (batch == null) db.putKv("saved_statement_batch", "")
+        else db.putKv("saved_statement_batch", gson.toJson(batch))
+        reloadFromLocal()
+    }
+
+    fun loadSmsAiProposalsLocal(): List<AiDetectiveProposal> {
+        val raw = db.getKv("sms_ai_proposals") ?: return emptyList()
+        val t = object : com.google.gson.reflect.TypeToken<List<AiDetectiveProposal>>() {}.type
+        return try { gson.fromJson(raw, t) ?: emptyList() } catch (ignored: Exception) { emptyList() }
+    }
+
+    private fun saveSmsAiProposalsLocal(list: List<AiDetectiveProposal>) {
+        db.putKv("sms_ai_proposals", gson.toJson(list.take(20)))
+    }
+
+    fun dismissSmsAiProposal(index: Int) {
+        val cur = loadSmsAiProposalsLocal().toMutableList()
+        if (index in cur.indices) {
+            cur.removeAt(index)
+            saveSmsAiProposalsLocal(cur)
+            reloadFromLocal()
+        }
+    }
+
+    suspend fun runAutonomousDailySmsAuditNow(): Pair<Int, Boolean> = withContext(Dispatchers.IO) {
+        try { scanSmsInboxDays(3) } catch (ignored: Exception) {}
+        val unmatched = _smsAlerts.value.filter { it.status == "UNMATCHED" }
+        if (unmatched.isEmpty()) {
+            saveSmsAiProposalsLocal(emptyList())
+            db.putKv("sms_audit_pending", "0")
+            reloadFromLocal()
+            return@withContext 0 to true
+        }
+        val proposals = AiClient.runDailySmsDetective(unmatched, _entries.value)
+        if (proposals != null) {
+            saveSmsAiProposalsLocal(proposals)
+            db.putKv("sms_audit_pending", "0")
+            reloadFromLocal()
+            return@withContext unmatched.size to true
+        } else {
+            db.putKv("sms_audit_pending", "1")
+            return@withContext unmatched.size to false
+        }
+    }
+
+    suspend fun runPendingStatementBatchAuditNow(): Boolean = withContext(Dispatchers.IO) {
+        val batch = loadSavedStatementBatchLocal() ?: return@withContext true
+        if (batch.statements.isEmpty() || batch.aiStatus == "DONE") return@withContext true
+
+        val session = runWeeklyTally(batch.statements, batch.days, batch.partialMode)
+        if (session.missingInTijori.isEmpty() && session.missingOnStatement.isEmpty()) {
+            saveStatementBatchLocal(batch.copy(aiStatus = "DONE", aiProposals = emptyList(), aiModelUsed = "kotlin-exact"))
+            return@withContext true
+        }
+        val props = AiClient.runTallyDetective(session)
+        if (props.isNotEmpty()) {
+            saveStatementBatchLocal(
+                batch.copy(
+                    aiStatus = "DONE",
+                    aiModelUsed = AiClient.lastAnalysisDiagnostic.substringBefore(" ").ifBlank { "gemini-helium" },
+                    aiProposals = props
+                )
+            )
+            return@withContext true
+        } else {
+            saveStatementBatchLocal(batch.copy(aiStatus = "PENDING_AI"))
+            return@withContext false
+        }
+    }
+
+    fun hasAnyPendingOffPeakAiWork(): Boolean {
+        val batchPending = loadSavedStatementBatchLocal()?.aiStatus == "PENDING_AI"
+        val smsPending = db.getKv("sms_audit_pending") == "1"
+        val caPending = listOf("daily", "weekly", "monthly").any { db.getKv("ca_pending_$it") == "1" }
+        return batchPending || smsPending || caPending
+    }
+
+    fun shouldSendSaturdayStatementReminderToday(): Boolean {
+        val today = LocalDate.now()
+        if (today.dayOfWeek != DayOfWeek.SATURDAY) return false
+        return db.getKv("last_sat_tally_reminder_day").orEmpty() != today.toString()
+    }
+
+    fun markSaturdayStatementReminderSent() {
+        db.putKv("last_sat_tally_reminder_day", LocalDate.now().toString())
     }
 
     companion object {

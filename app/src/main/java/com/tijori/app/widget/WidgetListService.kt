@@ -7,8 +7,8 @@ import android.widget.RemoteViews
 import android.widget.RemoteViewsService
 import com.tijori.app.MainActivity
 import com.tijori.app.R
-import com.tijori.app.data.AnalystV2
-import com.tijori.app.data.AnalystV2Doc
+import com.tijori.app.data.CaAnalystEngine
+import com.tijori.app.data.CaReportDoc
 import com.tijori.app.data.FactKind
 import com.tijori.app.data.FactsEngine
 import com.tijori.app.data.FinanceEngine
@@ -135,8 +135,8 @@ private class RadarListFactory(private val context: Context) : RemoteViewsServic
 
         // Panel 3 (Week): This week spend + 7-day dots + outside food
         val wkSpend = (weeklyBundle.byId("period_spend")?.values?.get("amount") as? Number)?.toDouble() ?: 0.0
-        val outFood = (weeklyBundle.byId("food_split")?.values?.get("outsideSpend") as? Number)?.toDouble() ?: 0.0
-        val weekSub = if (outFood > 0.5) "Outside food ${fmtRs(outFood, hidden)}" else "Last 7 days rhythm"
+        val discSpend = (weeklyBundle.byId("period_spend")?.values?.get("discretionarySpend") as? Number)?.toDouble() ?: 0.0
+        val weekSub = if (discSpend > 0.5) "Discretionary ${fmtRs(discSpend, hidden)}" else "Trailing 7 days burn"
         panels.add(
             RadarPanelRow(
                 kicker = "This week",
@@ -147,20 +147,17 @@ private class RadarListFactory(private val context: Context) : RemoteViewsServic
             )
         )
 
-        // Panel 4 (One Insight from Analyst v2 or template fallback — max 4 panels total!)
+        // Panel 4 (Personal CA Brief — zero placeholder leaks!)
         if (panels.size < 4) {
-            val savedV2 = db.getKv("analyst_v2_daily")?.let {
-                try { com.google.gson.Gson().fromJson(it, AnalystV2Doc::class.java) } catch (ignored: Exception) { null }
-            } ?: AnalystV2.buildTemplateFallback(dailyBundle)
-            val card = savedV2.cards.firstOrNull { "rent_unpaid" !in it.factIds } ?: savedV2.cards.firstOrNull()
-            if (card != null) {
-                val title = FactsEngine.renderPlaceholders(card.title, dailyBundle, hidden)
-                val body = FactsEngine.renderPlaceholders(card.body, dailyBundle, hidden)
+            val savedCa = db.getKv("ca_report_daily")?.let {
+                try { com.google.gson.Gson().fromJson(it, CaReportDoc::class.java) } catch (ignored: Exception) { null }
+            } ?: CaAnalystEngine.buildOfflineCaFallback(dailyBundle)
+            if (savedCa.headline.isNotBlank()) {
                 panels.add(
                     RadarPanelRow(
-                        kicker = "Worth a look",
-                        hero = title,
-                        sub = body,
+                        kicker = "Personal CA",
+                        hero = savedCa.headline,
+                        sub = savedCa.executiveBrief.take(110),
                         deepLinkAction = MainActivity.ACTION_OPEN_INSIGHTS
                     )
                 )

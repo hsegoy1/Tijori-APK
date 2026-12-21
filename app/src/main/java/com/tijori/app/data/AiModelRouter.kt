@@ -1,23 +1,46 @@
 package com.tijori.app.data
 
 import java.net.URLEncoder
+import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
+
+data class KeyModelCandidate(
+    val provider: String,   // "gemini" | "openrouter"
+    val model: String,
+    val keyIndex: Int,      // 0..3 for Google keys, -1 for OpenRouter
+    val apiKey: String
+)
 
 /**
- * Pure Kotlin model routing, endpoint selection, and fallback trace formatting.
- * Kept free of android.* imports so JVM unit tests verify routing deterministically.
+ * Pure-Kotlin model routing & least-used load balancer (zero android.* imports).
+ *
+ * - Zero artificial app-side caps! Uses Google's full Free Tier across up to 4 Google AI Studio keys.
+ * - Tracks daily call counts per (keyIndex, model) so requests spread evenly across whichever key+model
+ *   is least used today, and applies only a brief cooldown when a server returns HTTP 429/503.
+ * - Heavy Analysis & Statement/SMS Tally strictly use:
+ *     1) gemini-helium (HIGH thinking)
+ *     2) gemini-4-hydrogen (HIGH thinking)
+ *     3) nvidia/nemotron-3-ultra-550b-a55b:free (OpenRouter)
+ *   Never silently downgrades financial audits to flash-lite!
  */
 object AiModelRouter {
-    const val PRIMARY_ANALYST_MODEL = "gemini-4-hydrogen"
+    const val PRIMARY_ANALYST_MODEL = "gemini-helium"
 
-    // Reserved strictly for deep Daily / Weekly / Monthly financial analysis
-    val DEEP_ANALYSIS_CHAIN: List<Pair<String, String>> = listOf(
-        "gemini" to "gemini-4-hydrogen",
-        "gemini" to "gemini-3.8-flash",
-        "openrouter" to "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "openrouter" to "google/gemma-4-31b-it:free"
+    val HEAVY_GEMINI_MODELS: List<String> = listOf(
+        "gemini-helium",
+        "gemini-4-hydrogen"
     )
 
-    // Fast high-quota models for receipt OCR & kitchen vision (preserves Hydrogen for analysis)
+    val HEAVY_OPENROUTER_MODELS: List<String> = listOf(
+        "nvidia/nemotron-3-ultra-550b-a55b:free"
+    )
+
+    val DEEP_ANALYSIS_CHAIN: List<Pair<String, String>> = listOf(
+        "gemini" to "gemini-helium",
+        "gemini" to "gemini-4-hydrogen",
+        "openrouter" to "nvidia/nemotron-3-ultra-550b-a55b:free"
+    )
+
     val FAST_VISION_CHAIN: List<Pair<String, String>> = listOf(
         "gemini" to "gemini-3.5-flash-lite",
         "gemini" to "gemini-3.1-flash-lite",
@@ -25,24 +48,110 @@ object AiModelRouter {
         "openrouter" to "qwen/qwen2.5-vl-72b-instruct:free"
     )
 
-    // Fast high-quota models for quick AI spending logging & chat
     val FAST_ENTRY_CHAIN: List<Pair<String, String>> = listOf(
         "gemini" to "gemini-3.5-flash-lite",
         "gemini" to "gemini-3.1-flash-lite",
         "openrouter" to "google/gemma-4-31b-it:free"
     )
 
+    private val dailyUsageCounts = ConcurrentHashMap<String, Int>()
+    private val cooldownUntilMs = ConcurrentHashMap<String, Long>()
+
+    fun resetBalancerForTest() {
+        dailyUsageCounts.clear()
+        cooldownUntilMs.clear()
+    }
+
+    private fun usageBucketKey(keyIndex: Int, model: String, dayIso: String): String = "$dayIso|$keyIndex|$model"
+    private fun cooldownBucketKey(keyIndex: Int, model: String): String = "$keyIndex|$model"
+
+    fun recordCallSuccess(keyIndex: Int, model: String, dayIso: String = LocalDate.now().toString()) {
+        val k = usageBucketKey(keyIndex, model, dayIso)
+        dailyUsageCounts[k] = (dailyUsageCounts[k] ?: 0) + 1
+    }
+
+    fun recordServerRateLimit(
+        keyIndex: Int,
+        model: String,
+        httpCode: Int,
+        nowMs: Long = System.currentTimeMillis(),
+        dayIso: String = LocalDate.now().toString()
+    ) {
+        val cooldownDurationMs = when (httpCode) {
+            429 -> 15L * 60_000L
+            503 -> 3L * 60_000L
+            else -> 60_000L
+        }
+        cooldownUntilMs[cooldownBucketKey(keyIndex, model)] = nowMs + cooldownDurationMs
+        val uk = usageBucketKey(keyIndex, model, dayIso)
+        dailyUsageCounts[uk] = (dailyUsageCounts[uk] ?: 0) + 1
+    }
+
+    fun buildHeavyPlan(
+        geminiKeys: List<String>,
+        openRouterKey: String,
+        nowMs: Long = System.currentTimeMillis(),
+        dayIso: String = LocalDate.now().toString()
+    ): List<KeyModelCandidate> {
+        val cleanKeys = geminiKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val googleCandidates = mutableListOf<KeyModelCandidate>()
+        for ((kIdx, key) in cleanKeys.withIndex()) {
+            for (model in HEAVY_GEMINI_MODELS) {
+                googleCandidates.add(KeyModelCandidate("gemini", model, kIdx, key))
+            }
+        }
+
+        val orderedGoogle = googleCandidates.sortedWith(
+            compareBy<KeyModelCandidate>(
+                { c ->
+                    val cd = cooldownUntilMs[cooldownBucketKey(c.keyIndex, c.model)] ?: 0L
+                    if (cd > nowMs) 1 else 0
+                },
+                { c -> dailyUsageCounts[usageBucketKey(c.keyIndex, c.model, dayIso)] ?: 0 },
+                { c -> if (c.model == "gemini-helium") 0 else 1 },
+                { c -> c.keyIndex }
+            )
+        )
+
+        val out = mutableListOf<KeyModelCandidate>()
+        out.addAll(orderedGoogle)
+        if (openRouterKey.isNotBlank()) {
+            for (m in HEAVY_OPENROUTER_MODELS) {
+                out.add(KeyModelCandidate("openrouter", m, -1, openRouterKey.trim()))
+            }
+        }
+        return out
+    }
+
+    fun orderKeysLeastUsed(
+        geminiKeys: List<String>,
+        model: String,
+        nowMs: Long = System.currentTimeMillis(),
+        dayIso: String = LocalDate.now().toString()
+    ): List<Pair<Int, String>> {
+        val clean = geminiKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        return clean.mapIndexed { idx, key -> idx to key }.sortedWith(
+            compareBy<Pair<Int, String>>(
+                { (idx, _) ->
+                    val cd = cooldownUntilMs[cooldownBucketKey(idx, model)] ?: 0L
+                    if (cd > nowMs) 1 else 0
+                },
+                { (idx, _) -> dailyUsageCounts[usageBucketKey(idx, model, dayIso)] ?: 0 },
+                { (idx, _) -> idx }
+            )
+        )
+    }
+
+    fun supportsThinkingConfig(model: String): Boolean {
+        val m = model.trim().lowercase()
+        return m.startsWith("gemini-4") || m.startsWith("gemini-helium")
+    }
+
     fun isDeprecatedGeminiModel(model: String): Boolean {
         val m = model.trim().lowercase()
         return m.startsWith("gemini-2.5") || m.startsWith("gemini-2.0") || m.startsWith("gemini-1.5")
     }
 
-    /**
-     * Resolves ordered generateContent endpoints for a Gemini API key.
-     * - Standard AIza... keys bind only to generativelanguage.googleapis.com.
-     * - AQ.... Auth Keys can bind to Gemini Developer API (AI Studio) OR Agent Platform Express;
-     *   try Gemini Developer API first and only fall over to aiplatform.googleapis.com on 401/403 gateway mismatch.
-     */
     fun endpointsForGeminiKey(apiKey: String, model: String): List<String> {
         val enc = URLEncoder.encode(model, "UTF-8")
         val devApi = "https://generativelanguage.googleapis.com/v1beta/models/$enc:generateContent"
@@ -61,24 +170,20 @@ object AiModelRouter {
         return httpCode == 400 && !thinkingLevel.isNullOrBlank()
     }
 
-    /**
-     * Preserves primary model failure trace even when a fallback model succeeds,
-     * so debug diagnostics always show why gemini-4-hydrogen was skipped.
-     */
     fun formatDiagnostic(
         usedModel: String,
         primaryModel: String,
         thinkLevel: String?,
-        failedTraces: List<String>
+        failedTraces: List<String>,
+        keySlot: Int = -1
     ): String {
         val cleanUsed = usedModel.substringAfterLast("/").removeSuffix(":free")
+        val slotTag = if (keySlot >= 0) " [Key #${keySlot + 1}]" else ""
         val thinkSuffix = if (!thinkLevel.isNullOrBlank()) " ($thinkLevel)" else ""
-        return if (failedTraces.isEmpty() && cleanUsed == primaryModel) {
-            "$cleanUsed$thinkSuffix · OK"
-        } else if (failedTraces.isEmpty()) {
-            "$cleanUsed · OK"
+        return if (failedTraces.isEmpty()) {
+            "$cleanUsed$thinkSuffix$slotTag · OK"
         } else {
-            "$cleanUsed (fallback) · skipped: ${failedTraces.joinToString(" | ")}".take(320)
+            "$cleanUsed$slotTag (fallback) · skipped: ${failedTraces.joinToString(" | ")}".take(320)
         }
     }
 }

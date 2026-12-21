@@ -151,7 +151,8 @@ class Stage1CorrectnessTest {
 
     @Test
     fun modelRoutingUsesHydrogenFirstNoDeprecatedGemini25AndPreservesFallbackTrace() {
-        assertEquals("gemini-4-hydrogen", AiModelRouter.DEEP_ANALYSIS_CHAIN.first().second)
+        assertEquals("gemini-helium", AiModelRouter.DEEP_ANALYSIS_CHAIN.first().second)
+        assertEquals("gemini-4-hydrogen", AiModelRouter.DEEP_ANALYSIS_CHAIN[1].second)
         val allGeminiModels = (AiModelRouter.DEEP_ANALYSIS_CHAIN + AiModelRouter.FAST_VISION_CHAIN + AiModelRouter.FAST_ENTRY_CHAIN)
             .filter { it.first == "gemini" }
             .map { it.second }

@@ -25,8 +25,8 @@ class AutoInsightWorker(
     override suspend fun getForegroundInfo(): ForegroundInfo {
         val notif = NotificationCompat.Builder(applicationContext, TijoriApp.CHANNEL_INSIGHTS)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Tijori Analyst")
-            .setContentText("Sorting pending notes and updating insights…")
+            .setContentTitle("Tijori CA & Tally")
+            .setContentText("Checking bank SMS, saved statements & CA insights…")
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .build()
@@ -37,62 +37,78 @@ class AutoInsightWorker(
         val repo = TijoriRepository.get(applicationContext)
         return try {
             try { repo.syncWithFirestoreNow() } catch (ignored: Exception) {}
-            // 1. Run batched LLM classifier first so unknown descriptions are sorted before analysis
             try { repo.runPendingCategoryBatchNow() } catch (ignored: Exception) {}
-            // 2. Run scheduled Analyst v2 reports
+
+            val (unmatchedSms, smsDone) = try { repo.runAutonomousDailySmsAuditNow() } catch (ignored: Exception) { 0 to false }
+            if (unmatchedSms > 0 && smsDone) {
+                val top = repo.smsAlerts.value.firstOrNull { it.status == "UNMATCHED" }
+                val body = if (top != null) {
+                    "$unmatchedSms bank/card alert${if (unmatchedSms == 1) "" else "s"} need review — e.g. ${top.merchant} (Rs. ${top.amount.toInt()})."
+                } else {
+                    "$unmatchedSms bank/card SMS alert(s) need your review in Tally."
+                }
+                postNotification(NOTIF_ID_SMS, "Tijori SMS Tally · $unmatchedSms to review", body, MainActivity.ACTION_OPEN_TALLY)
+            }
+
+            val hadPendingBatch = repo.loadSavedStatementBatchLocal()?.aiStatus == "PENDING_AI"
+            val batchDone = try { repo.runPendingStatementBatchAuditNow() } catch (ignored: Exception) { false }
+            if (hadPendingBatch && batchDone) {
+                val props = repo.loadSavedStatementBatchLocal()?.aiProposals.orEmpty()
+                postNotification(
+                    NOTIF_ID_STATEMENT,
+                    "Weekly Statement Audit Ready",
+                    if (props.isEmpty()) "Your weekly statements reconciled cleanly — tap to review." else "AI found ${props.size} item(s) to check in your weekly statement tally.",
+                    MainActivity.ACTION_OPEN_TALLY
+                )
+            }
+
             val ranPeriods = repo.runScheduledInsightsIfDue()
-            // 3. Keep 4-day rolling Kitchen meal plan topped up if mapped and <= 1 day remains
+            if (ranPeriods.isNotEmpty()) {
+                val p = ranPeriods.first()
+                val report = repo.caReports.value[p]
+                if (report != null && report.headline.isNotBlank()) {
+                    postNotification(NOTIF_ID_DONE, "${p.replaceFirstChar { it.uppercase() }} CA Brief", report.headline, MainActivity.ACTION_OPEN_INSIGHTS)
+                }
+            }
+
             try { repo.refreshKitchenPlanIfLowBackup() } catch (ignored: Exception) {}
 
-            if (ranPeriods.isNotEmpty()) {
-                val primaryPeriod = ranPeriods.first()
-                val doc = repo.analystV2Docs.value[primaryPeriod]
-                if (doc != null && doc.headline.isNotBlank() && doc.headline != "Quiet day") {
-                    val bundle = repo.buildFactsForPeriod(primaryPeriod)
-                    val headline = com.tijori.app.data.FactsEngine.renderPlaceholders(doc.headline, bundle)
-                    postInsightReadyNotification(primaryPeriod, headline)
-                }
+            if (repo.hasAnyPendingOffPeakAiWork()) {
+                InsightScheduler.scheduleNextOffPeakRetry(applicationContext)
             }
             Result.success()
         } catch (ignored: Exception) {
+            InsightScheduler.scheduleNextOffPeakRetry(applicationContext)
             if (runAttemptCount < 2) Result.retry() else Result.success()
         }
     }
 
-    private fun postInsightReadyNotification(period: String, headline: String) {
+    private fun postNotification(id: Int, title: String, body: String, deepLinkAction: String) {
         if (Build.VERSION.SDK_INT >= 33) {
-            val granted = ContextCompat.checkSelfPermission(
-                applicationContext,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
+            val granted = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
             if (!granted) return
         }
         val intent = Intent(applicationContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(MainActivity.EXTRA_ACTION, MainActivity.ACTION_OPEN_INSIGHTS)
+            putExtra(MainActivity.EXTRA_ACTION, deepLinkAction)
         }
-        val pi = PendingIntent.getActivity(
-            applicationContext,
-            NOTIF_ID_DONE,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val titleLabel = period.replaceFirstChar { it.uppercase() }
+        val pi = PendingIntent.getActivity(applicationContext, id, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notif = NotificationCompat.Builder(applicationContext, TijoriApp.CHANNEL_INSIGHTS)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("$titleLabel check-in")
-            .setContentText(headline)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
-        try {
-            NotificationManagerCompat.from(applicationContext).notify(NOTIF_ID_DONE, notif)
-        } catch (ignored: SecurityException) {}
+        try { NotificationManagerCompat.from(applicationContext).notify(id, notif) } catch (ignored: SecurityException) {}
     }
 
     companion object {
         private const val NOTIF_ID_RUNNING = 7901
         private const val NOTIF_ID_DONE = 7902
+        private const val NOTIF_ID_SMS = 7903
+        private const val NOTIF_ID_STATEMENT = 7904
     }
 }

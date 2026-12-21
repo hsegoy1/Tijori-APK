@@ -8,8 +8,8 @@ import java.util.Locale
 
 object KitchenAiClient {
     private val DEEP_CHEF_CHAIN = listOf(
+        "gemini" to "gemini-helium",
         "gemini" to "gemini-4-hydrogen",
-        "gemini" to "gemini-3.8-flash",
         "openrouter" to "nvidia/nemotron-3-ultra-550b-a55b:free",
         "openrouter" to "google/gemma-4-31b-it:free"
     )
@@ -215,7 +215,7 @@ object KitchenAiClient {
         val trace = mutableListOf<String>()
         for ((provider, model) in DEEP_CHEF_CHAIN) {
             try {
-                val thinkLvl = if (provider == "gemini" && model.startsWith("gemini-4")) "HIGH" else null
+                val thinkLvl = if (provider == "gemini" && AiModelRouter.supportsThinkingConfig(model)) "HIGH" else null
                 val maxTok = if (provider == "gemini") 65536 else 8192
                 val (raw, diag) = AiClient.callKitchenModel(
                     provider = provider,

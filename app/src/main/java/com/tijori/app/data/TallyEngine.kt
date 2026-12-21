@@ -34,6 +34,16 @@ data class AiDetectiveProposal(
     val suggestedAmount: Double? = null
 )
 
+data class SavedStatementBatch(
+    val statements: List<ParsedStatement> = emptyList(),
+    val days: Int = 7,
+    val partialMode: Boolean = false,
+    val savedAt: String = "",
+    val aiStatus: String = "PENDING_AI", // PENDING_AI | DONE | NONE
+    val aiModelUsed: String = "",
+    val aiProposals: List<AiDetectiveProposal> = emptyList()
+)
+
 data class TallySessionResult(
     val windowStart: String,
     val windowEnd: String,

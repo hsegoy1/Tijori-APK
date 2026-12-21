@@ -287,6 +287,8 @@ object FactsEngine {
                     "kept" to round2(correctness.periodIncome - correctness.periodSpend),
                     "everydaySpend" to everydaySpend,
                     "oneOffSpend" to oneOffSpend,
+                    "fixedSpend" to round2(periodExp.filter { CategoryEngine.isRentEntry(it) || it.categoryId in setOf("home_bills.rent", "home_bills.utilities", "home_bills.internet_mobile", "home_bills.household") || it.category == "Housing & Utilities" }.sumOf { it.amount }),
+                    "discretionarySpend" to round2(periodExp.filter { it.id !in oneOffIds && !CategoryEngine.isRentEntry(it) && it.categoryId !in setOf("home_bills.rent", "home_bills.utilities", "home_bills.internet_mobile", "home_bills.household") && it.category != "Housing & Utilities" }.sumOf { it.amount }),
                     "baselineAmount" to correctness.baseline.comparableBaseline,
                     "deltaPct" to correctness.baseline.deltaPct,
                     "baselineValid" to correctness.baseline.baselineValid
@@ -347,7 +349,8 @@ object FactsEngine {
                 !it.subcategory.equals("Rent", ignoreCase = true)
         }
         val wf = WeekFields.ISO
-        val weekStartMon = today.with(DayOfWeek.MONDAY)
+        val trailing7Dates = (6L downTo 0L).map { today.minusDays(it) }
+        val trailing7Labels = trailing7Dates.map { it.dayOfWeek.name.first().toString() }
         val habitCandidates = habitPool.groupBy { normalizeKey(it.note) }
             .values
             .mapNotNull { group ->
@@ -362,8 +365,9 @@ object FactsEngine {
                 val total = round2(group.sumOf { it.amount })
                 val avg = round2(total / group.size.toDouble())
                 val monthlyEst = round2(total * (30.0 / habitWindowDays.toDouble()))
+                val annualizedEst = round2(monthlyEst * 12.0)
                 val dotDates = group.map { it.date }.toSet()
-                val weekDots = (0L..6L).map { offset -> weekStartMon.plusDays(offset).toString() in dotDates }
+                val weekDots = trailing7Dates.map { it.toString() in dotDates }
                 val label = group.first().note.trim().replaceFirstChar { it.uppercase() }
                 Triple(label, total, InsightFact(
                     id = "habit_${slugify(label)}",
@@ -376,7 +380,9 @@ object FactsEngine {
                         "totalSpend" to total,
                         "avgAmount" to avg,
                         "monthlyRunRate" to monthlyEst,
-                        "weekDots" to weekDots
+                        "annualizedRunRate" to annualizedEst,
+                        "weekDots" to weekDots,
+                        "weekDotLabels" to trailing7Labels
                     ),
                     evidence = group.map { it.id },
                     confidence = if (historyDays >= 42L) FactConfidence.HIGH else FactConfidence.MEDIUM
@@ -452,9 +458,10 @@ object FactsEngine {
         // Filter out user-dismissed facts/kinds cleanly before LLM sees them
         val visibleFacts = facts.filter { it.id !in dismissedFactIds && it.kind !in dismissedKinds }
 
-        val hasActionableObligation = visibleFacts.any {
+        val hasUnpaidDues = correctness.unpaidRent > 0.5 || correctness.cardOutstanding > 0.5 || correctness.owedToUser > 0.5
+        val hasActionableObligation = hasUnpaidDues || visibleFacts.any {
             it.kind == FactKind.OBLIGATION || it.kind == FactKind.MISSING_BILL ||
-                (it.kind == FactKind.RECEIVABLE && ((it.values["daysOverdue"] as? Int) ?: 0) >= 14)
+                (it.kind == FactKind.RECEIVABLE && ((it.values["daysOverdue"] as? Number)?.toInt() ?: 0) >= 14)
         }
         val isQuietDay = periodType == "daily" && correctness.periodSpend <= 0.0 && !hasActionableObligation
 

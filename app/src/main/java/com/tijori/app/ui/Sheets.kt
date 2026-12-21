@@ -1579,7 +1579,11 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
     var hasPin by remember { mutableStateOf(sec.hasPin()) }
     var newPinTxt by remember { mutableStateOf("") }
 
-    var geminiKeysTxt by remember { mutableStateOf(vm.repo.getUserGeminiKeysRaw()) }
+    val initSlots = remember { vm.repo.getGoogleKeySlots() }
+    var key1 by remember { mutableStateOf(initSlots.getOrElse(0) { "" }) }
+    var key2 by remember { mutableStateOf(initSlots.getOrElse(1) { "" }) }
+    var key3 by remember { mutableStateOf(initSlots.getOrElse(2) { "" }) }
+    var key4 by remember { mutableStateOf(initSlots.getOrElse(3) { "" }) }
     var openRouterKeyTxt by remember { mutableStateOf(vm.repo.getUserOpenRouterKey()) }
     val isRegen by vm.isRegeneratingInsight.collectAsState()
     val lastAuto = remember { vm.repo.getLastAutoInsightTimestamp() }
@@ -1726,7 +1730,7 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                                     color = TijoriColors.TextBright
                                 )
                                 Text(
-                                    text = if (isUnrestricted) "8:45 PM alarm runs silently even when Tijori is closed" else "Tap to stop Samsung One UI from sleeping nightly AI",
+                                    text = if (isUnrestricted) "8:30 PM daily SMS/CA + Saturday 7:30 PM tally reminder + off-peak retries active" else "Tap to stop Samsung One UI from sleeping nightly AI & off-peak retries",
                                     fontSize = 11.sp,
                                     color = TijoriColors.TextDim
                                 )
@@ -1748,16 +1752,47 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                         )
                     }
                     Text(
-                        "Add extra Google AI Studio keys from separate projects (1 per line) to auto-rotate past 429 rate limits:",
+                        "4-Key Google AI Studio Vault (saved in Firebase). Zero app caps — balances calls across whichever key & flagship model (Helium / Hydrogen) is least used today:",
                         fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
                         color = TijoriColors.TextDim
                     )
                     OutlinedTextField(
-                        value = geminiKeysTxt,
-                        onValueChange = { geminiKeysTxt = it },
-                        placeholder = { Text("AIzaSy... (one key per line)", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
-                        minLines = 2,
-                        maxLines = 4,
+                        value = key1,
+                        onValueChange = { key1 = it },
+                        label = { Text("Google AI Studio Key 1", fontSize = 11.sp) },
+                        placeholder = { Text("AIzaSy...", color = TijoriColors.TextDim, fontSize = 12.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = key2,
+                        onValueChange = { key2 = it },
+                        label = { Text("Google AI Studio Key 2", fontSize = 11.sp) },
+                        placeholder = { Text("AIzaSy... (2nd project/account)", color = TijoriColors.TextDim, fontSize = 12.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = key3,
+                        onValueChange = { key3 = it },
+                        label = { Text("Google AI Studio Key 3", fontSize = 11.sp) },
+                        placeholder = { Text("AIzaSy... (3rd project/account)", color = TijoriColors.TextDim, fontSize = 12.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = key4,
+                        onValueChange = { key4 = it },
+                        label = { Text("Google AI Studio Key 4", fontSize = 11.sp) },
+                        placeholder = { Text("AIzaSy... (4th project/account)", color = TijoriColors.TextDim, fontSize = 12.sp) },
+                        singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         colors = tijoriInputColors(),
                         modifier = Modifier.fillMaxWidth()
@@ -1765,7 +1800,8 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                     OutlinedTextField(
                         value = openRouterKeyTxt,
                         onValueChange = { openRouterKeyTxt = it },
-                        placeholder = { Text("Optional OpenRouter fallback key (sk-or-...)", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
+                        label = { Text("OpenRouter Key (Nemotron Ultra fallback)", fontSize = 11.sp) },
+                        placeholder = { Text("sk-or-...", color = TijoriColors.TextDim, fontSize = 12.sp) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         colors = tijoriInputColors(),
@@ -1773,20 +1809,20 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Button(
-                            onClick = { vm.saveApiKeys(geminiKeysTxt, openRouterKeyTxt) },
+                            onClick = { vm.saveFourKeyVault(listOf(key1, key2, key3, key4), openRouterKeyTxt) },
                             shape = RoundedCornerShape(999.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
-                            modifier = Modifier.weight(1f).height(44.dp)
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
+                            modifier = Modifier.weight(1.15f).height(44.dp)
                         ) {
-                            Text("Save AI keys", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Save to Firebase", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
                             onClick = { vm.runAutoInsightCheckNow() },
                             enabled = !isRegen,
                             shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.weight(1f).height(44.dp)
+                            modifier = Modifier.weight(0.85f).height(44.dp)
                         ) {
-                            Text(if (isRegen) "Running…" else "Run due AI", fontSize = 12.5.sp, color = TijoriColors.Text)
+                            Text(if (isRegen) "Running…" else "Run CA AI", fontSize = 12.sp, color = TijoriColors.Text)
                         }
                     }
                     if (lastAuto.isNotBlank()) {

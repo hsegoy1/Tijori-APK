@@ -44,6 +44,8 @@ fun TallyScreen(
     val partialMode by vm.tallyPartialMode.collectAsState()
     val isRunningAi by vm.isRunningTallyAi.collectAsState()
     val smsAlerts by vm.smsAlerts.collectAsState()
+    val smsAiProposals by vm.smsAiProposals.collectAsState()
+    val savedBatch by vm.savedStatementBatch.collectAsState()
     val hidden by vm.privacyHidden.collectAsState()
 
     var subTab by remember { mutableStateOf(0) } // 0 = Weekly Statement, 1 = SMS Radar
@@ -99,7 +101,7 @@ fun TallyScreen(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Drop Bank PDFs & Wallet Excels", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
-                            Text("Select NMB PDF, Laxmi Sunrise PDF, eSewa .xlsx, Khalti .xlsx together", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                            Text("Saturday 7:30 PM reminder · Saved locally so Helium / Hydrogen / Nemotron audits overnight for Sunday review", fontSize = 11.5.sp, color = TijoriColors.TextDim)
                         }
                         if (uploaded.isNotEmpty()) {
                             TextButton(onClick = { vm.clearUploadedStatements() }) {
@@ -148,6 +150,15 @@ fun TallyScreen(
                         Switch(checked = partialMode, onCheckedChange = { vm.setTallyPartialMode(it) })
                     }
 
+                    savedBatch?.let { b ->
+                        val statusTxt = when (b.aiStatus) {
+                            "DONE" -> "Saved locally · Audited by ${b.aiModelUsed.ifBlank { "Heavy AI" }} ✓"
+                            "PENDING_AI" -> "Saved locally · Queued for off-peak Helium / Hydrogen / Nemotron audit"
+                            else -> "Saved locally"
+                        }
+                        val statusCol = if (b.aiStatus == "DONE") TijoriColors.Free else TijoriColors.Committed
+                        Text(statusTxt, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = statusCol)
+                    }
                     if (uploaded.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             uploaded.forEach { st ->
@@ -200,7 +211,7 @@ fun TallyScreen(
                                 if (isRunningAi) CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = TijoriColors.Free)
                                 else Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = TijoriColors.Free, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text(if (isRunningAi) "AI Detective checking leftovers…" else "Run AI Detective on leftovers", fontSize = 12.5.sp, color = TijoriColors.Ink)
+                                Text(if (isRunningAi) "Helium / Hydrogen auditing…" else "Run Heavy AI Audit Now", fontSize = 12.5.sp, color = TijoriColors.Ink)
                             }
                         }
                     }
@@ -371,19 +382,19 @@ fun TallyScreen(
                     } else {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                onClick = { vm.scanSmsInbox(7) },
+                                onClick = { vm.runDailySmsAuditNow() },
                                 shape = RoundedCornerShape(999.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1.2f)
                             ) {
-                                Text("Scan last 7d", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Auto Scan + AI Check", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             OutlinedButton(
                                 onClick = { vm.scanSmsInbox(30) },
                                 shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(0.8f)
                             ) {
-                                Text("Scan 30d", fontSize = 12.5.sp, color = TijoriColors.Ink)
+                                Text("Scan 30d", fontSize = 12.sp, color = TijoriColors.Ink)
                             }
                         }
                     }
@@ -405,6 +416,24 @@ fun TallyScreen(
                             modifier = Modifier.height(52.dp)
                         ) {
                             Text("Save", fontSize = 12.5.sp)
+                        }
+                    }
+                }
+            }
+
+            if (smsAiProposals.isNotEmpty()) {
+                Text("AI SMS Audit Findings (${smsAiProposals.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Free)
+                smsAiProposals.forEachIndexed { idx, p ->
+                    Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+                        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(p.kind.replace("_", " "), fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Free)
+                                Text(p.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
+                                if (p.detail.isNotBlank()) Text(p.detail, fontSize = 12.sp, color = TijoriColors.TextDim)
+                            }
+                            IconButton(onClick = { vm.dismissSmsAiProposal(idx) }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                            }
                         }
                     }
                 }
