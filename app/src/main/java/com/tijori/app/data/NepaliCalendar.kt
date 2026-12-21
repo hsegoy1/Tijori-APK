@@ -37,10 +37,13 @@ object NepaliCalendar {
         val year = date.year
         val month0 = date.monthValue - 1
         val day = date.dayOfMonth
-        val nepaliYear = year + 57
+        var nepaliYear = year + 57
         val dayOfYear = month0 * 30.4 + day
         var nepaliDayOfYear = dayOfYear - 104.0
-        if (nepaliDayOfYear < 0) nepaliDayOfYear += 365.0
+        if (nepaliDayOfYear < 0) {
+            nepaliDayOfYear += 365.0
+            nepaliYear -= 1
+        }
         var nepaliMonth = 0
         var remaining = nepaliDayOfYear
         for (i in 0 until 12) {
@@ -105,6 +108,11 @@ object NepaliCalendar {
         var total = 0.0
         for (e in entries) {
             if (e.type != "expense") continue
+            val alloc = e.rentAllocation
+            if (!alloc.isNullOrEmpty()) {
+                total += alloc.filter { it.a == a }.sumOf { it.put }
+                continue
+            }
             val n = e.note
             if (n.contains("rent", ignoreCase = true) && n.contains(target)) {
                 total += e.amount
