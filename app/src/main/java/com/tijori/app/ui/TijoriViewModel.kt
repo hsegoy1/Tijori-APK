@@ -23,6 +23,10 @@ import com.tijori.app.data.PantryDeductionProposal
 import com.tijori.app.data.PantryItem
 import com.tijori.app.data.ScannedPantryItem
 import com.tijori.app.data.WeightEntry
+import com.tijori.app.data.CategoryEngine
+import com.tijori.app.data.OfflineClassification
+import com.tijori.app.data.PhraseRule
+import com.tijori.app.data.ResortPreviewItem
 import com.tijori.app.data.todayIso
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +47,17 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val insights: StateFlow<Map<String, AiInsightDoc>> = repo.insights
     val isSyncing: StateFlow<Boolean> = repo.isSyncing
     val kitchen: StateFlow<KitchenStateBlob> = repo.kitchen
+    val phraseRules: StateFlow<Map<String, PhraseRule>> = repo.phraseRules
+
+    // Triple(newCategoryId, similarEntryIds, displayLabel)
+    private val _similarBulkPrompt = MutableStateFlow<Triple<String, List<String>, String>?>(null)
+    val similarBulkPrompt: StateFlow<Triple<String, List<String>, String>?> = _similarBulkPrompt.asStateFlow()
+
+    private val _resortPreview = MutableStateFlow<List<ResortPreviewItem>?>(null)
+    val resortPreview: StateFlow<List<ResortPreviewItem>?> = _resortPreview.asStateFlow()
+
+    private val _canUndoResort = MutableStateFlow(repo.hasResortUndo())
+    val canUndoResort: StateFlow<Boolean> = _canUndoResort.asStateFlow()
 
     private val _activeSpace = MutableStateFlow(if (repo.getActiveSpace() == "KITCHEN") AppSpace.Kitchen else AppSpace.Finance)
     val activeSpace: StateFlow<AppSpace> = _activeSpace.asStateFlow()
@@ -719,12 +734,69 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
                 type = "expense",
                 amount = 0.0,
                 account = "Bank",
-                category = "Groceries",
-                subcategory = "Vegetables & Fruits",
+                category = "Home food",
+                subcategory = "Vegetables and fruit",
                 date = todayIso(),
                 note = "Kitchen grocery restock"
             )
         )
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════
+    // STAGE 3: OFFLINE CATEGORIZATION, CORRECTION CHIP & RE-SORT
+    // ═══════════════════════════════════════════════════════════════
+
+    fun previewOfflineCategory(description: String): OfflineClassification =
+        repo.previewOfflineClassification(description)
+
+    fun correctEntryCategory(entryId: String, newCategoryId: String) {
+        val similar = repo.correctEntryCategory(entryId, newCategoryId)
+        val def = CategoryEngine.defById(newCategoryId)
+        if (similar.isNotEmpty()) {
+            _similarBulkPrompt.value = Triple(def.id, similar.map { it.id }, def.shortLabel)
+        } else {
+            showMessage("Saved as ${def.shortLabel}")
+        }
+    }
+
+    fun confirmEntryCategory(entryId: String) {
+        repo.confirmEntryCategory(entryId)
+        showMessage("Category confirmed")
+    }
+
+    fun applySimilarBulkCorrection() {
+        val prompt = _similarBulkPrompt.value ?: return
+        _similarBulkPrompt.value = null
+        val n = repo.applyCategoryToSimilarEntries(prompt.second, prompt.first)
+        if (n > 0) showMessage("Applied ${prompt.third} to $n similar past ${if (n == 1) "entry" else "entries"}")
+    }
+
+    fun dismissSimilarBulkPrompt() { _similarBulkPrompt.value = null }
+
+    fun openResortHistoryPreview() {
+        val items = repo.previewHistoryResort()
+        if (items.isEmpty()) {
+            showMessage("History is already up to date")
+        } else {
+            _resortPreview.value = items
+        }
+    }
+
+    fun closeResortHistoryPreview() { _resortPreview.value = null }
+
+    fun applyResortHistory() {
+        val items = _resortPreview.value ?: return
+        _resortPreview.value = null
+        val n = repo.applyHistoryResort(items)
+        _canUndoResort.value = repo.hasResortUndo()
+        if (n > 0) showMessage("Re-sorted $n past ${if (n == 1) "entry" else "entries"} (Undo available)")
+    }
+
+    fun undoResortHistory() {
+        val n = repo.undoLastHistoryResort()
+        _canUndoResort.value = repo.hasResortUndo()
+        if (n > 0) showMessage("Undid re-sort for $n ${if (n == 1) "entry" else "entries"}")
     }
 
 }

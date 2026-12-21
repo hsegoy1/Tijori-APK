@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import java.io.File
 
 data class SyncOp(
     val opId: Long,
@@ -15,10 +16,16 @@ data class SyncOp(
     val createdAt: Long
 )
 
-class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", null, 1) {
+class LocalDb(context: Context) : SQLiteOpenHelper(
+    context.also { backupIfMigrationPending(it) },
+    DB_NAME,
+    null,
+    DB_VERSION
+) {
     private val gson = Gson()
     private val rentAllocType = object : TypeToken<List<RentAllocationItem>>() {}.type
     private val receiptItemsType = object : TypeToken<List<QueuedReceiptItem>>() {}.type
+    private val strListType = object : TypeToken<List<String>>() {}.type
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
@@ -36,7 +43,32 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", n
                 split_group_id TEXT,
                 note TEXT NOT NULL,
                 rent_alloc_json TEXT,
-                sync_status TEXT NOT NULL DEFAULT 'SYNCED'
+                sync_status TEXT NOT NULL DEFAULT 'SYNCED',
+                category_id TEXT,
+                cat_source TEXT,
+                cat_sure INTEGER NOT NULL DEFAULT 1,
+                tags TEXT,
+                legacy_category TEXT,
+                taxonomy_ver INTEGER NOT NULL DEFAULT 2,
+                is_mixed INTEGER NOT NULL DEFAULT 0
+            )
+        """.trimIndent())
+
+        db.execSQL("""
+            CREATE TABLE phrase_rule (
+                phrase_key TEXT PRIMARY KEY,
+                category_id TEXT NOT NULL,
+                tags TEXT,
+                source TEXT NOT NULL,
+                hits INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            )
+        """.trimIndent())
+
+        db.execSQL("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts4(
+                entry_id,
+                norm_phrase
             )
         """.trimIndent())
 
@@ -75,13 +107,132 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", n
         """.trimIndent())
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            migrateV1ToV2(db)
+        }
+    }
+
+    private fun migrateV1ToV2(db: SQLiteDatabase) {
+        val existingCols = mutableSetOf<String>()
+        db.rawQuery("PRAGMA table_info(entries)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0) existingCols.add(c.getString(nameIdx))
+            }
+        }
+        fun addColIfMissing(name: String, ddl: String) {
+            if (name !in existingCols) {
+                db.execSQL("ALTER TABLE entries ADD COLUMN $name $ddl")
+            }
+        }
+        addColIfMissing("category_id", "TEXT")
+        addColIfMissing("cat_source", "TEXT")
+        addColIfMissing("cat_sure", "INTEGER NOT NULL DEFAULT 1")
+        addColIfMissing("tags", "TEXT")
+        addColIfMissing("legacy_category", "TEXT")
+        addColIfMissing("taxonomy_ver", "INTEGER NOT NULL DEFAULT 1")
+        addColIfMissing("is_mixed", "INTEGER NOT NULL DEFAULT 0")
+
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS phrase_rule (
+                phrase_key TEXT PRIMARY KEY,
+                category_id TEXT NOT NULL,
+                tags TEXT,
+                source TEXT NOT NULL,
+                hits INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            )
+        """.trimIndent())
+
+        db.execSQL("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts4(
+                entry_id,
+                norm_phrase
+            )
+        """.trimIndent())
+
+        // Backfill new categorization metadata WITHOUT ever touching amount, date, or note!
+        val toBackfill = mutableListOf<Triple<String, Pair<String, String>, String>>()
+        db.rawQuery("SELECT id, category, subcategory, note, category_id FROM entries", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0)
+                val cat = c.getString(1) ?: "Miscellaneous"
+                val sub = c.getString(2) ?: "Uncategorized"
+                val note = c.getString(3) ?: ""
+                val existingCid = c.getString(4)
+                if (existingCid.isNullOrBlank()) {
+                    toBackfill.add(Triple(id, cat to sub, note))
+                }
+            }
+        }
+        for ((id, catPair, note) in toBackfill) {
+            val mappedId = CategoryEngine.mapLegacyToCategoryId(catPair.first, catPair.second)
+            val cv = ContentValues().apply {
+                put("category_id", mappedId)
+                put("cat_source", CatSource.LEGACY.name)
+                put("cat_sure", 1)
+                put("legacy_category", "${catPair.first} / ${catPair.second}")
+                put("taxonomy_ver", CategoryEngine.TAXONOMY_VERSION)
+            }
+            db.update("entries", cv, "id = ?", arrayOf(id))
+
+            val normKey = CategoryEngine.normalizePhrase(note).key
+            if (normKey.isNotBlank()) {
+                val ftsCv = ContentValues().apply {
+                    put("entry_id", id)
+                    put("norm_phrase", normKey)
+                }
+                db.insert("entries_fts", null, ftsCv)
+            }
+        }
+    }
+
+    private fun parseTags(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return if (raw.trim().startsWith("[")) {
+            try { gson.fromJson(raw, strListType) ?: emptyList() } catch (ignored: Exception) { emptyList() }
+        } else {
+            raw.split(",").map { it.trim() }.filter { it.isNotBlank() }
+        }
+    }
+
+    private fun updateFtsIndex(db: SQLiteDatabase, entryId: String, note: String) {
+        try {
+            db.delete("entries_fts", "entry_id = ?", arrayOf(entryId))
+            val normKey = CategoryEngine.normalizePhrase(note).key
+            if (normKey.isNotBlank()) {
+                val cv = ContentValues().apply {
+                    put("entry_id", entryId)
+                    put("norm_phrase", normKey)
+                }
+                db.insert("entries_fts", null, cv)
+            }
+        } catch (ignored: Exception) {}
+    }
+
+    @Synchronized
+    fun searchFtsCandidateIds(tokens: Set<String>, limit: Int = 50): Set<String> {
+        val cleanTokens = tokens.map { it.replace(Regex("[^a-z0-9]"), "") }.filter { it.length >= 2 }.take(6)
+        if (cleanTokens.isEmpty()) return emptySet()
+        val matchExpr = cleanTokens.joinToString(" OR ") { "$it*" }
+        val out = LinkedHashSet<String>()
+        try {
+            readableDatabase.rawQuery(
+                "SELECT entry_id FROM entries_fts WHERE norm_phrase MATCH ? LIMIT ?",
+                arrayOf(matchExpr, limit.toString())
+            ).use { c ->
+                while (c.moveToNext()) out.add(c.getString(0))
+            }
+        } catch (ignored: Exception) {}
+        return out
+    }
 
     @Synchronized
     fun getAllEntries(): List<Entry> {
         val out = mutableListOf<Entry>()
         readableDatabase.rawQuery(
-            "SELECT id,date,type,amount,total_amount,category,subcategory,account,person,person_share,split_group_id,note,rent_alloc_json,sync_status FROM entries ORDER BY date DESC, CAST(id AS INTEGER) DESC",
+            "SELECT id,date,type,amount,total_amount,category,subcategory,account,person,person_share,split_group_id,note,rent_alloc_json,sync_status,category_id,cat_source,cat_sure,tags,legacy_category,taxonomy_ver,is_mixed FROM entries ORDER BY date DESC, CAST(id AS INTEGER) DESC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -104,7 +255,14 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", n
                         splitGroupId = if (c.isNull(10)) null else c.getString(10),
                         note = c.getString(11),
                         rentAllocation = ra,
-                        syncStatus = c.getString(13)
+                        syncStatus = c.getString(13),
+                        categoryId = if (c.isNull(14)) null else c.getString(14),
+                        catSource = if (c.isNull(15)) null else c.getString(15),
+                        catSure = if (c.isNull(16)) true else c.getInt(16) != 0,
+                        tags = parseTags(if (c.isNull(17)) null else c.getString(17)),
+                        legacyCategory = if (c.isNull(18)) null else c.getString(18),
+                        taxonomyVer = if (c.isNull(19)) 1 else c.getInt(19),
+                        isMixed = if (c.isNull(20)) false else c.getInt(20) != 0
                     )
                 )
             }
@@ -114,6 +272,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", n
 
     @Synchronized
     fun upsertEntry(e: Entry) {
+        val db = writableDatabase
         val cv = ContentValues().apply {
             put("id", e.id)
             put("date", e.date)
@@ -129,13 +288,23 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", n
             put("note", e.note)
             if (e.rentAllocation != null) put("rent_alloc_json", gson.toJson(e.rentAllocation)) else putNull("rent_alloc_json")
             put("sync_status", e.syncStatus)
+            if (e.categoryId != null) put("category_id", e.categoryId) else putNull("category_id")
+            if (e.catSource != null) put("cat_source", e.catSource) else putNull("cat_source")
+            put("cat_sure", if (e.catSure) 1 else 0)
+            put("tags", e.tags.joinToString(","))
+            if (e.legacyCategory != null) put("legacy_category", e.legacyCategory) else putNull("legacy_category")
+            put("taxonomy_ver", e.taxonomyVer)
+            put("is_mixed", if (e.isMixed) 1 else 0)
         }
-        writableDatabase.insertWithOnConflict("entries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        db.insertWithOnConflict("entries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        updateFtsIndex(db, e.id, e.note)
     }
 
     @Synchronized
     fun deleteEntryById(id: String) {
-        writableDatabase.delete("entries", "id = ?", arrayOf(id))
+        val db = writableDatabase
+        db.delete("entries", "id = ?", arrayOf(id))
+        try { db.delete("entries_fts", "entry_id = ?", arrayOf(id)) } catch (ignored: Exception) {}
     }
 
     @Synchronized
@@ -149,19 +318,110 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", n
         try {
             val remoteIds = remote.map { it.id }.toSet()
             val localRows = getAllEntries()
+            val localById = localRows.associateBy { it.id }
             for (loc in localRows) {
                 if (loc.id !in pendingIds && loc.id !in remoteIds) {
                     db.delete("entries", "id = ?", arrayOf(loc.id))
+                    try { db.delete("entries_fts", "entry_id = ?", arrayOf(loc.id)) } catch (ignored: Exception) {}
                 }
             }
             for (r in remote) {
                 if (r.id !in pendingIds) {
-                    upsertEntry(r.copy(syncStatus = "SYNCED"))
+                    val loc = localById[r.id]
+                    val merged = if (loc != null && CatSource.fromString(loc.catSource).rank > CatSource.fromString(r.catSource).rank) {
+                        r.copy(
+                            category = loc.category,
+                            subcategory = loc.subcategory,
+                            categoryId = loc.categoryId,
+                            catSource = loc.catSource,
+                            catSure = loc.catSure,
+                            tags = loc.tags,
+                            legacyCategory = loc.legacyCategory ?: r.legacyCategory,
+                            taxonomyVer = loc.taxonomyVer,
+                            isMixed = loc.isMixed,
+                            syncStatus = "SYNCED"
+                        )
+                    } else {
+                        val cid = r.categoryId ?: CategoryEngine.mapLegacyToCategoryId(r.category, r.subcategory)
+                        r.copy(
+                            categoryId = cid,
+                            catSource = r.catSource ?: CatSource.LEGACY.name,
+                            legacyCategory = r.legacyCategory ?: "${r.category} / ${r.subcategory}",
+                            syncStatus = "SYNCED"
+                        )
+                    }
+                    upsertEntry(merged)
                 }
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun getAllPhraseRules(): Map<String, PhraseRule> {
+        val out = LinkedHashMap<String, PhraseRule>()
+        readableDatabase.rawQuery(
+            "SELECT phrase_key, category_id, tags, source, hits, updated_at FROM phrase_rule",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val key = c.getString(0)
+                out[key] = PhraseRule(
+                    phraseKey = key,
+                    categoryId = c.getString(1),
+                    tags = parseTags(if (c.isNull(2)) null else c.getString(2)),
+                    source = c.getString(3),
+                    hits = c.getInt(4),
+                    updatedAt = c.getLong(5)
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun upsertPhraseRule(rule: PhraseRule) {
+        val existing = getAllPhraseRules()[rule.phraseKey]
+        // Precedence guard: an LLM rule NEVER overwrites a USER_RULE!
+        if (existing != null &&
+            CatSource.fromString(existing.source) == CatSource.USER_RULE &&
+            CatSource.fromString(rule.source) != CatSource.USER_RULE
+        ) {
+            return
+        }
+        val cv = ContentValues().apply {
+            put("phrase_key", rule.phraseKey)
+            put("category_id", rule.categoryId)
+            put("tags", rule.tags.joinToString(","))
+            put("source", rule.source)
+            put("hits", rule.hits)
+            put("updated_at", rule.updatedAt)
+        }
+        writableDatabase.insertWithOnConflict("phrase_rule", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun incrementPhraseRuleHit(phraseKey: String) {
+        writableDatabase.execSQL(
+            "UPDATE phrase_rule SET hits = hits + 1 WHERE phrase_key = ?",
+            arrayOf(phraseKey)
+        )
+    }
+
+    @Synchronized
+    fun mergeRemotePhraseRules(remote: List<PhraseRule>) {
+        val local = getAllPhraseRules()
+        for (r in remote) {
+            val loc = local[r.phraseKey]
+            val shouldTake = when {
+                loc == null -> true
+                CatSource.fromString(loc.source) == CatSource.USER_RULE && CatSource.fromString(r.source) != CatSource.USER_RULE -> false
+                CatSource.fromString(r.source) == CatSource.USER_RULE && CatSource.fromString(loc.source) != CatSource.USER_RULE -> true
+                else -> r.updatedAt > loc.updatedAt
+            }
+            if (shouldTake) upsertPhraseRule(r)
         }
     }
 
@@ -281,5 +541,33 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "tijori_local.db", n
     fun saveInsight(periodType: String, doc: AiInsightDoc) = putKv("insight_$periodType", gson.toJson(doc))
     fun loadInsight(periodType: String): AiInsightDoc? = getKv("insight_$periodType")?.let {
         try { gson.fromJson(it, AiInsightDoc::class.java) } catch (ignored: Exception) { null }
+    }
+
+    companion object {
+        private const val DB_NAME = "tijori_local.db"
+        private const val DB_VERSION = 2
+
+        /**
+         * Safely backs up tijori_local.db to filesDir/db_backups/ BEFORE any schema upgrade runs.
+         */
+        @Synchronized
+        fun backupIfMigrationPending(context: Context) {
+            try {
+                val dbFile = context.getDatabasePath(DB_NAME)
+                if (!dbFile.exists() || dbFile.length() <= 0L) return
+                var currentVer = DB_VERSION
+                val ro = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+                try {
+                    currentVer = ro.version
+                } finally {
+                    ro.close()
+                }
+                if (currentVer < DB_VERSION) {
+                    val backupDir = File(context.filesDir, "db_backups").apply { mkdirs() }
+                    val backupFile = File(backupDir, "tijori_pre_v${DB_VERSION}_${System.currentTimeMillis()}.db")
+                    dbFile.copyTo(backupFile, overwrite = true)
+                }
+            } catch (ignored: Exception) {}
+        }
     }
 }

@@ -284,10 +284,19 @@ private fun FloatingEntryMode(
 ) {
     var amountTxt by remember { mutableStateOf("") }
     var account by remember { mutableStateOf("Bank") }
-    var category by remember { mutableStateOf("Food & Dining") }
-    var subcategory by remember { mutableStateOf("Eating Out") }
+    var category by remember { mutableStateOf("Unsorted") }
+    var subcategory by remember { mutableStateOf("Unsorted") }
+    var manualCatOverride by remember { mutableStateOf(false) }
     var showSubPicker by remember { mutableStateOf(false) }
     var noteTxt by remember { mutableStateOf("") }
+
+    val liveAuto = remember(noteTxt) { repo.previewOfflineClassification(noteTxt) }
+    LaunchedEffect(liveAuto, manualCatOverride) {
+        if (!manualCatOverride) {
+            category = liveAuto.group
+            subcategory = liveAuto.sub
+        }
+    }
 
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -311,7 +320,13 @@ private fun FloatingEntryMode(
                 subcategory = subcategory,
                 account = account,
                 note = noteTxt.trim().ifBlank { subcategory },
-                syncStatus = "PENDING"
+                syncStatus = "PENDING",
+                categoryId = if (manualCatOverride) CategoryEngine.findIdByDisplay(category, subcategory) else liveAuto.categoryId,
+                catSource = if (manualCatOverride) CatSource.USER.name else liveAuto.source.name,
+                catSure = if (manualCatOverride) true else liveAuto.sure,
+                tags = liveAuto.tags,
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                isMixed = liveAuto.isMixed
             )
         )
         onDoneAndClose("Logged ${fmtRs(amt)}")
@@ -449,7 +464,8 @@ private fun FloatingEntryMode(
                 Surface(
                     onClick = {
                         category = c
-                        subcategory = TijoriCategories.EXPENSE[c]?.firstOrNull() ?: "Uncategorized"
+                        subcategory = TijoriCategories.EXPENSE[c]?.firstOrNull() ?: "Unsorted"
+                        manualCatOverride = true
                     },
                     shape = RoundedCornerShape(999.dp),
                     color = if (sel) TijoriColors.AccentSoft else TijoriColors.SurfaceAlt,
@@ -499,7 +515,7 @@ private fun FloatingEntryMode(
                     subs.forEach { s ->
                         val sel = s == subcategory
                         Surface(
-                            onClick = { subcategory = s; showSubPicker = false },
+                            onClick = { subcategory = s; manualCatOverride = true; showSubPicker = false },
                             shape = RoundedCornerShape(999.dp),
                             color = if (sel) TijoriColors.AccentSoft else TijoriColors.Bg,
                             modifier = if (sel) Modifier.border(1.dp, TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier

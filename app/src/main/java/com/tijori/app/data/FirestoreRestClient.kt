@@ -57,6 +57,18 @@ object FirestoreRestClient {
         return readDouble(fields, key, def.toDouble())?.toInt() ?: def
     }
 
+    private fun readBool(fields: JsonObject?, key: String, def: Boolean = true): Boolean {
+        val obj = fields?.getAsJsonObject(key) ?: return def
+        return when {
+            obj.has("booleanValue") -> obj.get("booleanValue").asBoolean
+            obj.has("integerValue") -> obj.get("integerValue").asString != "0"
+            obj.has("stringValue") -> obj.get("stringValue").asString.equals("true", ignoreCase = true)
+            else -> def
+        }
+    }
+
+    private fun fsBool(v: Boolean): JsonObject = JsonObject().apply { addProperty("booleanValue", v) }
+
     private fun readArray(fields: JsonObject?, key: String): List<JsonElement> {
         val arr = fields?.getAsJsonObject(key)?.getAsJsonObject("arrayValue")?.getAsJsonArray("values")
             ?: return emptyList()
@@ -112,7 +124,16 @@ object FirestoreRestClient {
                                 splitGroupId = readStr(f, "splitGroupId", "").takeIf { it.isNotBlank() },
                                 note = readStr(f, "note", ""),
                                 rentAllocation = allocList,
-                                syncStatus = "SYNCED"
+                                syncStatus = "SYNCED",
+                                categoryId = readStr(f, "categoryId", "").takeIf { it.isNotBlank() },
+                                catSource = readStr(f, "catSource", "").takeIf { it.isNotBlank() },
+                                catSure = readBool(f, "catSure", true),
+                                tags = readArray(f, "tags").mapNotNull { t ->
+                                    try { t.asJsonObject.get("stringValue")?.asString } catch (ignored: Exception) { null }
+                                },
+                                legacyCategory = readStr(f, "legacyCategory", "").takeIf { it.isNotBlank() },
+                                taxonomyVer = readInt(f, "taxonomyVer", 1),
+                                isMixed = readBool(f, "isMixed", false)
                             )
                         )
                     }
@@ -471,6 +492,58 @@ object FirestoreRestClient {
             val f = obj.getAsJsonObject("fields") ?: return null
             return readStr(f, "blob", "").takeIf { it.isNotBlank() }
         }
+    }
+
+
+    private fun phraseDocId(phraseKey: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(phraseKey.toByteArray(Charsets.UTF_8))
+        return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    fun upsertPhraseRule(rule: PhraseRule) {
+        val docId = phraseDocId(rule.phraseKey)
+        val tArr = JsonArray()
+        for (t in rule.tags) tArr.add(fsStr(t))
+        val fields = JsonObject().apply {
+            add("phraseKey", fsStr(rule.phraseKey))
+            add("categoryId", fsStr(rule.categoryId))
+            add("tags", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", tArr) }) })
+            add("source", fsStr(rule.source))
+            add("hits", fsInt(rule.hits))
+            add("updatedAt", JsonObject().apply { addProperty("integerValue", rule.updatedAt.toString()) })
+        }
+        val payload = JsonObject().apply { add("fields", fields) }
+        val req = Request.Builder()
+            .url("$BASE/phrase_rules/$docId")
+            .patch(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().close()
+    }
+
+    fun fetchPhraseRules(): List<PhraseRule> {
+        val out = mutableListOf<PhraseRule>()
+        val req = Request.Builder().url("$BASE/phrase_rules?pageSize=1000").get().build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return out
+            val body = res.body?.string().orEmpty()
+            if (body.isBlank()) return out
+            val root = JsonParser.parseString(body).asJsonObject
+            val docs = root.getAsJsonArray("documents") ?: return out
+            for (el in docs) {
+                val f = el.asJsonObject.getAsJsonObject("fields") ?: continue
+                val key = readStr(f, "phraseKey", "")
+                val cid = readStr(f, "categoryId", "")
+                if (key.isBlank() || cid.isBlank()) continue
+                val tags = readArray(f, "tags").mapNotNull { t ->
+                    try { t.asJsonObject.get("stringValue")?.asString } catch (ignored: Exception) { null }
+                }
+                val src = readStr(f, "source", "USER_RULE")
+                val hits = readInt(f, "hits", 0)
+                val upd = readDouble(f, "updatedAt", 0.0)?.toLong() ?: 0L
+                out.add(PhraseRule(key, cid, tags, src, hits, upd))
+            }
+        }
+        return out
     }
 
 }

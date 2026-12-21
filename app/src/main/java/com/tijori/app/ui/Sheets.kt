@@ -94,11 +94,12 @@ fun QuickEntrySheet(
     var sourceAcc by remember(seed) { mutableStateOf(seed?.account?.takeIf { it == "Credit Card" } ?: "Bank") }
     var lendPerson by remember(seed) { mutableStateOf(if (seed?.type == "lending") seed.person else "") }
     var category by remember(seed) {
-        mutableStateOf(seed?.category?.takeIf { it.isNotBlank() } ?: "Food & Dining")
+        mutableStateOf(seed?.category?.takeIf { it.isNotBlank() } ?: "Unsorted")
     }
     var subcategory by remember(seed) {
-        mutableStateOf(seed?.subcategory?.takeIf { it.isNotBlank() } ?: "Eating Out")
+        mutableStateOf(seed?.subcategory?.takeIf { it.isNotBlank() } ?: "Unsorted")
     }
+    var manualCategoryOverride by remember(seed) { mutableStateOf(editing != null) }
     var showSubPicker by remember { mutableStateOf(false) }
     var dateTxt by remember(seed) { mutableStateOf(seed?.date?.takeIf { it.length == 10 } ?: todayIso()) }
     var showDatePicker by remember { mutableStateOf(false) }
@@ -123,6 +124,16 @@ fun QuickEntrySheet(
         if (!catMap.containsKey(category)) {
             category = catMap.keys.first()
             subcategory = catMap[category]?.firstOrNull() ?: "Uncategorized"
+        }
+    }
+
+    val liveAutoCat = remember(noteTxt, type, entries) {
+        if (type == "expense" || type == "split") vm.previewOfflineCategory(noteTxt) else null
+    }
+    LaunchedEffect(liveAutoCat, manualCategoryOverride, type) {
+        if (!manualCategoryOverride && liveAutoCat != null && (type == "expense" || type == "split")) {
+            category = liveAutoCat.group
+            subcategory = liveAutoCat.sub
         }
     }
 
@@ -168,7 +179,13 @@ fun QuickEntrySheet(
                     personShare = pShare,
                     splitGroupId = groupId,
                     note = noteFinal,
-                    syncStatus = "PENDING"
+                    syncStatus = "PENDING",
+                    categoryId = if (manualCategoryOverride) CategoryEngine.findIdByDisplay(category, subcategory) else liveAutoCat?.categoryId,
+                    catSource = if (manualCategoryOverride) CatSource.USER.name else liveAutoCat?.source?.name,
+                    catSure = if (manualCategoryOverride) true else (liveAutoCat?.sure ?: false),
+                    tags = liveAutoCat?.tags.orEmpty(),
+                    taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                    isMixed = liveAutoCat?.isMixed ?: false
                 )
             }
             if (splitList.size == 1 && editing != null) {
@@ -189,13 +206,14 @@ fun QuickEntrySheet(
                 amount = amt,
                 account = sourceAcc,
                 person = pName,
-                category = "Family & Social",
-                subcategory = "Family Support",
+                category = "Social and fun",
+                subcategory = "Outings",
                 note = noteTxt.trim().ifBlank { "Lent to $pName" },
                 syncStatus = "PENDING"
             )
             vm.saveEntry(entry, isEdit = editing != null)
         } else {
+            val isExp = type != "income"
             val entry = Entry(
                 id = id,
                 date = safeDate,
@@ -205,7 +223,13 @@ fun QuickEntrySheet(
                 subcategory = subcategory,
                 account = if (type == "income") "Bank" else account,
                 note = noteTxt.trim().ifBlank { subcategory },
-                syncStatus = "PENDING"
+                syncStatus = "PENDING",
+                categoryId = if (!isExp) null else if (manualCategoryOverride) CategoryEngine.findIdByDisplay(category, subcategory) else liveAutoCat?.categoryId,
+                catSource = if (!isExp) null else if (manualCategoryOverride) CatSource.USER.name else liveAutoCat?.source?.name,
+                catSure = if (!isExp) true else if (manualCategoryOverride) true else (liveAutoCat?.sure ?: false),
+                tags = if (isExp) liveAutoCat?.tags.orEmpty() else emptyList(),
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                isMixed = if (isExp) (liveAutoCat?.isMixed ?: false) else false
             )
             vm.saveEntry(entry, isEdit = editing != null)
         }
@@ -336,8 +360,10 @@ fun QuickEntrySheet(
                         Surface(
                             onClick = {
                                 amountTxt = h.amount.toInt().toString()
-                                category = h.category
-                                subcategory = h.subcategory
+                                val mappedDef = CategoryEngine.defById(CategoryEngine.findIdByDisplay(h.category, h.subcategory))
+                                category = mappedDef.group
+                                subcategory = mappedDef.sub
+                                manualCategoryOverride = false
                                 account = if (h.account == "Credit Card") "Credit Card" else "Bank"
                                 noteTxt = niceLabel
                             },
@@ -595,7 +621,8 @@ fun QuickEntrySheet(
                         Surface(
                             onClick = {
                                 category = c
-                                subcategory = catMap[c]?.firstOrNull() ?: "Uncategorized"
+                                subcategory = catMap[c]?.firstOrNull() ?: "Unsorted"
+                                manualCategoryOverride = true
                             },
                             shape = RoundedCornerShape(999.dp),
                             color = if (sel) TijoriColors.AccentSoft else TijoriColors.SurfaceAlt,
@@ -650,7 +677,7 @@ fun QuickEntrySheet(
                                 subs.forEach { s ->
                                     val sel = s == subcategory
                                     Surface(
-                                        onClick = { subcategory = s; showSubPicker = false },
+                                        onClick = { subcategory = s; manualCategoryOverride = true; showSubPicker = false },
                                         shape = RoundedCornerShape(999.dp),
                                         color = if (sel) TijoriColors.AccentSoft else TijoriColors.Bg,
                                         modifier = if (sel) Modifier.border(1.2.dp, TijoriColors.AccentBorder, RoundedCornerShape(999.dp)) else Modifier
@@ -674,7 +701,7 @@ fun QuickEntrySheet(
             OutlinedTextField(
                 value = noteTxt,
                 onValueChange = { noteTxt = it },
-                placeholder = { Text("Note (e.g. Momo, Petrol, Milk)", color = TijoriColors.TextDim, fontSize = 13.5.sp) },
+                placeholder = { Text("Description (auto-sorts e.g. chiya + samosa, chicken 1kg)", color = TijoriColors.TextDim, fontSize = 13.sp) },
                 singleLine = true,
                 shape = RoundedCornerShape(TijoriDimens.PillRadius),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),

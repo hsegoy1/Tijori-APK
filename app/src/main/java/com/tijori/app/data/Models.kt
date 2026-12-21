@@ -13,15 +13,31 @@ data class Entry(
     val type: String, // expense, income, split, lending, collect, cc_payment, adjustment
     val amount: Double,
     val totalAmount: Double? = null,
-    val category: String = "Miscellaneous",
-    val subcategory: String = "Uncategorized",
+    val category: String = "Unsorted",
+    val subcategory: String = "Unsorted",
     val account: String = "Bank",
     val person: String = "",
     val personShare: Double? = null,
     val splitGroupId: String? = null,
     val note: String = "",
     val rentAllocation: List<RentAllocationItem>? = null,
-    val syncStatus: String = "SYNCED" // SYNCED or PENDING
+    val syncStatus: String = "SYNCED", // SYNCED or PENDING
+    val categoryId: String? = null,
+    val catSource: String? = null, // USER, USER_RULE, HISTORY, WORDLIST, LLM, LEGACY, PENDING_LLM
+    val catSure: Boolean = true,
+    val tags: List<String> = emptyList(),
+    val legacyCategory: String? = null,
+    val taxonomyVer: Int = 2,
+    val isMixed: Boolean = false
+)
+
+data class PhraseRule(
+    val phraseKey: String,
+    val categoryId: String,
+    val tags: List<String> = emptyList(),
+    val source: String = "USER_RULE", // USER_RULE or LLM
+    val hits: Int = 0,
+    val updatedAt: Long = System.currentTimeMillis()
 )
 
 data class RentHistoryPoint(
@@ -255,17 +271,15 @@ data class AiChatActionResult(
 
 object TijoriCategories {
     val EXPENSE: Map<String, List<String>> = linkedMapOf(
-        "Food & Dining" to listOf("Eating Out", "Tea & Coffee", "Khaja & Snacks", "Treats for Others", "Online Food Orders"),
-        "Groceries" to listOf("Vegetables & Fruits", "Meat & Protein", "Dairy", "Rice & Staples", "Spices & Condiments", "Bulk/Supermarket"),
-        "Transport" to listOf("Fuel", "Ride-hailing", "Bus/Public", "Repair & Maintenance", "Parking"),
-        "Housing & Utilities" to listOf("Rent", "Electricity", "Water", "Gas", "Internet/Mobile"),
-        "Health & Fitness" to listOf("Gym", "Medicine", "Gear & Equipment"),
-        "Home & Kitchen" to listOf("Appliances", "Cookware", "Cleaning Supplies"),
-        "Family & Social" to listOf("Family Support", "Gifts Given", "Friends & Outings"),
-        "Personal Care" to listOf("Grooming", "Hygiene"),
-        "Shopping" to listOf("Clothing", "Footwear", "Electronics"),
-        "Finance & Fees" to listOf("Bank Charges", "IPO/ASBA Fees", "Card Annual Fees"),
-        "Miscellaneous" to listOf("Uncategorized")
+        "Home food" to listOf("Protein", "Dal and staples", "Vegetables and fruit", "Other"),
+        "Eating out" to listOf("Meal", "Khaja", "Chiya and coffee", "Delivery"),
+        "Transport" to listOf("Ride-hail and taxi", "Public", "Scooter fuel", "Scooter service"),
+        "Home and bills" to listOf("Rent", "Utilities", "Internet and mobile", "Household"),
+        "Shopping" to listOf("Clothing", "Electronics", "Home items"),
+        "Health" to listOf("Fitness", "Medical", "Personal care"),
+        "Social and fun" to listOf("Outings", "Movies", "Gifts"),
+        "Admin and learning" to listOf("Fees and documents", "Courses", "Subscriptions"),
+        "Unsorted" to listOf("Unsorted")
     )
 
     val INCOME: Map<String, List<String>> = linkedMapOf(

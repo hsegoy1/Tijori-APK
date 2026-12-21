@@ -149,12 +149,12 @@ object FinanceEngine {
         )
     }
 
-    private val FIXED_BILL_SUBCATS = setOf("Internet/Mobile", "Electricity", "Water", "Gas", "Gym")
+    private val FIXED_BILL_SUBCATS = setOf("Internet/Mobile", "Internet and mobile", "Electricity", "Utilities", "Water", "Gas", "Gym", "Fitness")
 
     private fun isFixedOrRentExpense(e: Entry): Boolean {
-        if (e.subcategory.equals("Rent", ignoreCase = true)) return true
+        if (CategoryEngine.isRentEntry(e)) return true
         if (e.subcategory in FIXED_BILL_SUBCATS) return true
-        if (e.category.equals("Housing & Utilities", ignoreCase = true) && e.note.contains("rent", ignoreCase = true)) return true
+        if (e.categoryId in setOf("home_bills.utilities", "home_bills.internet_mobile", "health.fitness")) return true
         return false
     }
 
@@ -408,8 +408,8 @@ object FinanceEngine {
         val periodIncome = round(periodTxns.filter { it.type == "income" }.sumOf { it.amount } * 100.0) / 100.0
 
         // Strict window isolation: food counts NEVER leak outside the active period window!
-        val homeFood = periodExp.filter { it.category == "Groceries" }
-        val outFood = periodExp.filter { it.category == "Food & Dining" }
+        val homeFood = periodExp.filter { CategoryEngine.isHomeFood(it) }
+        val outFood = periodExp.filter { CategoryEngine.isEatingOut(it) }
 
         val summary = computeSummary(entries, rentLedger, today)
         val baseline = computeBaseline(entries, periodType, today)
@@ -855,7 +855,7 @@ object FinanceEngine {
             )
         }
 
-        val everydayCats = setOf("Food & Dining", "Groceries", "Transport", "Personal Care")
+        val everydayCats = setOf("Food & Dining", "Groceries", "Eating out", "Home food", "Transport", "Personal Care", "Health")
         val topRepeat = monthExp.filter { it.note.isNotBlank() && it.category in everydayCats }
             .groupBy { it.note.trim().lowercase(Locale.US) }
             .values.filter { it.size >= 3 }
@@ -868,8 +868,8 @@ object FinanceEngine {
             )
         }
 
-        val homeRs = monthExp.filter { it.category == "Groceries" }.sumOf { it.amount }
-        val outRs = monthExp.filter { it.category == "Food & Dining" }.sumOf { it.amount }
+        val homeRs = monthExp.filter { CategoryEngine.isHomeFood(it) }.sumOf { it.amount }
+        val outRs = monthExp.filter { CategoryEngine.isEatingOut(it) }.sumOf { it.amount }
         if (homeRs + outRs > 0) {
             mirrors.add(
                 "LOCAL MIRROR · FOOD SPLIT" to "Home groceries ${fmtRs(homeRs, hidden)} vs Eating out & khaja ${fmtRs(outRs, hidden)} this month."

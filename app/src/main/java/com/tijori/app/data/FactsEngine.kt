@@ -61,8 +61,8 @@ data class FactsBundle(
  */
 object FactsEngine {
     private val RECURRING_BILL_SUBCATS = listOf("Internet/Mobile", "Electricity", "Water", "Gas", "Gym")
-    private val NON_HABIT_CATEGORIES = setOf("Housing & Utilities", "Finance & Fees")
-    private val NON_ONEOFF_CATEGORIES = setOf("Housing & Utilities", "Groceries", "Finance & Fees")
+    private val NON_HABIT_CATEGORIES = setOf("Housing & Utilities", "Home and bills", "Finance & Fees", "Admin and learning")
+    private val NON_ONEOFF_CATEGORIES = setOf("Housing & Utilities", "Home and bills", "Groceries", "Home food", "Finance & Fees")
     private val PROTEIN_KEYWORDS = listOf("chicken", "mutton", "egg", "anda", "kukhura", "khasi", "paneer", "curd", "dahi", "sattu", "soy", "masu", "protein", "whey")
 
     fun buildFacts(
@@ -317,8 +317,8 @@ object FactsEngine {
         )
 
         // 9. Food Split (strictly scoped to active period window)
-        val homeFoodEntries = periodExp.filter { it.category == "Groceries" }
-        val outsideFoodEntries = periodExp.filter { it.category == "Food & Dining" }
+        val homeFoodEntries = periodExp.filter { CategoryEngine.isHomeFood(it) }
+        val outsideFoodEntries = periodExp.filter { CategoryEngine.isEatingOut(it) }
         if (homeFoodEntries.isNotEmpty() || outsideFoodEntries.isNotEmpty()) {
             facts.add(
                 InsightFact(
@@ -484,8 +484,8 @@ object FactsEngine {
 
         // A) Protein price: Rs per 10g protein home vs outside (ONLY when 5+ items on each side)
         if (homeMeals.size >= 5 && outsideMeals.size >= 5) {
-            val homeFoodSpend = allExpenses.filter { it.date in last30Start..todayStr && it.category == "Groceries" }
-            val outFoodSpend = allExpenses.filter { it.date in last30Start..todayStr && it.category == "Food & Dining" }
+            val homeFoodSpend = allExpenses.filter { it.date in last30Start..todayStr && CategoryEngine.isHomeFood(it) }
+            val outFoodSpend = allExpenses.filter { it.date in last30Start..todayStr && CategoryEngine.isEatingOut(it) }
             val homeProtTotal = homeMeals.sumOf { it.proteinG }
             val outProtTotal = outsideMeals.sumOf { it.proteinG }
             val homeRs = homeFoodSpend.sumOf { it.amount }
@@ -520,7 +520,7 @@ object FactsEngine {
         if (kitchenDays >= 28L) {
             val readyProteinNow = kitchen.items.any { it.fillLevel != "EMPTY" && isProteinItem(it.name, it.category) }
             val homeCookedDates = kitchen.mealLogs.filter { !it.ateOutside && it.proteinG >= 20 }.map { it.date }.toSet()
-            val outByDate = allExpenses.filter { it.date in last30Start..todayStr && it.category == "Food & Dining" }
+            val outByDate = allExpenses.filter { it.date in last30Start..todayStr && CategoryEngine.isEatingOut(it) }
                 .groupBy { it.date }
                 .mapValues { (_, l) -> l.sumOf { it.amount } }
             var withHomeSum = 0.0; var withHomeDays = 0
@@ -542,7 +542,7 @@ object FactsEngine {
                             "outsideAvgWithoutHomeProtein" to round2(noHomeSum / noHomeDays),
                             "readyProteinInPantryNow" to readyProteinNow
                         ),
-                        evidence = allExpenses.filter { it.date in last30Start..todayStr && it.category == "Food & Dining" }.map { it.id },
+                        evidence = allExpenses.filter { it.date in last30Start..todayStr && CategoryEngine.isEatingOut(it) }.map { it.id },
                         confidence = FactConfidence.MEDIUM
                     )
                 )
@@ -553,7 +553,7 @@ object FactsEngine {
         val last14Start = today.minusDays(13).toString()
         val proteinBuys = allExpenses.filter {
             it.date in last14Start..todayStr &&
-                it.category == "Groceries" &&
+                CategoryEngine.isHomeFood(it) &&
                 isProteinItem(it.note, it.subcategory)
         }
         val homeProteinMeals14 = kitchen.mealLogs.filter {

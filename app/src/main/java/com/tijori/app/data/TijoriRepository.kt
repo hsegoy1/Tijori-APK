@@ -50,6 +50,9 @@ class TijoriRepository(private val appContext: Context) {
     private val _kitchen = MutableStateFlow(KitchenStateBlob(zones = KitchenDefaults.defaultZones()))
     val kitchen: StateFlow<KitchenStateBlob> = _kitchen.asStateFlow()
 
+    private val _phraseRules = MutableStateFlow<Map<String, PhraseRule>>(emptyMap())
+    val phraseRules: StateFlow<Map<String, PhraseRule>> = _phraseRules.asStateFlow()
+
     init {
         loadAndApplyApiKeys()
         reloadFromLocal()
@@ -116,6 +119,7 @@ class TijoriRepository(private val appContext: Context) {
             db.loadInsight(p)?.let { insMap[p] = it }
         }
         _insights.value = insMap
+        _phraseRules.value = db.getAllPhraseRules()
         _kitchen.value = loadKitchenBlobLocal()
         WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap, _kitchen.value)
     }
@@ -142,8 +146,57 @@ class TijoriRepository(private val appContext: Context) {
         )
     }
 
+    fun classifyEntryOffline(entry: Entry): Entry {
+        if (entry.type != "expense" && entry.type != "split") return entry
+        val curSrc = CatSource.fromString(entry.catSource)
+        if (curSrc == CatSource.USER) {
+            val cid = entry.categoryId ?: CategoryEngine.findIdByDisplay(entry.category, entry.subcategory)
+            val def = CategoryEngine.defById(cid)
+            val norm = CategoryEngine.normalizePhrase(entry.note)
+            if (norm.key.isNotBlank()) {
+                val rule = PhraseRule(
+                    phraseKey = norm.key,
+                    categoryId = def.id,
+                    tags = entry.tags,
+                    source = CatSource.USER_RULE.name,
+                    hits = 1,
+                    updatedAt = System.currentTimeMillis()
+                )
+                db.upsertPhraseRule(rule)
+                db.enqueueSyncOp("UPSERT_PHRASE_RULE", rule.phraseKey, gson.toJson(rule))
+            }
+            return entry.copy(
+                category = def.group,
+                subcategory = def.sub,
+                categoryId = def.id,
+                catSource = CatSource.USER.name,
+                catSure = true,
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION
+            )
+        }
+        val norm = CategoryEngine.normalizePhrase(entry.note)
+        val rules = db.getAllPhraseRules()
+        val ftsIds = db.searchFtsCandidateIds(norm.tokens)
+        val allEntries = _entries.value
+        val candidates = if (ftsIds.isNotEmpty()) allEntries.filter { it.id in ftsIds } else allEntries
+        val result = CategoryEngine.classifyOffline(entry.note, rules, candidates)
+        result.matchedRuleKey?.let { db.incrementPhraseRuleHit(it) }
+        return entry.copy(
+            category = result.group,
+            subcategory = result.sub,
+            categoryId = result.categoryId,
+            catSource = result.source.name,
+            catSure = result.sure,
+            tags = result.tags,
+            legacyCategory = entry.legacyCategory ?: "${entry.category} / ${entry.subcategory}",
+            taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+            isMixed = result.isMixed
+        )
+    }
+
     fun addEntryOfflineFirst(entry: Entry) {
-        val pending = entry.copy(syncStatus = "PENDING")
+        val prepared = classifyEntryOffline(entry)
+        val pending = prepared.copy(syncStatus = "PENDING")
         db.upsertEntry(pending)
         db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
         reloadFromLocal()
@@ -152,7 +205,8 @@ class TijoriRepository(private val appContext: Context) {
 
     fun addEntriesOfflineFirst(list: List<Entry>) {
         for (e in list) {
-            val pending = e.copy(syncStatus = "PENDING")
+            val prepared = classifyEntryOffline(e)
+            val pending = prepared.copy(syncStatus = "PENDING")
             db.upsertEntry(pending)
             db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
         }
@@ -374,12 +428,21 @@ class TijoriRepository(private val appContext: Context) {
                     "SAVE_KITCHEN" -> {
                         FirestoreRestClient.saveKitchenStateJson(op.payloadJson)
                     }
+                    "UPSERT_PHRASE_RULE" -> {
+                        val pr = gson.fromJson(op.payloadJson, PhraseRule::class.java)
+                        FirestoreRestClient.upsertPhraseRule(pr)
+                    }
                 }
                 db.deleteSyncOp(op.opId)
             }
 
             val remoteEntries = FirestoreRestClient.fetchEntries()
             db.mergeRemoteEntries(remoteEntries)
+
+            try {
+                val remoteRules = FirestoreRestClient.fetchPhraseRules()
+                if (remoteRules.isNotEmpty()) db.mergeRemotePhraseRules(remoteRules)
+            } catch (ignored: Exception) {}
 
             val remoteRent = FirestoreRestClient.fetchRentLedger()
             if (remoteRent != null) {
@@ -911,6 +974,157 @@ class TijoriRepository(private val appContext: Context) {
             return@withContext res.isSuccess
         }
         false
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════
+    // STAGE 3: OFFLINE CATEGORIZATION, CORRECTION CHIP & RE-SORT
+    // ═══════════════════════════════════════════════════════════════
+
+    fun previewOfflineClassification(description: String): OfflineClassification {
+        val norm = CategoryEngine.normalizePhrase(description)
+        val rules = _phraseRules.value
+        val ftsIds = db.searchFtsCandidateIds(norm.tokens)
+        val all = _entries.value
+        val candidates = if (ftsIds.isNotEmpty()) all.filter { it.id in ftsIds } else all
+        return CategoryEngine.classifyOffline(description, rules, candidates)
+    }
+
+    /**
+     * Corrects an entry's category (sets USER precedence), saves a USER_RULE for its normalized phrase,
+     * and returns eligible similar past entries so the UI can ask "Apply to N similar past entries?".
+     */
+    fun correctEntryCategory(entryId: String, newCategoryId: String): List<Entry> {
+        val target = _entries.value.find { it.id == entryId } ?: return emptyList()
+        val def = CategoryEngine.defById(newCategoryId)
+        val updated = target.copy(
+            category = def.group,
+            subcategory = def.sub,
+            categoryId = def.id,
+            catSource = CatSource.USER.name,
+            catSure = true,
+            legacyCategory = target.legacyCategory ?: "${target.category} / ${target.subcategory}",
+            taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+            syncStatus = "PENDING"
+        )
+        db.upsertEntry(updated)
+        db.enqueueSyncOp("UPSERT_ENTRY", updated.id, gson.toJson(updated))
+
+        val norm = CategoryEngine.normalizePhrase(target.note)
+        if (norm.key.isNotBlank()) {
+            val rule = PhraseRule(
+                phraseKey = norm.key,
+                categoryId = def.id,
+                tags = updated.tags,
+                source = CatSource.USER_RULE.name,
+                hits = (db.getAllPhraseRules()[norm.key]?.hits ?: 0) + 1,
+                updatedAt = System.currentTimeMillis()
+            )
+            db.upsertPhraseRule(rule)
+            db.enqueueSyncOp("UPSERT_PHRASE_RULE", rule.phraseKey, gson.toJson(rule))
+        }
+
+        val similar = CategoryEngine.findSimilarPastEntries(updated, _entries.value, def.id)
+        reloadFromLocal()
+        scheduleBackgroundSync()
+        return similar
+    }
+
+    /**
+     * 1-tap confirmation on an unsure (dotted) chip: promotes to USER + saves USER_RULE.
+     */
+    fun confirmEntryCategory(entryId: String) {
+        val target = _entries.value.find { it.id == entryId } ?: return
+        val cid = target.categoryId?.takeIf { it.isNotBlank() && it != "unsorted" }
+            ?: CategoryEngine.findIdByDisplay(target.category, target.subcategory)
+        correctEntryCategory(entryId, cid)
+    }
+
+    fun applyCategoryToSimilarEntries(entryIds: List<String>, newCategoryId: String): Int {
+        if (entryIds.isEmpty()) return 0
+        val def = CategoryEngine.defById(newCategoryId)
+        val idSet = entryIds.toSet()
+        var count = 0
+        for (e in _entries.value) {
+            if (e.id !in idSet) continue
+            // Never overwrite an individually USER-locked entry!
+            if (CatSource.fromString(e.catSource) == CatSource.USER) continue
+            val upd = e.copy(
+                category = def.group,
+                subcategory = def.sub,
+                categoryId = def.id,
+                catSource = CatSource.USER_RULE.name,
+                catSure = true,
+                legacyCategory = e.legacyCategory ?: "${e.category} / ${e.subcategory}",
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                syncStatus = "PENDING"
+            )
+            db.upsertEntry(upd)
+            db.enqueueSyncOp("UPSERT_ENTRY", upd.id, gson.toJson(upd))
+            count++
+        }
+        if (count > 0) {
+            reloadFromLocal()
+            scheduleBackgroundSync()
+        }
+        return count
+    }
+
+    fun previewHistoryResort(): List<ResortPreviewItem> {
+        return CategoryEngine.planHistoryResort(_entries.value, db.getAllPhraseRules())
+    }
+
+    fun applyHistoryResort(preview: List<ResortPreviewItem>): Int {
+        if (preview.isEmpty()) return 0
+        val byId = _entries.value.associateBy { it.id }
+        val undoSnapshots = mutableListOf<Entry>()
+        var count = 0
+        for (item in preview) {
+            val orig = byId[item.entryId] ?: continue
+            // Hard guard: never touch USER or USER_RULE entries; never alter amount, date, or note!
+            val origSrc = CatSource.fromString(orig.catSource)
+            if (origSrc == CatSource.USER || origSrc == CatSource.USER_RULE) continue
+            undoSnapshots.add(orig)
+            val upd = orig.copy(
+                category = item.newGroup,
+                subcategory = item.newSub,
+                categoryId = item.newCategoryId,
+                catSource = item.newSource.name,
+                catSure = item.newSure,
+                tags = item.newTags,
+                legacyCategory = orig.legacyCategory ?: "${orig.category} / ${orig.subcategory}",
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                isMixed = item.isMixed,
+                syncStatus = "PENDING"
+            )
+            db.upsertEntry(upd)
+            db.enqueueSyncOp("UPSERT_ENTRY", upd.id, gson.toJson(upd))
+            count++
+        }
+        if (count > 0) {
+            db.putKv("last_resort_undo", gson.toJson(undoSnapshots))
+            reloadFromLocal()
+            scheduleBackgroundSync()
+        }
+        return count
+    }
+
+    fun hasResortUndo(): Boolean = !db.getKv("last_resort_undo").isNullOrBlank()
+
+    fun undoLastHistoryResort(): Int {
+        val raw = db.getKv("last_resort_undo") ?: return 0
+        val type = object : com.google.gson.reflect.TypeToken<List<Entry>>() {}.type
+        val snapshots: List<Entry> = try { gson.fromJson(raw, type) ?: emptyList() } catch (ignored: Exception) { emptyList() }
+        if (snapshots.isEmpty()) return 0
+        for (orig in snapshots) {
+            val restored = orig.copy(syncStatus = "PENDING")
+            db.upsertEntry(restored)
+            db.enqueueSyncOp("UPSERT_ENTRY", restored.id, gson.toJson(restored))
+        }
+        db.putKv("last_resort_undo", "")
+        reloadFromLocal()
+        scheduleBackgroundSync()
+        return snapshots.size
     }
 
     companion object {
