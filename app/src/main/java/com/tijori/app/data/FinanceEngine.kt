@@ -2,7 +2,9 @@ package com.tijori.app.data
 
 import java.time.LocalDate
 import java.time.YearMonth
+import java.time.DayOfWeek
 import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -70,26 +72,62 @@ object FinanceEngine {
 
     fun computeUnpaidCcItems(entries: List<Entry>): List<UnpaidCcItem> = getUnpaidCcItems(entries)
 
-    fun computeSummary(entries: List<Entry>): BalancesSummary {
+    fun computeFreeCash(bank: Double, cardOutstanding: Double, unpaidRent: Double): Double {
+        return round((bank - cardOutstanding - unpaidRent) * 100.0) / 100.0
+    }
+
+    fun computeCashStillToLeave(cardOutstanding: Double, unpaidRent: Double): Double {
+        return round((cardOutstanding + unpaidRent) * 100.0) / 100.0
+    }
+
+    fun weekdayName(isoDate: String): String {
+        return try {
+            LocalDate.parse(isoDate).dayOfWeek.getDisplayName(TextStyle.FULL, Locale.US)
+        } catch (ignored: Exception) {
+            ""
+        }
+    }
+
+    fun weekdayShort(isoDate: String): String {
+        return try {
+            LocalDate.parse(isoDate).dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+        } catch (ignored: Exception) {
+            ""
+        }
+    }
+
+    fun computeMedian(values: List<Double>): Double {
+        if (values.isEmpty()) return 0.0
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
+
+    fun computeSummary(
+        entries: List<Entry>,
+        rentLedger: RentLedger? = null,
+        today: LocalDate = LocalDate.now()
+    ): BalancesSummary {
         val bals = computeAccountBalances(entries)
         val bank = bals["Bank"] ?: 0.0
         val ccRaw = bals["Credit Card"] ?: 0.0
         val ccDue = if (ccRaw < -0.5) round(abs(ccRaw) * 100.0) / 100.0 else 0.0
-        val trueLiquid = bank - ccDue
+        val unpaidRent = if (rentLedger != null) {
+            round(NepaliCalendar.rentRemainingMonths(rentLedger, entries, today).sumOf { it.remaining } * 100.0) / 100.0
+        } else 0.0
+        val trueLiquid = round((bank - ccDue) * 100.0) / 100.0
+        val freeCash = computeFreeCash(bank, ccDue, unpaidRent)
+        val cashStillToLeave = computeCashStillToLeave(ccDue, unpaidRent)
 
-        val now = LocalDate.now()
-        val curYm = now.toString().take(7)
-        val prevYm = now.minusMonths(1).toString().take(7)
-        val dom = now.dayOfMonth
+        val curYm = today.toString().take(7)
+        val dom = today.dayOfMonth
 
-        val monthEntries = entries.filter { it.date.startsWith(curYm) }
+        val monthEntries = entries.filter { it.date.startsWith(curYm) && it.date <= today.toString() }
         val monthSpend = sumExpenseLike(monthEntries)
         val monthIncome = monthEntries.filter { it.type == "income" }.sumOf { it.amount }
 
-        val prevSameDaySpend = dedupeSplitGroups(entries)
-            .filter { (it.type == "expense" || it.type == "split") && it.date.startsWith(prevYm) }
-            .filter { (it.date.drop(8).take(2).toIntOrNull() ?: 99) <= dom }
-            .sumOf { it.amount }
+        val monthlyBaseline = computeBaseline(entries, "monthly", today)
+        val prevSameDaySpend = monthlyBaseline.comparableBaseline ?: 0.0
 
         val people = computePeopleSummaries(entries)
         val owedTotal = people.sumOf { max(0.0, it.balance) }
@@ -99,11 +137,317 @@ object FinanceEngine {
             bank = bank,
             ccDue = ccDue,
             trueLiquid = trueLiquid,
+            unpaidRent = unpaidRent,
+            freeCash = freeCash,
+            cashStillToLeave = cashStillToLeave,
             monthSpend = monthSpend,
             monthIncome = monthIncome,
             owedTotal = owedTotal,
             dailyAvgThisMonth = dailyAvg,
-            prevMonthSameDaySpend = prevSameDaySpend
+            prevMonthSameDaySpend = prevSameDaySpend,
+            prevMonthBaselineValid = monthlyBaseline.baselineValid
+        )
+    }
+
+    private val FIXED_BILL_SUBCATS = setOf("Internet/Mobile", "Electricity", "Water", "Gas", "Gym")
+
+    private fun isFixedOrRentExpense(e: Entry): Boolean {
+        if (e.subcategory.equals("Rent", ignoreCase = true)) return true
+        if (e.subcategory in FIXED_BILL_SUBCATS) return true
+        if (e.category.equals("Housing & Utilities", ignoreCase = true) && e.note.contains("rent", ignoreCase = true)) return true
+        return false
+    }
+
+    /**
+     * Deterministic month-end spend forecast:
+     *   month_spend_forecast = spent_so_far + known_fixed_still_to_occur + median_daily_variable * days_left
+     *   cash_still_to_leave  = card_outstanding + unpaid_rent (NEVER added to spend)
+     *   runway_months        = free / median(monthly_spend of last 3 complete months)
+     */
+    fun computeMonthForecast(
+        entries: List<Entry>,
+        rentLedger: RentLedger? = null,
+        today: LocalDate = LocalDate.now()
+    ): MonthForecast {
+        val deduped = dedupeSplitGroups(entries)
+        val expenses = deduped.filter { it.type == "expense" || it.type == "split" }
+        val curYm = today.toString().take(7)
+        val todayStr = today.toString()
+        val mStart = today.withDayOfMonth(1)
+        val dom = today.dayOfMonth
+        val daysLeft = (today.lengthOfMonth() - dom).coerceAtLeast(0)
+
+        val bals = computeAccountBalances(entries)
+        val bank = bals["Bank"] ?: 0.0
+        val ccRaw = bals["Credit Card"] ?: 0.0
+        val cardOutstanding = if (ccRaw < -0.5) round(abs(ccRaw) * 100.0) / 100.0 else 0.0
+        val unpaidRent = if (rentLedger != null) {
+            round(NepaliCalendar.rentRemainingMonths(rentLedger, entries, today).sumOf { it.remaining } * 100.0) / 100.0
+        } else 0.0
+        val freeCash = computeFreeCash(bank, cardOutstanding, unpaidRent)
+        val cashStillToLeave = computeCashStillToLeave(cardOutstanding, unpaidRent)
+
+        val curMonthExp = expenses.filter { it.date.startsWith(curYm) && it.date <= todayStr }
+        val spentSoFar = round(curMonthExp.sumOf { it.amount } * 100.0) / 100.0
+
+        // Known recurring NON-RENT fixed bills that occurred in >= 3 distinct prior months and not yet this month
+        val priorExp = expenses.filter { it.date < mStart.toString() }
+        val curPaidSubcats = curMonthExp.map { it.subcategory }.toSet()
+        var knownFixedStillToOccur = 0.0
+        for (sub in FIXED_BILL_SUBCATS) {
+            if (sub in curPaidSubcats) continue
+            val byMonth = priorExp.filter { it.subcategory == sub }
+                .groupBy { it.date.take(7) }
+                .mapValues { (_, l) -> l.sumOf { it.amount } }
+            if (byMonth.size >= 3) {
+                knownFixedStillToOccur += computeMedian(byMonth.values.toList())
+            }
+        }
+        knownFixedStillToOccur = round(knownFixedStillToOccur * 100.0) / 100.0
+
+        // Median daily variable spend across elapsed days (excluding fixed & rent)
+        val variableByDay = expenses.filter { !isFixedOrRentExpense(it) }
+            .groupBy { it.date }
+            .mapValues { (_, l) -> l.sumOf { it.amount } }
+
+        val earliestDate = expenses.minOfOrNull { it.date }
+        val sampleDays: List<Double> = if (dom >= 5 || earliestDate == null || earliestDate > today.minusDays(29).toString()) {
+            (0 until dom).map { offset ->
+                variableByDay[mStart.plusDays(offset.toLong()).toString()] ?: 0.0
+            }
+        } else {
+            (0..29).map { offset ->
+                variableByDay[today.minusDays(offset.toLong()).toString()] ?: 0.0
+            }
+        }
+        val medianDailyVariable = round(computeMedian(sampleDays) * 100.0) / 100.0
+        val expectedMonthSpend = round((spentSoFar + knownFixedStillToOccur + medianDailyVariable * daysLeft) * 100.0) / 100.0
+
+        // Runway: free / median(last 3 COMPLETE months)
+        val m3Start = today.minusMonths(3).withDayOfMonth(1).toString()
+        val complete3Spends = (1L..3L).map { back ->
+            val ym = today.minusMonths(back).toString().take(7)
+            expenses.filter { it.date.startsWith(ym) }.sumOf { it.amount }
+        }
+        val runwayMonths = if (earliestDate != null && earliestDate <= m3Start && complete3Spends.all { it > 0.0 }) {
+            val medMonthly = computeMedian(complete3Spends)
+            if (medMonthly > 0.0) round((freeCash / medMonthly) * 10.0) / 10.0 else null
+        } else null
+
+        val rationale = "Spent ${fmtRs(spentSoFar)} so far + median ${fmtRs(medianDailyVariable)}/day × ${daysLeft}d left" +
+            (if (knownFixedStillToOccur > 0.5) " + ${fmtRs(knownFixedStillToOccur)} recurring bills" else "")
+
+        return MonthForecast(
+            spentSoFar = spentSoFar,
+            knownFixedStillToOccur = knownFixedStillToOccur,
+            medianDailyVariable = medianDailyVariable,
+            daysLeft = daysLeft,
+            expectedMonthSpend = expectedMonthSpend,
+            cashStillToLeave = cashStillToLeave,
+            runwayMonths = runwayMonths,
+            rationale = rationale
+        )
+    }
+
+    /**
+     * Strict window-scoped baseline check. Hides comparisons whenever historical logging is incomplete.
+     */
+    fun computeBaseline(
+        entries: List<Entry>,
+        periodType: String,
+        today: LocalDate = LocalDate.now()
+    ): BaselineWindowResult {
+        val deduped = dedupeSplitGroups(entries)
+        val expenses = deduped.filter { it.type == "expense" || it.type == "split" }
+        val todayStr = today.toString()
+        val earliestDate = expenses.minOfOrNull { it.date }
+
+        return when (periodType) {
+            "weekly" -> {
+                val start = today.minusDays(6).toString()
+                val baseStart = today.minusDays(13).toString()
+                val baseEnd = today.minusDays(7).toString()
+                val periodSpend = expenses.filter { it.date in start..todayStr }.sumOf { it.amount }
+                val baseExp = expenses.filter { it.date in baseStart..baseEnd }
+                val baseDaysLogged = baseExp.map { it.date }.toSet().size
+                val valid = earliestDate != null && earliestDate <= baseStart && baseDaysLogged >= 2 && baseExp.sumOf { it.amount } > 1.0
+                val baseVal = if (valid) round(baseExp.sumOf { it.amount } * 100.0) / 100.0 else null
+                val delta = if (baseVal != null && baseVal > 1.0) round(((periodSpend - baseVal) / baseVal) * 100.0).toInt() else null
+                BaselineWindowResult(
+                    window = "7d:$start..$todayStr",
+                    baselineWindow = "7d:$baseStart..$baseEnd",
+                    periodSpend = periodSpend,
+                    comparableBaseline = baseVal,
+                    deltaPct = delta,
+                    baselineValid = valid,
+                    invalidReason = if (valid) "" else "Incomplete prior week history"
+                )
+            }
+            "monthly" -> {
+                val mStart = today.withDayOfMonth(1)
+                val prevM = today.minusMonths(1)
+                val prevStart = prevM.withDayOfMonth(1)
+                val prevEnd = prevM.withDayOfMonth(kotlin.math.min(today.dayOfMonth, prevM.lengthOfMonth()))
+                val periodSpend = expenses.filter { it.date in mStart.toString()..todayStr }.sumOf { it.amount }
+                val baseExp = expenses.filter { it.date in prevStart.toString()..prevEnd.toString() }
+                val baseDaysLogged = baseExp.map { it.date }.toSet().size
+                val minDaysRequired = kotlin.math.min(4, max(2, today.dayOfMonth / 4))
+                val baseSum = baseExp.sumOf { it.amount }
+                val valid = earliestDate != null && earliestDate <= prevStart.toString() && baseDaysLogged >= minDaysRequired && baseSum > 1.0
+                val baseVal = if (valid) round(baseSum * 100.0) / 100.0 else null
+                val delta = if (baseVal != null && baseVal > 1.0) round(((periodSpend - baseVal) / baseVal) * 100.0).toInt() else null
+                BaselineWindowResult(
+                    window = "mtd:${mStart}..$todayStr",
+                    baselineWindow = "prev_mtd:${prevStart}..$prevEnd",
+                    periodSpend = periodSpend,
+                    comparableBaseline = baseVal,
+                    deltaPct = delta,
+                    baselineValid = valid,
+                    invalidReason = if (valid) "" else "Incomplete previous month history"
+                )
+            }
+            else -> {
+                val baseStart = today.minusDays(30).toString()
+                val baseEnd = today.minusDays(1).toString()
+                val periodSpend = expenses.filter { it.date == todayStr }.sumOf { it.amount }
+                val baseExp = expenses.filter { it.date in baseStart..baseEnd }
+                val baseDaysLogged = baseExp.map { it.date }.toSet().size
+                val valid = earliestDate != null && earliestDate <= today.minusDays(14).toString() && baseDaysLogged >= 7
+                val baseVal = if (valid) round((baseExp.sumOf { it.amount } / 30.0) * 100.0) / 100.0 else null
+                val delta = if (baseVal != null && baseVal > 1.0) round(((periodSpend - baseVal) / baseVal) * 100.0).toInt() else null
+                BaselineWindowResult(
+                    window = "date:$todayStr",
+                    baselineWindow = "30d:$baseStart..$baseEnd",
+                    periodSpend = periodSpend,
+                    comparableBaseline = baseVal,
+                    deltaPct = delta,
+                    baselineValid = valid,
+                    invalidReason = if (valid) "" else "Under 14 days of history"
+                )
+            }
+        }
+    }
+
+    /**
+     * Exact DayOfWeek spend aggregation (Monday..Sunday) supplied by Kotlin so weekdays are never guessed.
+     */
+    fun computeWeekdayStats(
+        entries: List<Entry>,
+        windowStart: LocalDate,
+        windowEnd: LocalDate
+    ): List<WeekdaySpendStat> {
+        val deduped = dedupeSplitGroups(entries).filter {
+            (it.type == "expense" || it.type == "split") &&
+                it.date >= windowStart.toString() && it.date <= windowEnd.toString()
+        }
+        val byDate = deduped.groupBy { it.date }.mapValues { (_, l) -> l.sumOf { it.amount } }
+        val totals = LinkedHashMap<DayOfWeek, Double>()
+        val counts = LinkedHashMap<DayOfWeek, Int>()
+        for (dow in DayOfWeek.values()) {
+            totals[dow] = 0.0
+            counts[dow] = 0
+        }
+        var d = windowStart
+        while (!d.isAfter(windowEnd)) {
+            totals[d.dayOfWeek] = (totals[d.dayOfWeek] ?: 0.0) + (byDate[d.toString()] ?: 0.0)
+            counts[d.dayOfWeek] = (counts[d.dayOfWeek] ?: 0) + 1
+            d = d.plusDays(1)
+        }
+        return DayOfWeek.values().map { dow ->
+            val tot = round((totals[dow] ?: 0.0) * 100.0) / 100.0
+            val cnt = counts[dow] ?: 0
+            val avg = if (cnt > 0) round((tot / cnt) * 100.0) / 100.0 else 0.0
+            WeekdaySpendStat(
+                dayOfWeek = dow.getDisplayName(TextStyle.FULL, Locale.US),
+                totalSpend = tot,
+                dayCount = cnt,
+                averageSpend = avg
+            )
+        }
+    }
+
+    /**
+     * Repeat candidates strictly requiring >= minCount occurrences (default 3) so 1-off purchases never become swaps.
+     */
+    fun computeRepeatCandidates(
+        entries: List<Entry>,
+        windowStart: LocalDate,
+        windowEnd: LocalDate,
+        minCount: Int = 3
+    ): List<Triple<String, Int, Double>> {
+        val deduped = dedupeSplitGroups(entries).filter {
+            (it.type == "expense" || it.type == "split") &&
+                it.date >= windowStart.toString() && it.date <= windowEnd.toString() &&
+                it.note.isNotBlank()
+        }
+        return deduped.groupBy { it.note.trim().lowercase(Locale.US) }
+            .map { (_, list) -> Triple(list.first().note.trim(), list.size, round(list.sumOf { it.amount } * 100.0) / 100.0) }
+            .filter { it.second >= minCount }
+            .sortedByDescending { it.third }
+    }
+
+    /**
+     * Single source of truth for Stage 1 correctness across Daily, Weekly, and Monthly windows.
+     */
+    fun computePeriodCorrectness(
+        periodType: String,
+        entries: List<Entry>,
+        rentLedger: RentLedger?,
+        today: LocalDate = LocalDate.now()
+    ): PeriodCorrectnessPacket {
+        val todayStr = today.toString()
+        val startDate = when (periodType) {
+            "weekly" -> today.minusDays(6)
+            "monthly" -> today.withDayOfMonth(1)
+            else -> today
+        }
+        val deduped = dedupeSplitGroups(entries)
+        val periodTxns = deduped.filter { it.date >= startDate.toString() && it.date <= todayStr }
+        val periodExp = periodTxns.filter { it.type == "expense" || it.type == "split" }
+        val periodSpend = round(periodExp.sumOf { it.amount } * 100.0) / 100.0
+        val periodIncome = round(periodTxns.filter { it.type == "income" }.sumOf { it.amount } * 100.0) / 100.0
+
+        // Strict window isolation: food counts NEVER leak outside the active period window!
+        val homeFood = periodExp.filter { it.category == "Groceries" }
+        val outFood = periodExp.filter { it.category == "Food & Dining" }
+
+        val summary = computeSummary(entries, rentLedger, today)
+        val baseline = computeBaseline(entries, periodType, today)
+        val forecast = computeMonthForecast(entries, rentLedger, today)
+
+        val wkWindowStart = if (periodType == "monthly") startDate else today.minusDays(29)
+        val weekdayStats = computeWeekdayStats(entries, wkWindowStart, today)
+        val peakWeekday = weekdayStats.filter { it.totalSpend > 0.0 }.maxByOrNull { it.averageSpend }
+
+        val repeatWindowStart = when (periodType) {
+            "weekly" -> today.minusDays(6)
+            "monthly" -> today.withDayOfMonth(1)
+            else -> today.minusDays(29)
+        }
+        val repeats = computeRepeatCandidates(entries, repeatWindowStart, today, minCount = 3)
+
+        return PeriodCorrectnessPacket(
+            periodType = periodType,
+            periodWindow = baseline.window,
+            todayIso = todayStr,
+            todayWeekday = weekdayName(todayStr),
+            bank = summary.bank,
+            cardOutstanding = summary.ccDue,
+            unpaidRent = summary.unpaidRent,
+            freeCash = summary.freeCash,
+            cashStillToLeave = summary.cashStillToLeave,
+            owedToUser = summary.owedTotal,
+            periodSpend = periodSpend,
+            periodIncome = periodIncome,
+            homeFoodSpend = round(homeFood.sumOf { it.amount } * 100.0) / 100.0,
+            homeFoodCount = homeFood.size,
+            outsideFoodSpend = round(outFood.sumOf { it.amount } * 100.0) / 100.0,
+            outsideFoodCount = outFood.size,
+            baseline = baseline,
+            forecast = forecast,
+            weekdayStats = weekdayStats,
+            peakWeekday = peakWeekday,
+            repeatCandidates3Plus = repeats
         )
     }
 
@@ -303,111 +647,61 @@ object FinanceEngine {
     }
 
     /**
-     * Pre-computes exact local stats & compact pipe-delimited transaction log with FULL verbatim descriptions
-     * so gemini-4-hydrogen spends thinking tokens on insight rather than arithmetic.
+     * Pre-computes exact, window-pure local stats & weekday-tagged transactions in Kotlin.
+     * Enforces Stage 1 correctness: exact weekdays, strict windows, complete baselines only,
+     * card/rent separated from spend forecast, and >= 3 occurrences for repeat swaps.
      */
     fun buildAnalysisDossier(
         periodType: String,
         entries: List<Entry>,
         rentLedger: RentLedger?,
         confirmedNoSpendToday: Boolean,
-        priorReport: AiInsightDoc?
+        priorReport: AiInsightDoc?,
+        today: LocalDate = LocalDate.now()
     ): String {
-        val today = LocalDate.now()
         val todayStr = today.toString()
         val deduped = dedupeSplitGroups(entries)
-        val summary = computeSummary(entries)
+        val c = computePeriodCorrectness(periodType, entries, rentLedger, today)
 
-        val (startDate, baseStart, baseEnd, periodLabel) = when (periodType) {
-            "weekly" -> listOf(
-                today.minusDays(6).toString(),
-                today.minusDays(13).toString(),
-                today.minusDays(7).toString(),
-                "Last 7 days (${today.minusDays(6)} to $todayStr)"
-            )
-            "monthly" -> {
-                val mStart = today.withDayOfMonth(1)
-                val prevM = today.minusMonths(1)
-                val prevStart = prevM.withDayOfMonth(1)
-                val prevEnd = prevM.withDayOfMonth(kotlin.math.min(today.dayOfMonth, prevM.lengthOfMonth()))
-                listOf(
-                    mStart.toString(),
-                    prevStart.toString(),
-                    prevEnd.toString(),
-                    "${today.month.name.lowercase().replaceFirstChar { it.uppercase() }} ${today.year} (1..${today.dayOfMonth})"
-                )
-            }
-            else -> listOf(
-                todayStr,
-                today.minusDays(30).toString(),
-                today.minusDays(1).toString(),
-                "Today ($todayStr)"
-            )
+        val startDate = when (periodType) {
+            "weekly" -> today.minusDays(6).toString()
+            "monthly" -> today.withDayOfMonth(1).toString()
+            else -> todayStr
+        }
+        val periodLabel = when (periodType) {
+            "weekly" -> "Last 7 days ($startDate ${weekdayShort(startDate)} to $todayStr ${weekdayShort(todayStr)})"
+            "monthly" -> "${today.month.name.lowercase().replaceFirstChar { it.uppercase() }} ${today.year} so far (1..${today.dayOfMonth})"
+            else -> "Today ($todayStr, ${c.todayWeekday})"
         }
 
         val periodTxns = deduped.filter { it.date >= startDate && it.date <= todayStr }
         val periodExp = periodTxns.filter { it.type == "expense" || it.type == "split" }
-        val periodSpend = periodExp.sumOf { it.amount }
-        val periodIncome = periodTxns.filter { it.type == "income" }.sumOf { it.amount }
-
-        val baseExp = deduped.filter { (it.type == "expense" || it.type == "split") && it.date >= baseStart && it.date <= baseEnd }
-        val baseTotal = baseExp.sumOf { it.amount }
-        val comparableBaseline = if (periodType == "daily") baseTotal / 30.0 else baseTotal
-        val deltaPct = if (comparableBaseline > 1.0) {
-            round(((periodSpend - comparableBaseline) / comparableBaseline) * 100.0).toInt()
-        } else 0
 
         val todayLoggedCount = deduped.count { it.date == todayStr && (it.type == "expense" || it.type == "split") }
         val todayStatus = when {
             todayLoggedCount > 0 -> "logged ($todayLoggedCount items)"
             confirmedNoSpendToday -> "confirmed_no_spend"
-            else -> "nothing_logged_yet"
+            else -> "zero_spend_so_far"
         }
 
         val catCurr = periodExp.groupBy { it.category }.mapValues { (_, l) -> l.sumOf { it.amount } to l.size }
-        val catBase = baseExp.groupBy { it.category }.mapValues { (_, l) -> l.sumOf { it.amount } }
         val catRows = catCurr.entries.sortedByDescending { it.value.first }.joinToString("\n") { (cat, pair) ->
-            val share = if (periodSpend > 0) round((pair.first / periodSpend) * 100.0).toInt() else 0
-            val bVal = if (periodType == "daily") (catBase[cat] ?: 0.0) / 30.0 else (catBase[cat] ?: 0.0)
-            "$cat|Rs.${pair.first.toInt()}|${pair.second}x|$share%|baseline:Rs.${bVal.toInt()}"
+            val share = if (c.periodSpend > 0) round((pair.first / c.periodSpend) * 100.0).toInt() else 0
+            "$cat|Rs.${pair.first.toInt()}|${pair.second}x|$share%"
         }.ifBlank { "none" }
 
-        val repeatWindowStart = if (periodType == "monthly") startDate else today.minusDays(29).toString()
-        val repeatExp = deduped.filter { (it.type == "expense" || it.type == "split") && it.date >= repeatWindowStart && it.note.isNotBlank() }
-        val repeatRows = repeatExp.groupBy { it.note.trim().lowercase(Locale.US) }
-            .map { (_, list) -> Triple(list.first().note.trim(), list.size, list.sumOf { it.amount }.toInt()) }
-            .filter { it.second >= 2 || it.third >= 500 }
-            .sortedByDescending { it.third }
-            .take(12)
-            .joinToString("\n") { "${it.first}|${it.second}x|Rs.${it.third}" }
-            .ifBlank { "none" }
-
-        val foodWindow = if (periodType == "daily") deduped.filter { (it.type == "expense" || it.type == "split") && it.date >= today.minusDays(6).toString() } else periodExp
-        val homeFood = foodWindow.filter { it.category == "Groceries" }
-        val outFood = foodWindow.filter { it.category == "Food & Dining" }
-        val homeRs = homeFood.sumOf { it.amount }.toInt()
-        val outRs = outFood.sumOf { it.amount }.toInt()
-
-        val last30Exp = deduped.filter { (it.type == "expense" || it.type == "split") && it.date >= today.minusDays(29).toString() }
-        val byDay = last30Exp.groupBy { it.date }.mapValues { (_, l) -> l.sumOf { it.amount } }
-        var wkdaySum = 0.0; var wkdayCnt = 0; var wkendSum = 0.0; var wkendCnt = 0
-        for (i in 0..29) {
-            val d = today.minusDays(i.toLong())
-            val v = byDay[d.toString()] ?: 0.0
-            val dow = d.dayOfWeek.value
-            if (dow == 6 || dow == 7) { wkendSum += v; wkendCnt++ } else { wkdaySum += v; wkdayCnt++ }
-        }
-        val wkdayAvg = if (wkdayCnt > 0) (wkdaySum / wkdayCnt).toInt() else 0
-        val wkendAvg = if (wkendCnt > 0) (wkendSum / wkendCnt).toInt() else 0
+        val repeatRows = c.repeatCandidates3Plus.take(10)
+            .joinToString("\n") { "${it.first}|${it.second}x|Rs.${it.third.toInt()}" }
+            .ifBlank { "none (no item reached 3+ occurrences)" }
 
         val ccPeriodRs = periodExp.filter { it.account == "Credit Card" }.sumOf { it.amount }.toInt()
         val bankPeriodRs = periodExp.filter { it.account != "Credit Card" }.sumOf { it.amount }.toInt()
 
         val unpaidCc = computeUnpaidCcItems(entries)
-        val unpaidCcStr = unpaidCc.take(8).joinToString("; ") { "${it.date} ${it.note} Rs.${it.amount.toInt()}" }.ifBlank { "None" }
+        val unpaidCcStr = unpaidCc.take(8).joinToString("; ") { "${it.date} (${weekdayShort(it.date)}) ${it.note} Rs.${it.amount.toInt()}" }.ifBlank { "None" }
 
-        val rentRem = rentLedger?.let { NepaliCalendar.rentRemainingMonths(it, entries) }.orEmpty()
-        val rentTill = rentLedger?.let { NepaliCalendar.rentPaidTill(it, entries)?.let { k -> NepaliCalendar.absToLabel(k) } } ?: "not set"
+        val rentRem = rentLedger?.let { NepaliCalendar.rentRemainingMonths(it, entries, today) }.orEmpty()
+        val rentTill = rentLedger?.let { NepaliCalendar.rentPaidTill(it, entries, today)?.let { k -> NepaliCalendar.absToLabel(k) } } ?: "not set"
         val rentDueStr = if (rentRem.isEmpty()) "All clear (paid till $rentTill)"
             else "${rentRem.size} mo due: " + rentRem.joinToString(", ") { "${it.label} Rs.${it.remaining.toInt()}" }
 
@@ -418,18 +712,13 @@ object FinanceEngine {
             "${p.name}: Rs.${p.balance.toInt()} (oldest ${daysAgo}d ago)"
         }.ifBlank { "All settled" }
 
-        val txnWindowStart = when (periodType) {
-            "weekly" -> today.minusDays(13).toString()
-            "monthly" -> startDate
-            else -> today.minusDays(6).toString()
-        }
         val maxLines = when (periodType) {
             "monthly" -> 200
             "weekly" -> 120
-            else -> 65
+            else -> 40
         }
-        val rawLines = deduped
-            .filter { it.date >= txnWindowStart && it.date <= todayStr && it.type in listOf("expense", "split", "income", "lending", "collect", "cc_payment") }
+        val rawLines = periodTxns
+            .filter { it.type in listOf("expense", "split", "income", "lending", "collect", "cc_payment") }
             .sortedWith(compareByDescending<Entry> { it.date }.thenByDescending { it.id.toLongOrNull() ?: 0L })
             .take(maxLines)
             .joinToString("\n") { e ->
@@ -443,22 +732,29 @@ object FinanceEngine {
                     else -> e.type.uppercase(Locale.US)
                 }
                 val amtStr = if (e.type == "split") {
-                    "Rs.${e.amount.toInt()}(total:${(e.totalAmount ?: e.amount).toInt()},${e.person}:${(e.personShare ?: 0.0).toInt()})"
+                    "Rs.${e.amount.toInt()}(my_share,total:${(e.totalAmount ?: e.amount).toInt()},${e.person}:${(e.personShare ?: 0.0).toInt()})"
                 } else {
                     "Rs.${e.amount.toInt()}"
                 }
                 val acc = if (e.account == "Credit Card") "CC" else "Bank"
                 val cleanNote = e.note.replace("|", "/").replace("\n", " ").trim().ifBlank { "-" }
-                "${e.date}|$tag|$amtStr|${e.category}/${e.subcategory}|$acc|$cleanNote"
-            }.ifBlank { "(No transactions in window)" }
+                "${e.date} (${weekdayShort(e.date)})|$tag|$amtStr|${e.category}/${e.subcategory}|$acc|$cleanNote"
+            }.ifBlank { "(No transactions in ${c.periodWindow})" }
+
+        val baselineBlock = if (c.baseline.baselineValid && c.baseline.comparableBaseline != null && c.baseline.deltaPct != null) {
+            "comparableBaselineRs: ${c.baseline.comparableBaseline.toInt()} (${c.baseline.baselineWindow})\npaceDeltaPct: ${if (c.baseline.deltaPct >= 0) "+${c.baseline.deltaPct}%" else "${c.baseline.deltaPct}%"}"
+        } else {
+            "comparableBaseline: HIDDEN (${c.baseline.invalidReason}; do NOT invent a comparison)"
+        }
+
+        val weekdaySummary = c.weekdayStats.joinToString(" | ") { "${it.dayOfWeek.take(3)}: avg Rs.${it.averageSpend.toInt()}" }
+        val peakDayLine = c.peakWeekday?.let { "${it.dayOfWeek} (avg Rs.${it.averageSpend.toInt()})" } ?: "none"
 
         val priorBlock = if (priorReport != null) {
             """
             <prior_report>
-            prevDate: ${priorReport.day}
-            prevScore: ${priorReport.healthScore}
+            prevDate: ${priorReport.day} (${weekdayName(priorReport.day)})
             prevTip: ${priorReport.tip}
-            prevWatchlist: ${priorReport.watchlist.joinToString("; ") { "${it.what} (${it.threshold})" }.ifBlank { "none" }}
             </prior_report>
             """.trimIndent()
         } else {
@@ -468,38 +764,41 @@ object FinanceEngine {
         return """
             <snapshot>
             periodType: $periodType
+            periodWindow: ${c.periodWindow}
             periodLabel: $periodLabel
-            today: $todayStr
+            today: $todayStr (${c.todayWeekday})
             todayStatus: $todayStatus
-            bankRs: ${summary.bank.toInt()}
-            ccDueRs: ${summary.ccDue.toInt()}
-            trueLiquidRs: ${summary.trueLiquid.toInt()}
-            monthSpendRs: ${summary.monthSpend.toInt()}
-            monthIncomeRs: ${summary.monthIncome.toInt()}
+            bankRs: ${c.bank.toInt()}
+            cardOutstandingRs: ${c.cardOutstanding.toInt()}
+            unpaidRentRs: ${c.unpaidRent.toInt()}
+            freeCashAfterDuesRs: ${c.freeCash.toInt()}
+            cashStillToLeaveRs: ${c.cashStillToLeave.toInt()} (card + unpaid rent; NEVER add to spend forecast)
+            owedToUserRs: ${c.owedToUser.toInt()} (never counted as free cash)
             bsRent: $rentDueStr
             unpaidCcItems: $unpaidCcStr
             peopleOwedToUser: $peopleStr
             </snapshot>
 
-            <precomputed_stats>
-            periodSpendRs: ${periodSpend.toInt()}
-            periodIncomeRs: ${periodIncome.toInt()}
-            comparableBaselineRs: ${comparableBaseline.toInt()}
-            paceDeltaPct: ${if (deltaPct >= 0) "+$deltaPct%" else "$deltaPct%"}
-            foodHomeGroceries: Rs.$homeRs (${homeFood.size}x)
-            foodEatingOutKhaja: Rs.$outRs (${outFood.size}x)
-            weekdayDailyAvg30d: Rs.$wkdayAvg
-            weekendDailyAvg30d: Rs.$wkendAvg
-            paymentSplitPeriod: Bank Rs.$bankPeriodRs | CC Rs.$ccPeriodRs
-            categoryTable:
+            <precomputed_stats window="${c.periodWindow}">
+            periodSpendRs: ${c.periodSpend.toInt()}
+            periodIncomeRs: ${c.periodIncome.toInt()}
+            $baselineBlock
+            monthSpendForecastRs: ${c.forecast.expectedMonthSpend.toInt()} (${c.forecast.rationale})
+            runwayMonths: ${c.forecast.runwayMonths?.toString() ?: "hidden (need 3 complete months)"}
+            foodHomeGroceriesInWindow: Rs.${c.homeFoodSpend.toInt()} (${c.homeFoodCount}x)
+            foodEatingOutInWindow: Rs.${c.outsideFoodSpend.toInt()} (${c.outsideFoodCount}x)
+            weekdayAverages: $weekdaySummary
+            highestSpendWeekday: $peakDayLine
+            paymentSplitInWindow: Bank Rs.$bankPeriodRs | CC Rs.$ccPeriodRs
+            categoryTableInWindow:
             $catRows
-            topRepeatedDescriptions:
+            repeatCandidates3PlusOnly:
             $repeatRows
             </precomputed_stats>
 
-            <transactions>
+            <period_transactions window="${c.periodWindow}">
             $rawLines
-            </transactions>
+            </period_transactions>
 
             $priorBlock
         """.trimIndent()
@@ -541,15 +840,14 @@ object FinanceEngine {
     /**
      * Local SQLite habit mirrors for the 4x4 Smart Radar widget cycle button (zero AI tokens).
      */
-    fun computeLocalHabitMirrors(entries: List<Entry>, hidden: Boolean): List<Pair<String, String>> {
-        val today = LocalDate.now()
+    fun computeLocalHabitMirrors(entries: List<Entry>, hidden: Boolean, today: LocalDate = LocalDate.now()): List<Pair<String, String>> {
         val ym = today.toString().take(7)
         val deduped = dedupeSplitGroups(entries)
-        val monthExp = deduped.filter { (it.type == "expense" || it.type == "split") && it.date.startsWith(ym) }
-        val summary = computeSummary(entries)
+        val monthExp = deduped.filter { (it.type == "expense" || it.type == "split") && it.date.startsWith(ym) && it.date <= today.toString() }
+        val summary = computeSummary(entries, null, today)
         val mirrors = mutableListOf<Pair<String, String>>()
 
-        if (summary.prevMonthSameDaySpend > 10.0) {
+        if (summary.prevMonthBaselineValid && summary.prevMonthSameDaySpend > 10.0) {
             val pct = round(((summary.monthSpend - summary.prevMonthSameDaySpend) / summary.prevMonthSameDaySpend) * 100.0).toInt()
             val dir = if (pct > 0) "+$pct% above" else "${abs(pct)}% below"
             mirrors.add(
@@ -557,13 +855,14 @@ object FinanceEngine {
             )
         }
 
-        val topRepeat = monthExp.filter { it.note.isNotBlank() }
+        val everydayCats = setOf("Food & Dining", "Groceries", "Transport", "Personal Care")
+        val topRepeat = monthExp.filter { it.note.isNotBlank() && it.category in everydayCats }
             .groupBy { it.note.trim().lowercase(Locale.US) }
-            .values.filter { it.size >= 2 }
+            .values.filter { it.size >= 3 }
             .maxByOrNull { l -> l.sumOf { it.amount } }
         if (topRepeat != null) {
             val total = topRepeat.sumOf { it.amount }
-            val name = topRepeat.first().note.trim().replaceFirstChar { it.uppercase() }
+            val name = topRepeat.first().note.trim().take(28).replaceFirstChar { it.uppercase() }
             mirrors.add(
                 "LOCAL MIRROR · REPEAT" to "$name logged ${topRepeat.size}x this month totaling ${fmtRs(total, hidden)}."
             )

@@ -132,6 +132,7 @@ fun InsightsScreen(vm: TijoriViewModel) {
             var openFood by remember(activePeriod) { mutableStateOf(false) }
             var openFindings by remember(activePeriod) { mutableStateOf(false) }
             var openForecast by remember(activePeriod) { mutableStateOf(false) }
+            var openDebug by remember(activePeriod) { mutableStateOf(false) }
 
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (doc == null) {
@@ -183,7 +184,7 @@ fun InsightsScreen(vm: TijoriViewModel) {
                                         color = ringColor
                                     )
                                     Text(
-                                        text = "via ${doc.model.ifBlank { "AI" }} · Outflow ${fmtRs(doc.periodSpend, hidden)}",
+                                        text = "Outflow ${fmtRs(doc.periodSpend, hidden)}",
                                         fontSize = 11.5.sp,
                                         color = TijoriColors.TextDim
                                     )
@@ -332,6 +333,22 @@ fun InsightsScreen(vm: TijoriViewModel) {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    val diag = remember(doc.generatedAt, activePeriod) { vm.repo.getLastAiDiagnostic() }
+                    CollapsibleSection(
+                        title = "Debug detail",
+                        meta = if (openDebug) "Routing & model info" else "Tap to inspect",
+                        expanded = openDebug,
+                        onToggle = { openDebug = !openDebug }
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Model: ${doc.model.ifBlank { "unknown" }}", fontSize = 12.sp, color = TijoriColors.Text)
+                            if (diag.isNotBlank()) {
+                                Text("Routing trace: $diag", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                            }
+                            Text("Generated: ${doc.generatedAt.take(19).replace("T", " ")} UTC", fontSize = 11.sp, color = TijoriColors.TextDim)
                         }
                     }
                 }

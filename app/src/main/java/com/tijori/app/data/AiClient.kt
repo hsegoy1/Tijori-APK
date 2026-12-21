@@ -84,28 +84,9 @@ object AiClient {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    // Reserved strictly for deep Daily / Weekly / Monthly financial analysis
-    private val DEEP_ANALYSIS_CHAIN = listOf(
-        "gemini" to "gemini-4-hydrogen",
-        "gemini" to "gemini-3.8-flash",
-        "openrouter" to "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "openrouter" to "google/gemma-4-31b-it:free"
-    )
-
-    // Fast high-quota models for receipt OCR (preserves Hydrogen quota strictly for analysis)
-    private val FAST_VISION_CHAIN = listOf(
-        "gemini" to "gemini-3.5-flash-lite",
-        "gemini" to "gemini-3.1-flash-lite",
-        "openrouter" to "google/gemma-4-31b-it:free",
-        "openrouter" to "qwen/qwen2.5-vl-72b-instruct:free"
-    )
-
-    // Fast high-quota models for quick AI spending logging & chat
-    private val FAST_ENTRY_CHAIN = listOf(
-        "gemini" to "gemini-3.5-flash-lite",
-        "gemini" to "gemini-3.1-flash-lite",
-        "openrouter" to "google/gemma-4-31b-it:free"
-    )
+    private val DEEP_ANALYSIS_CHAIN get() = AiModelRouter.DEEP_ANALYSIS_CHAIN
+    private val FAST_VISION_CHAIN get() = AiModelRouter.FAST_VISION_CHAIN
+    private val FAST_ENTRY_CHAIN get() = AiModelRouter.FAST_ENTRY_CHAIN
 
     fun compressReceiptToBase64(imagePath: String, maxSide: Int = 1280, quality: Int = 82): String {
         val file = File(imagePath)
@@ -263,12 +244,14 @@ object AiClient {
         val periodSpend = periodEntries.filter { it.type == "expense" || it.type == "split" }.sumOf { it.amount }
         val periodIncome = periodEntries.filter { it.type == "income" }.sumOf { it.amount }
 
+        val correctness = FinanceEngine.computePeriodCorrectness(periodType, entries, rentLedger, today)
         val dossier = FinanceEngine.buildAnalysisDossier(
             periodType = periodType,
             entries = entries,
             rentLedger = rentLedger,
             confirmedNoSpendToday = confirmedNoSpendToday,
-            priorReport = priorReport
+            priorReport = priorReport,
+            today = today
         )
 
         val systemInstruction = """
@@ -367,7 +350,7 @@ object AiClient {
                     continue
                 }
                 val label = model.substringAfterLast("/").removeSuffix(":free")
-                lastAnalysisDiagnostic = "$label${if (thinkLvl != null) " ($thinkLvl)" else ""} · OK"
+                lastAnalysisDiagnostic = AiModelRouter.formatDiagnostic(label, AiModelRouter.PRIMARY_ANALYST_MODEL, thinkLvl, trace)
 
                 val findingsArr = r.getAsJsonArray("findings") ?: r.getAsJsonArray("insights")
                 val insights = findingsArr?.mapNotNull { el ->
@@ -402,21 +385,27 @@ object AiClient {
                             lifeBenefit = so.get("lifeBenefit")?.asString ?: ""
                         )
                     }.orEmpty()
+                    val gatedSwaps = if (correctness.repeatCandidates3Plus.isEmpty()) emptyList() else swaps
                     LifestyleCoach(
                         foodAudit = lcObj.get("foodAudit")?.asString ?: "",
                         healthAndFitness = lcObj.get("healthAndFitness")?.asString ?: "",
                         spendingHabits = lcObj.get("spendingHabits")?.asString ?: "",
-                        smartSwaps = swaps
+                        smartSwaps = gatedSwaps
                     )
                 } else null
 
                 val fcObj = r.getAsJsonObject("forecast")
-                val fc = if (fcObj != null) ForecastInfo(
-                    expectedTotal = fcObj.get("expectedTotal")?.asDouble ?: 0.0,
-                    rationale = fcObj.get("rationale")?.asString ?: "",
-                    upcomingFixed = fcObj.get("upcomingFixed")?.asString ?: "",
-                    riskDays = fcObj.get("riskDays")?.asString ?: ""
-                ) else null
+                val cashToLeaveStr = if (correctness.cashStillToLeave > 0.5) {
+                    "Cash still to leave: ${fmtRs(correctness.cashStillToLeave)} (card ${fmtRs(correctness.cardOutstanding)} + rent ${fmtRs(correctness.unpaidRent)}; not added to spend)"
+                } else {
+                    "No unpaid rent or card balance"
+                }
+                val fc = ForecastInfo(
+                    expectedTotal = correctness.forecast.expectedMonthSpend,
+                    rationale = correctness.forecast.rationale,
+                    upcomingFixed = cashToLeaveStr,
+                    riskDays = correctness.peakWeekday?.dayOfWeek ?: (fcObj?.get("riskDays")?.asString ?: "")
+                )
 
                 val trObj = r.getAsJsonObject("trajectory")
                 val tr = if (trObj != null) TrajectoryInfo(
@@ -633,7 +622,63 @@ object AiClient {
         maxTokens: Int = 4096,
         thinkingLevel: String? = null
     ): Pair<String?, String> {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(model, "UTF-8")}:generateContent"
+        val endpoints = AiModelRouter.endpointsForGeminiKey(apiKey, model)
+        var lastDiag = "Gemini error"
+
+        for (url in endpoints) {
+            val firstTry = executeGeminiOnce(
+                url = url,
+                apiKey = apiKey,
+                model = model,
+                systemText = systemText,
+                userText = userText,
+                imageB64 = imageB64,
+                expectJson = expectJson,
+                maxTokens = maxTokens,
+                thinkingLevel = thinkingLevel,
+                includeTemperature = !model.startsWith("gemini-4")
+            )
+            if (!firstTry.first.isNullOrBlank()) return firstTry.first to firstTry.second
+
+            val code = firstTry.third
+            lastDiag = firstTry.second
+
+            // If thinkingConfig triggered HTTP 400, retry the SAME model once without thinkingConfig before falling back
+            if (AiModelRouter.shouldRetryWithoutThinkingConfig(code, thinkingLevel)) {
+                val retry = executeGeminiOnce(
+                    url = url,
+                    apiKey = apiKey,
+                    model = model,
+                    systemText = systemText,
+                    userText = userText,
+                    imageB64 = imageB64,
+                    expectJson = expectJson,
+                    maxTokens = maxTokens,
+                    thinkingLevel = null,
+                    includeTemperature = false
+                )
+                if (!retry.first.isNullOrBlank()) return retry.first to "${retry.second} (no-think retry)"
+                lastDiag = retry.second
+            }
+
+            // Only try the second gateway (aiplatform.googleapis.com) if this key got 401/403 gateway mismatch
+            if (code != 401 && code != 403) break
+        }
+        return null to lastDiag
+    }
+
+    private fun executeGeminiOnce(
+        url: String,
+        apiKey: String,
+        model: String,
+        systemText: String?,
+        userText: String,
+        imageB64: String?,
+        expectJson: Boolean,
+        maxTokens: Int,
+        thinkingLevel: String?,
+        includeTemperature: Boolean
+    ): Triple<String?, String, Int> {
         val parts = JsonArray().apply {
             add(JsonObject().apply { addProperty("text", userText) })
             if (!imageB64.isNullOrBlank()) {
@@ -650,7 +695,7 @@ object AiClient {
             add("parts", parts)
         }
         val genCfg = JsonObject().apply {
-            addProperty("temperature", 0.2)
+            if (includeTemperature) addProperty("temperature", 0.2)
             addProperty("maxOutputTokens", maxTokens)
             if (expectJson) addProperty("responseMimeType", "application/json")
             if (!thinkingLevel.isNullOrBlank() && model.startsWith("gemini-4")) {
@@ -681,16 +726,15 @@ object AiClient {
                     JsonParser.parseString(body).asJsonObject
                         .getAsJsonObject("error")?.get("message")?.asString?.take(90)
                 } catch (ignored: Exception) { null }
-                return null to "HTTP ${res.code}${if (!errDetail.isNullOrBlank()) " ($errDetail)" else ""}"
+                return Triple(null, "HTTP ${res.code}${if (!errDetail.isNullOrBlank()) " ($errDetail)" else ""}", res.code)
             }
             val root = JsonParser.parseString(body).asJsonObject
             val cand = root.getAsJsonArray("candidates")?.firstOrNull()?.asJsonObject
-                ?: return null to "empty candidates"
+                ?: return Triple(null, "empty candidates", res.code)
             val finishReason = cand.get("finishReason")?.asString ?: "OK"
             val textParts = cand.getAsJsonObject("content")?.getAsJsonArray("parts")
-                ?: return null to "empty parts ($finishReason)"
+                ?: return Triple(null, "empty parts ($finishReason)", res.code)
 
-            // Filter out internal thought parts ("thought": true) so only final JSON text is parsed
             val nonThought = textParts.mapNotNull { el ->
                 val po = el.asJsonObject
                 val isThought = try { po.get("thought")?.asBoolean == true } catch (ignored: Exception) { false }
@@ -700,7 +744,7 @@ object AiClient {
             val finalTxt = nonThought.ifBlank {
                 textParts.mapNotNull { it.asJsonObject.get("text")?.asString }.joinToString("")
             }
-            return finalTxt to finishReason
+            return Triple(finalTxt, finishReason, res.code)
         }
     }
 

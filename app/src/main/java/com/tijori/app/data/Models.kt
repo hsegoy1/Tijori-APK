@@ -166,11 +166,67 @@ data class BalancesSummary(
     val bank: Double = 0.0,
     val ccDue: Double = 0.0,
     val trueLiquid: Double = 0.0,
+    val unpaidRent: Double = 0.0,
+    val freeCash: Double = 0.0,
+    val cashStillToLeave: Double = 0.0,
     val monthSpend: Double = 0.0,
     val monthIncome: Double = 0.0,
     val owedTotal: Double = 0.0,
     val dailyAvgThisMonth: Double = 0.0,
-    val prevMonthSameDaySpend: Double = 0.0
+    val prevMonthSameDaySpend: Double = 0.0,
+    val prevMonthBaselineValid: Boolean = false
+)
+
+data class MonthForecast(
+    val spentSoFar: Double = 0.0,
+    val knownFixedStillToOccur: Double = 0.0,
+    val medianDailyVariable: Double = 0.0,
+    val daysLeft: Int = 0,
+    val expectedMonthSpend: Double = 0.0,
+    val cashStillToLeave: Double = 0.0,
+    val runwayMonths: Double? = null,
+    val rationale: String = ""
+)
+
+data class BaselineWindowResult(
+    val window: String,
+    val baselineWindow: String,
+    val periodSpend: Double,
+    val comparableBaseline: Double?,
+    val deltaPct: Int?,
+    val baselineValid: Boolean,
+    val invalidReason: String = ""
+)
+
+data class WeekdaySpendStat(
+    val dayOfWeek: String,
+    val totalSpend: Double,
+    val dayCount: Int,
+    val averageSpend: Double
+)
+
+data class PeriodCorrectnessPacket(
+    val periodType: String,
+    val periodWindow: String,
+    val todayIso: String,
+    val todayWeekday: String,
+    val bank: Double,
+    val cardOutstanding: Double,
+    val unpaidRent: Double,
+    val freeCash: Double,
+    val cashStillToLeave: Double,
+    val owedToUser: Double,
+    val periodSpend: Double,
+    val periodIncome: Double,
+    val homeFoodSpend: Double,
+    val homeFoodCount: Int,
+    val outsideFoodSpend: Double,
+    val outsideFoodCount: Int,
+    val baseline: BaselineWindowResult,
+    val forecast: MonthForecast,
+    val weekdayStats: List<WeekdaySpendStat>,
+    val peakWeekday: WeekdaySpendStat?,
+    val repeatCandidates3Plus: List<Triple<String, Int, Double>>
 )
 
 

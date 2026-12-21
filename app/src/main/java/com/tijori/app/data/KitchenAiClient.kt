@@ -238,7 +238,7 @@ object KitchenAiClient {
                     continue
                 }
                 val label = model.substringAfterLast("/").removeSuffix(":free")
-                AiClient.lastKitchenDiagnostic = "$label${if (thinkLvl != null) " ($thinkLvl)" else ""} · 4-day OK"
+                AiClient.lastKitchenDiagnostic = AiModelRouter.formatDiagnostic(label, AiModelRouter.PRIMARY_ANALYST_MODEL, thinkLvl, trace)
 
                 val daysList = r.getAsJsonArray("days")?.mapNotNull { del ->
                     val dObj = del.asJsonObject

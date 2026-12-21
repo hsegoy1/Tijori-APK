@@ -61,11 +61,11 @@ object NepaliCalendar {
     }
 
     fun absKey(year: Int, monthIdx: Int): Int = year * 12 + monthIdx
-    fun absNow(): Int {
-        val c = getNepaliDate()
+    fun absNow(today: LocalDate = LocalDate.now()): Int {
+        val c = getNepaliDate(today)
         return absKey(c.year, c.month)
     }
-    fun billableAbs(): Int = absNow() - 1
+    fun billableAbs(today: LocalDate = LocalDate.now()): Int = absNow(today) - 1
 
     fun absToLabel(a: Int): String {
         val y = Math.floorDiv(a, 12)
@@ -118,10 +118,14 @@ object NepaliCalendar {
         return if (live > 0.0) live else (ledger.months[a.toString()] ?: 0.0)
     }
 
-    fun rentRemainingMonths(ledger: RentLedger, entries: List<Entry>): List<RentRemainingMonth> {
+    fun rentRemainingMonths(
+        ledger: RentLedger,
+        entries: List<Entry>,
+        today: LocalDate = LocalDate.now()
+    ): List<RentRemainingMonth> {
         val out = mutableListOf<RentRemainingMonth>()
-        val start = if (ledger.startKey > 0) ledger.startKey else billableAbs()
-        val end = billableAbs()
+        val start = if (ledger.startKey > 0) ledger.startKey else billableAbs(today)
+        val end = billableAbs(today)
         for (a in start..end) {
             val r = rentDueFor(ledger, a) - rentPaidFor(ledger, a, entries)
             if (r > 0.5) out.add(RentRemainingMonth(a, r))
@@ -129,9 +133,13 @@ object NepaliCalendar {
         return out
     }
 
-    fun rentPaidTill(ledger: RentLedger, entries: List<Entry>): Int? {
-        var a = if (ledger.startKey > 0) ledger.startKey else billableAbs()
-        val end = absNow() + 24
+    fun rentPaidTill(
+        ledger: RentLedger,
+        entries: List<Entry>,
+        today: LocalDate = LocalDate.now()
+    ): Int? {
+        var a = if (ledger.startKey > 0) ledger.startKey else billableAbs(today)
+        val end = absNow(today) + 24
         var till: Int? = null
         while (a <= end) {
             val due = rentDueFor(ledger, a)

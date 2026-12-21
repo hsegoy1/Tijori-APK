@@ -62,7 +62,7 @@ fun HomeScreen(
     val isSyncing by vm.isSyncing.collectAsState()
     val hidden by vm.privacyHidden.collectAsState()
 
-    val summary = remember(entries) { FinanceEngine.computeSummary(entries) }
+    val summary = remember(entries, rentLedger) { FinanceEngine.computeSummary(entries, rentLedger) }
     val rentRem = remember(entries, rentLedger) { NepaliCalendar.rentRemainingMonths(rentLedger, entries) }
     val rentPaidTill = remember(entries, rentLedger) { NepaliCalendar.rentPaidTill(rentLedger, entries) }
     val readyReceipts = remember(receipts) { receipts.filter { it.status == "READY" } }
@@ -338,7 +338,7 @@ fun HomeScreen(
                             softWrap = false
                         )
                         Spacer(Modifier.height(4.dp))
-                        val paceDelta = if (summary.prevMonthSameDaySpend > 0 && !hidden) {
+                        val paceDelta = if (summary.prevMonthBaselineValid && summary.prevMonthSameDaySpend > 0 && !hidden) {
                             val pct = (((summary.monthSpend - summary.prevMonthSameDaySpend) / summary.prevMonthSameDaySpend) * 100.0).roundToInt()
                             if (pct > 0) "+$pct% vs last mo" else "$pct% vs last mo"
                         } else "Day ${now.dayOfMonth} of $daysInMonth"
