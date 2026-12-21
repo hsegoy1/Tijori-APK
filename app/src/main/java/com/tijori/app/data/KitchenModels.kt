@@ -99,6 +99,14 @@ data class MealPlanBundle(
     val upgradeIdeas: List<UpgradeRecipeIdea> = emptyList()
 )
 
+data class PlateDraft(
+    val id: String = "",
+    val entryId: String = "",
+    val date: String = todayIso(),
+    val title: String = "",
+    val amountRs: Double = 0.0
+)
+
 data class MealLog(
     val id: String = "",
     val date: String = todayIso(),

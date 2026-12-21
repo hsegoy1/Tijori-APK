@@ -8,8 +8,11 @@
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
     <application
         android:name=".TijoriApp"
@@ -60,7 +63,7 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- 1x1 Quick Money Widget -->
+        <!-- 1x1 Borderless Quick Money Icon Widget -->
         <receiver
             android:name=".widget.FloatingAddWidget"
             android:exported="true"
@@ -73,7 +76,7 @@
                 android:resource="@xml/widget_floating_add_info" />
         </receiver>
 
-        <!-- 1x1 Quick Meal Plate Widget -->
+        <!-- 1x1 Borderless Quick Meal Icon Widget -->
         <receiver
             android:name=".widget.FloatingMealWidget"
             android:exported="true"
@@ -86,7 +89,7 @@
                 android:resource="@xml/widget_floating_meal_info" />
         </receiver>
 
-        <!-- 4x2 Finance Smart Radar Widget -->
+        <!-- 4x2 Scrollable Smoked-Glass Finance Widget -->
         <receiver
             android:name=".widget.SmartRadarWidget"
             android:exported="true"
@@ -99,7 +102,7 @@
                 android:resource="@xml/widget_smart_radar_info" />
         </receiver>
 
-        <!-- 4x2 Today's Chef Widget -->
+        <!-- 4x2 Scrollable Smoked-Glass Chef Widget -->
         <receiver
             android:name=".widget.ChefRecipeWidget"
             android:exported="true"
@@ -112,7 +115,7 @@
                 android:resource="@xml/widget_chef_recipe_info" />
         </receiver>
 
-        <!-- 4x2 Smart Shopping List Widget -->
+        <!-- 4x2 Scrollable Smoked-Glass Shop Widget -->
         <receiver
             android:name=".widget.ShoppingListWidget"
             android:exported="true"
@@ -125,9 +128,23 @@
                 android:resource="@xml/widget_shop_list_info" />
         </receiver>
 
+        <service
+            android:name=".widget.WidgetListService"
+            android:exported="false"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
+
         <receiver
             android:name=".widget.QuickHabitReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".worker.SmsAlertReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
 
         <receiver
             android:name=".worker.ScheduledInsightReceiver"

@@ -1,6 +1,7 @@
 package com.tijori.app.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tijori.app.data.AiChatActionResult
@@ -27,6 +28,15 @@ import com.tijori.app.data.CategoryEngine
 import com.tijori.app.data.OfflineClassification
 import com.tijori.app.data.PhraseRule
 import com.tijori.app.data.ResortPreviewItem
+import com.tijori.app.data.AiDetectiveProposal
+import com.tijori.app.data.AnalystV2Doc
+import com.tijori.app.data.FactKind
+import com.tijori.app.data.FactsBundle
+import com.tijori.app.data.ParsedSmsAlert
+import com.tijori.app.data.ParsedStatement
+import com.tijori.app.data.PlateDraft
+import com.tijori.app.data.StatementRow
+import com.tijori.app.data.TallySessionResult
 import com.tijori.app.data.todayIso
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,6 +58,27 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val isSyncing: StateFlow<Boolean> = repo.isSyncing
     val kitchen: StateFlow<KitchenStateBlob> = repo.kitchen
     val phraseRules: StateFlow<Map<String, PhraseRule>> = repo.phraseRules
+    val analystV2Docs: StateFlow<Map<String, AnalystV2Doc>> = repo.analystV2Docs
+    val smsAlerts: StateFlow<List<ParsedSmsAlert>> = repo.smsAlerts
+    val plateDrafts: StateFlow<List<PlateDraft>> = repo.plateDrafts
+
+    private val _showTallyScreen = MutableStateFlow(false)
+    val showTallyScreen: StateFlow<Boolean> = _showTallyScreen.asStateFlow()
+
+    private val _uploadedStatements = MutableStateFlow<List<ParsedStatement>>(emptyList())
+    val uploadedStatements: StateFlow<List<ParsedStatement>> = _uploadedStatements.asStateFlow()
+
+    private val _tallyDays = MutableStateFlow(7)
+    val tallyDays: StateFlow<Int> = _tallyDays.asStateFlow()
+
+    private val _tallyPartialMode = MutableStateFlow(false)
+    val tallyPartialMode: StateFlow<Boolean> = _tallyPartialMode.asStateFlow()
+
+    private val _tallySession = MutableStateFlow<TallySessionResult?>(null)
+    val tallySession: StateFlow<TallySessionResult?> = _tallySession.asStateFlow()
+
+    private val _isRunningTallyAi = MutableStateFlow(false)
+    val isRunningTallyAi: StateFlow<Boolean> = _isRunningTallyAi.asStateFlow()
 
     // Triple(newCategoryId, similarEntryIds, displayLabel)
     private val _similarBulkPrompt = MutableStateFlow<Triple<String, List<String>, String>?>(null)
@@ -146,8 +177,16 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectTab(tab: AppTab) {
         _showSpendDetail.value = false
+        _showTallyScreen.value = false
         _selectedTab.value = tab
     }
+
+    fun openTallyScreen() {
+        _showSpendDetail.value = false
+        _showTallyScreen.value = true
+    }
+
+    fun closeTallyScreen() { _showTallyScreen.value = false }
 
     fun openRentTab() {
         _showSpendDetail.value = false
@@ -797,6 +836,147 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         val n = repo.undoLastHistoryResort()
         _canUndoResort.value = repo.hasResortUndo()
         if (n > 0) showMessage("Undid re-sort for $n ${if (n == 1) "entry" else "entries"}")
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════
+    // STAGE 4-8 & TALLY VIEWMODEL ACTIONS
+    // ═══════════════════════════════════════════════════════════════
+
+    fun buildFacts(periodType: String): FactsBundle = repo.buildFactsForPeriod(periodType)
+
+    fun dismissInsightFact(factId: String) {
+        repo.dismissFactId(factId)
+        showMessage("Hidden")
+    }
+
+    fun dismissInsightKind(kind: FactKind) {
+        repo.dismissFactKind(kind)
+        showMessage("Won't show this type again")
+    }
+
+    fun resetDismissedInsights() {
+        repo.resetDismissedInsights()
+        showMessage("Restored hidden insights")
+    }
+
+    fun runPendingCategoryBatch() {
+        viewModelScope.launch {
+            val n = try { repo.runPendingCategoryBatchNow() } catch (ignored: Exception) { 0 }
+            if (n > 0) showMessage("Sorted $n pending ${if (n == 1) "entry" else "entries"}")
+        }
+    }
+
+    fun dismissPlateDraft(draftId: String) = repo.dismissPlateDraft(draftId)
+
+    fun setSmsRadarEnabled(enabled: Boolean) {
+        repo.setSmsRadarEnabled(enabled)
+        showMessage(if (enabled) "Live SMS radar enabled" else "Live SMS radar paused")
+    }
+
+    fun saveOwnPhoneNumbers(raw: String) {
+        repo.saveOwnPhoneNumbers(raw)
+        showMessage("Saved your phone number(s)")
+    }
+
+    fun scanSmsInbox(days: Int = 14) {
+        viewModelScope.launch {
+            val res = repo.scanSmsInboxDays(days)
+            when {
+                res < 0 -> showMessage("Grant SMS permission first (Allow restricted settings in App Info)")
+                res == 0 -> showMessage("SMS inbox up to date")
+                else -> showMessage("Found $res bank/card alert${if (res == 1) "" else "s"}")
+            }
+        }
+    }
+
+    fun logSmsAlert(alertId: String) {
+        repo.logSmsAlertAsEntry(alertId)
+        showMessage("Logged from SMS")
+    }
+
+    fun ignoreSmsAlert(alertId: String) {
+        repo.ignoreSmsAlert(alertId)
+    }
+
+    fun importStatementFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val res = repo.parseStatementUris(uris)
+            res.onSuccess { list ->
+                if (list.isEmpty()) {
+                    showMessage("No transactions detected in selected file(s)")
+                } else {
+                    val combined = (_uploadedStatements.value.filterNot { ex -> list.any { it.fileName == ex.fileName } } + list)
+                    _uploadedStatements.value = combined
+                    recomputeTally()
+                    showMessage("Loaded ${list.sumOf { it.rows.size }} rows from ${list.size} file(s)")
+                }
+            }
+            res.onFailure { e -> showMessage("Parse error: ${e.message}") }
+        }
+    }
+
+    fun clearUploadedStatements() {
+        _uploadedStatements.value = emptyList()
+        _tallySession.value = null
+    }
+
+    fun setTallyDays(days: Int) {
+        _tallyDays.value = days
+        recomputeTally()
+    }
+
+    fun setTallyPartialMode(partial: Boolean) {
+        _tallyPartialMode.value = partial
+        recomputeTally()
+    }
+
+    fun recomputeTally() {
+        val stmts = _uploadedStatements.value
+        if (stmts.isEmpty()) {
+            _tallySession.value = null
+            return
+        }
+        _tallySession.value = repo.runWeeklyTally(stmts, _tallyDays.value, _tallyPartialMode.value)
+    }
+
+    fun runAiTallyDetective() {
+        val sess = _tallySession.value ?: return
+        if (_isRunningTallyAi.value) return
+        viewModelScope.launch {
+            _isRunningTallyAi.value = true
+            val res = repo.runTallyAiDetectiveNow(sess)
+            _isRunningTallyAi.value = false
+            res.onSuccess { props ->
+                _tallySession.value = sess.copy(aiProposals = props)
+                showMessage(if (props.isEmpty()) "No extra AI discrepancies found" else "AI detective found ${props.size} clue(s)")
+            }
+            res.onFailure { e -> showMessage(e.message ?: "Offline — AI detective needs internet") }
+        }
+    }
+
+    fun logTallyStatementRow(row: StatementRow) {
+        repo.logStatementRowAsEntry(row)
+        recomputeTally()
+        showMessage("Logged ${row.description.take(22)}")
+    }
+
+    fun adjustEntryFromTally(entryId: String, newAmount: Double) {
+        repo.adjustEntryAmount(entryId, newAmount)
+        recomputeTally()
+        showMessage("Adjusted to ${com.tijori.app.data.fmtRs(newAmount)}")
+    }
+
+    fun moveEntryToCcFromTally(entryId: String) {
+        repo.moveEntryToAccount(entryId, "Credit Card")
+        recomputeTally()
+        showMessage("Moved entry to Credit Card")
+    }
+
+    fun deleteEntryFromTally(entryId: String) {
+        deleteEntry(entryId)
+        recomputeTally()
     }
 
 }

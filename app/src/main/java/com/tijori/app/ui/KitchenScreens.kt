@@ -85,6 +85,7 @@ fun KitchenTodayScreen(
     onPickMealGallery: (hint: String) -> Unit
 ) {
     val kitchen by vm.kitchen.collectAsState()
+    val plateDrafts by vm.plateDrafts.collectAsState()
     val isSyncing by vm.isSyncing.collectAsState()
     val todayStr = todayIso()
     val todayLogs = remember(kitchen.mealLogs, todayStr) { kitchen.mealLogs.filter { it.date == todayStr } }
@@ -257,6 +258,42 @@ fun KitchenTodayScreen(
                     modifier = Modifier.weight(1f).height(48.dp)
                 ) {
                     Text("Type Meal", fontSize = 12.5.sp, color = TijoriColors.TextBright)
+                }
+            }
+
+            // Stage 8 Plate Drafts from Finance Eating-Out entries (1 entry feeds both spaces!)
+            if (plateDrafts.isNotEmpty()) {
+                Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("From Tijori Finance (${plateDrafts.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent)
+                        plateDrafts.take(3).forEach { draft ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(draft.title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Ink)
+                                    Text("${draft.date} · ${fmtRs(draft.amountRs)}", fontSize = 11.sp, color = TijoriColors.TextDim)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Surface(
+                                        onClick = {
+                                            vm.dismissPlateDraft(draft.id)
+                                            vm.openMealSnapSheet(photoPath = null, hint = draft.title)
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = TijoriColors.KitchenSoft
+                                    ) {
+                                        Text("Log meal", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                                    }
+                                    IconButton(onClick = { vm.dismissPlateDraft(draft.id) }, modifier = Modifier.size(28.dp)) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

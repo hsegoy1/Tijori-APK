@@ -95,6 +95,26 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private val pickStatementsLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            vm.importStatementFiles(uris)
+        }
+    }
+
+    private val requestSmsPermsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val ok = results[Manifest.permission.READ_SMS] == true
+        if (ok) {
+            vm.setSmsRadarEnabled(true)
+            vm.scanSmsInbox(14)
+        } else {
+            vm.showMessage("Open App Info → ⋮ → Allow restricted settings, then retry")
+        }
+    }
+
     private fun routeCapturedPhoto(path: String) {
         when (pendingPurpose) {
             CapturePurpose.FINANCE_RECEIPT -> vm.onReceiptCaptured(path)
@@ -134,7 +154,24 @@ class MainActivity : FragmentActivity() {
                         onSnapPantryCamera = { zoneId -> startCameraFor(CapturePurpose.KITCHEN_PANTRY_SCAN, zoneId = zoneId) },
                         onPickPantryGallery = { zoneId -> startGalleryFor(CapturePurpose.KITCHEN_PANTRY_SCAN, zoneId = zoneId) },
                         onSnapMealCamera = { hint -> startCameraFor(CapturePurpose.KITCHEN_MEAL_PLATE, mealHint = hint) },
-                        onPickMealGallery = { hint -> startGalleryFor(CapturePurpose.KITCHEN_MEAL_PLATE, mealHint = hint) }
+                        onPickMealGallery = { hint -> startGalleryFor(CapturePurpose.KITCHEN_MEAL_PLATE, mealHint = hint) },
+                        onPickStatementsClick = {
+                            suppressNextRelock = true
+                            pickStatementsLauncher.launch(
+                                arrayOf(
+                                    "application/pdf",
+                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    "application/vnd.ms-excel",
+                                    "*/*"
+                                )
+                            )
+                        },
+                        onRequestSmsPermission = {
+                            suppressNextRelock = true
+                            requestSmsPermsLauncher.launch(
+                                arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
+                            )
+                        }
                     )
 
                     AnimatedVisibility(
@@ -292,13 +329,16 @@ private fun TijoriRootScaffold(
     onSnapPantryCamera: (String) -> Unit,
     onPickPantryGallery: (String) -> Unit,
     onSnapMealCamera: (String) -> Unit,
-    onPickMealGallery: (String) -> Unit
+    onPickMealGallery: (String) -> Unit,
+    onPickStatementsClick: () -> Unit,
+    onRequestSmsPermission: () -> Unit
 ) {
     val activeSpace by vm.activeSpace.collectAsState()
     val kitchen by vm.kitchen.collectAsState()
     val tab by vm.selectedTab.collectAsState()
     val kitchenTab by vm.kitchenTab.collectAsState()
     val showSpendDetail by vm.showSpendDetail.collectAsState()
+    val showTallyScreen by vm.showTallyScreen.collectAsState()
     val showQuickLog by vm.showQuickLogSheet.collectAsState()
     val editingEntry by vm.editingEntry.collectAsState()
     val prefillEntry by vm.prefillEntry.collectAsState()
@@ -320,6 +360,9 @@ private fun TijoriRootScaffold(
     }
     BackHandler(enabled = activeSpace == AppSpace.Finance && showSpendDetail) {
         vm.closeSpendDetail()
+    }
+    BackHandler(enabled = activeSpace == AppSpace.Finance && showTallyScreen) {
+        vm.closeTallyScreen()
     }
     BackHandler(enabled = isKitchenReady && kitchenTab != KitchenTab.Today) {
         vm.selectKitchenTab(KitchenTab.Today)
@@ -358,7 +401,7 @@ private fun TijoriRootScaffold(
         },
         floatingActionButton = {
             AnimatedVisibility(
-                visible = (activeSpace == AppSpace.Finance && !showSpendDetail) || isKitchenReady,
+                visible = (activeSpace == AppSpace.Finance && !showSpendDetail && !showTallyScreen) || isKitchenReady,
                 enter = scaleIn(
                     animationSpec = spring(
                         dampingRatio = Spring.DampingRatioMediumBouncy,
@@ -464,9 +507,9 @@ private fun TijoriRootScaffold(
             ) { space ->
                 if (space == AppSpace.Finance) {
                     AnimatedContent(
-                        targetState = showSpendDetail,
+                        targetState = showSpendDetail to showTallyScreen,
                         transitionSpec = {
-                            if (targetState) {
+                            if (targetState.first || targetState.second) {
                                 (slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { it / 4 } + fadeIn(tween(240)))
                                     .togetherWith(slideOutHorizontally(tween(250, easing = FastOutSlowInEasing)) { -it / 6 } + fadeOut(tween(180)))
                             } else {
@@ -475,9 +518,15 @@ private fun TijoriRootScaffold(
                             }
                         },
                         label = "detailTransition"
-                    ) { inDetail ->
+                    ) { (inDetail, inTally) ->
                         if (inDetail) {
                             SpendDetailScreen(vm)
+                        } else if (inTally) {
+                            TallyScreen(
+                                vm = vm,
+                                onPickStatementsClick = onPickStatementsClick,
+                                onRequestSmsPermission = onRequestSmsPermission
+                            )
                         } else {
                             AnimatedContent(
                                 targetState = tab,

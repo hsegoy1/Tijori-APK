@@ -34,6 +34,12 @@ object TijoriColors {
     val KitchenBorder = Color(0xFFE5A14B)
     val ChartBarMuted = Color(0xFF343B45)
     val GridLine = Color(0x0FFFFFFF)
+    // Insights v2 tokens (Section 3)
+    val SurfaceV2 = Color(0xFF15181C)
+    val Ink = Color(0xFFE8E6E1)
+    val Free = Color(0xFF6FB98F)
+    val Committed = Color(0xFFE0A84E)
+    val Owed = Color(0xFF7EA6D9)
 }
 
 object TijoriDimens {

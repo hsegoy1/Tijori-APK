@@ -3,8 +3,8 @@
     android:id="@+id/fab_widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/widget_fab_bg"
-    android:padding="7dp">
+    android:background="@android:color/transparent"
+    android:padding="2dp">
 
     <ImageView
         android:id="@+id/iv_money_icon"

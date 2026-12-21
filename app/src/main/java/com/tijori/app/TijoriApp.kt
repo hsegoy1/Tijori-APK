@@ -9,6 +9,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import com.tijori.app.data.PdfTextExtractor
 import com.tijori.app.data.TijoriRepository
 import com.tijori.app.worker.AutoInsightWorker
 import com.tijori.app.worker.InsightScheduler
@@ -18,6 +19,7 @@ import java.util.concurrent.TimeUnit
 class TijoriApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        PdfTextExtractor.ensureInit(this)
         TijoriRepository.get(this)
         createChannels()
         scheduleWorkers()

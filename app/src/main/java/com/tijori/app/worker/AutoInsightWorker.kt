@@ -25,8 +25,8 @@ class AutoInsightWorker(
     override suspend fun getForegroundInfo(): ForegroundInfo {
         val notif = NotificationCompat.Builder(applicationContext, TijoriApp.CHANNEL_INSIGHTS)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Tijori AI Analyst")
-            .setContentText("Running scheduled financial analysis…")
+            .setContentTitle("Tijori Analyst")
+            .setContentText("Sorting pending notes and updating insights…")
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .build()
@@ -36,16 +36,21 @@ class AutoInsightWorker(
     override suspend fun doWork(): Result {
         val repo = TijoriRepository.get(applicationContext)
         return try {
-            // Pull latest entries first so background brief reflects any cross-device edits
             try { repo.syncWithFirestoreNow() } catch (ignored: Exception) {}
+            // 1. Run batched LLM classifier first so unknown descriptions are sorted before analysis
+            try { repo.runPendingCategoryBatchNow() } catch (ignored: Exception) {}
+            // 2. Run scheduled Analyst v2 reports
             val ranPeriods = repo.runScheduledInsightsIfDue()
-            // Keep the 4-day rolling Kitchen meal plan topped up in background if <=1 day left
+            // 3. Keep 4-day rolling Kitchen meal plan topped up if mapped and <= 1 day remains
             try { repo.refreshKitchenPlanIfLowBackup() } catch (ignored: Exception) {}
+
             if (ranPeriods.isNotEmpty()) {
                 val primaryPeriod = ranPeriods.first()
-                val doc = repo.insights.value[primaryPeriod]
-                if (doc != null) {
-                    postInsightReadyNotification(primaryPeriod, doc.healthScore, doc.widgetBrief.ifBlank { doc.tip })
+                val doc = repo.analystV2Docs.value[primaryPeriod]
+                if (doc != null && doc.headline.isNotBlank() && doc.headline != "Quiet day") {
+                    val bundle = repo.buildFactsForPeriod(primaryPeriod)
+                    val headline = com.tijori.app.data.FactsEngine.renderPlaceholders(doc.headline, bundle)
+                    postInsightReadyNotification(primaryPeriod, headline)
                 }
             }
             Result.success()
@@ -54,7 +59,7 @@ class AutoInsightWorker(
         }
     }
 
-    private fun postInsightReadyNotification(period: String, score: Int, brief: String) {
+    private fun postInsightReadyNotification(period: String, headline: String) {
         if (Build.VERSION.SDK_INT >= 33) {
             val granted = ContextCompat.checkSelfPermission(
                 applicationContext,
@@ -75,9 +80,8 @@ class AutoInsightWorker(
         val titleLabel = period.replaceFirstChar { it.uppercase() }
         val notif = NotificationCompat.Builder(applicationContext, TijoriApp.CHANNEL_INSIGHTS)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("$titleLabel AI brief ready · $score/100")
-            .setContentText(brief.ifBlank { "Tap to read your Gemini 4 Hydrogen report" })
-            .setStyle(NotificationCompat.BigTextStyle().bigText(brief.ifBlank { "Tap to read your Gemini 4 Hydrogen report" }))
+            .setContentTitle("$titleLabel check-in")
+            .setContentText(headline)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setAutoCancel(true)
             .setContentIntent(pi)

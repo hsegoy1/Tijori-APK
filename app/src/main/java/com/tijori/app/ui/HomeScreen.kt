@@ -58,6 +58,7 @@ fun HomeScreen(
     val entries by vm.entries.collectAsState()
     val rentLedger by vm.rentLedger.collectAsState()
     val receipts by vm.receipts.collectAsState()
+    val smsAlerts by vm.smsAlerts.collectAsState()
     val pendingSync by vm.pendingSyncCount.collectAsState()
     val isSyncing by vm.isSyncing.collectAsState()
     val hidden by vm.privacyHidden.collectAsState()
@@ -382,18 +383,19 @@ fun HomeScreen(
                             Text("Snap bill", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
                         }
                     }
+                    val unmatchedSms = remember(smsAlerts) { smsAlerts.count { it.status == "UNMATCHED" } }
                     Surface(
-                        onClick = { vm.openReconcile() },
+                        onClick = { vm.openTallyScreen() },
                         shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.SurfaceAlt
+                        color = if (unmatchedSms > 0) TijoriColors.KitchenSoft else TijoriColors.SurfaceAlt
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            Icon(Icons.Rounded.Tune, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
-                            Text("Adjust", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
+                            Icon(Icons.Rounded.FactCheck, contentDescription = null, tint = if (unmatchedSms > 0) TijoriColors.Committed else TijoriColors.TextDim, modifier = Modifier.size(15.dp))
+                            Text(if (unmatchedSms > 0) "Tally ($unmatchedSms)" else "Tally", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
                         }
                     }
                 }

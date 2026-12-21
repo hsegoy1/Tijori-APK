@@ -390,11 +390,6 @@ object CategoryEngine {
         if (clause.isBlank()) return null
         val words = clause.split(" ").toSet()
 
-        // Explicit quantity hint disambiguation for raw protein / tea / food
-        if (hint == QuantityHint.EAT_OUT && (words.contains("chicken") || words.contains("mutton") || words.contains("egg") || words.contains("rice"))) {
-            val tags = if (words.any { it in setOf("chicken", "mutton", "egg", "meat") }) listOf("protein") else emptyList()
-            return "eat_out.meal" to tags
-        }
         if (hint == QuantityHint.GROCERY && words.contains("tea")) {
             return "home_food.staples" to emptyList()
         }
@@ -406,7 +401,12 @@ object CategoryEngine {
                 if (kw.contains(" ")) clause.contains(kw) else kw in words
             }
             if (matched) {
-                return rule.categoryId to rule.tags.filter { it in ALLOWED_CLASSIFIER_TAGS }
+                val baseTags = rule.tags.filter { it in ALLOWED_CLASSIFIER_TAGS }
+                // Only flip generic home_food.* (e.g. "chicken 1 plate") when no specific eat_out.* dish matched earlier
+                if (hint == QuantityHint.EAT_OUT && rule.categoryId.startsWith("home_food.")) {
+                    return "eat_out.meal" to baseTags
+                }
+                return rule.categoryId to baseTags
             }
         }
         return null

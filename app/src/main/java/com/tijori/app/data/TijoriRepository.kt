@@ -1,6 +1,9 @@
 package com.tijori.app.data
 
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.provider.Telephony
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -52,6 +55,15 @@ class TijoriRepository(private val appContext: Context) {
 
     private val _phraseRules = MutableStateFlow<Map<String, PhraseRule>>(emptyMap())
     val phraseRules: StateFlow<Map<String, PhraseRule>> = _phraseRules.asStateFlow()
+
+    private val _analystV2Docs = MutableStateFlow<Map<String, AnalystV2Doc>>(emptyMap())
+    val analystV2Docs: StateFlow<Map<String, AnalystV2Doc>> = _analystV2Docs.asStateFlow()
+
+    private val _smsAlerts = MutableStateFlow<List<ParsedSmsAlert>>(emptyList())
+    val smsAlerts: StateFlow<List<ParsedSmsAlert>> = _smsAlerts.asStateFlow()
+
+    private val _plateDrafts = MutableStateFlow<List<PlateDraft>>(emptyList())
+    val plateDrafts: StateFlow<List<PlateDraft>> = _plateDrafts.asStateFlow()
 
     init {
         loadAndApplyApiKeys()
@@ -121,6 +133,13 @@ class TijoriRepository(private val appContext: Context) {
         _insights.value = insMap
         _phraseRules.value = db.getAllPhraseRules()
         _kitchen.value = loadKitchenBlobLocal()
+        val v2Map = mutableMapOf<String, AnalystV2Doc>()
+        for (p in listOf("daily", "weekly", "monthly")) {
+            loadAnalystV2Local(p)?.let { v2Map[p] = it }
+        }
+        _analystV2Docs.value = v2Map
+        _smsAlerts.value = loadSmsAlertsLocal()
+        _plateDrafts.value = loadPlateDraftsLocal()
         WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap, _kitchen.value)
     }
 
@@ -199,6 +218,8 @@ class TijoriRepository(private val appContext: Context) {
         val pending = prepared.copy(syncStatus = "PENDING")
         db.upsertEntry(pending)
         db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
+        maybeCreatePlateDraftForEntry(pending)
+        autoMatchSmsAlertsWithEntry(pending)
         reloadFromLocal()
         scheduleBackgroundSync()
     }
@@ -483,25 +504,14 @@ class TijoriRepository(private val appContext: Context) {
         }
     }
 
-    suspend fun regenerateInsightNow(periodType: String): Result<AiInsightDoc> = withContext(Dispatchers.IO) {
+    suspend fun regenerateInsightNow(periodType: String): Result<AnalystV2Doc> = withContext(Dispatchers.IO) {
         try {
-            val today = todayIso()
-            val confirmedNoSpend = today in getNoSpendDates()
-            val prior = db.loadInsight(periodType)
-            val doc = AiClient.generatePeriodInsight(
-                periodType = periodType,
-                entries = _entries.value,
-                rentLedger = _rentLedger.value,
-                confirmedNoSpendToday = confirmedNoSpend,
-                priorReport = prior
-            )
-            db.saveInsight(periodType, doc)
-            val docId = when (periodType) {
-                "weekly" -> "${today}_native_wk"
-                "monthly" -> "${today.take(7)}_native"
-                else -> today
-            }
-            try { FirestoreRestClient.saveInsightDoc(periodType, docId, doc) } catch (ignored: Exception) {}
+            // Run pending batch categorization first if online so facts are crisp
+            try { runPendingCategoryBatchNow() } catch (ignored: Exception) {}
+            val bundle = buildFactsForPeriod(periodType)
+            val dismissedKinds = getDismissedFactKinds()
+            val doc = AiClient.generateAnalystV2(bundle, _entries.value, dismissedKinds)
+            saveAnalystV2Local(periodType, doc)
             db.putKv("last_auto_${periodType}_key", currentPeriodCycleKey(periodType))
             db.putKv("last_auto_insight_at", Instant.now().toString())
             if (AiClient.lastAnalysisDiagnostic.isNotBlank()) {
@@ -525,7 +535,7 @@ class TijoriRepository(private val appContext: Context) {
 
         val dailyKey = currentPeriodCycleKey("daily")
         val lastDaily = db.getKv("last_auto_daily_key")
-        val existingDailyDay = db.loadInsight("daily")?.day.orEmpty()
+        val existingDailyDay = loadAnalystV2Local("daily")?.asOfDate.orEmpty()
         val dailyDue = (nowTime.isAfter(LocalTime.of(20, 29)) && lastDaily != dailyKey && existingDailyDay != nowDate.toString()) ||
             (existingDailyDay.isBlank() || existingDailyDay < nowDate.minusDays(1).toString())
         if (dailyDue) {
@@ -535,8 +545,8 @@ class TijoriRepository(private val appContext: Context) {
 
         val weeklyKey = currentPeriodCycleKey("weekly")
         val lastWeekly = db.getKv("last_auto_weekly_key")
-        val existingWeekly = db.loadInsight("weekly")
-        val weeklyStale = existingWeekly == null || existingWeekly.day < nowDate.minusDays(7).toString()
+        val existingWeekly = loadAnalystV2Local("weekly")
+        val weeklyStale = existingWeekly == null || existingWeekly.asOfDate < nowDate.minusDays(7).toString()
         val weeklyDue = ((nowDate.dayOfWeek == DayOfWeek.SUNDAY && nowTime.isAfter(LocalTime.of(17, 59))) || weeklyStale) &&
             lastWeekly != weeklyKey
         if (weeklyDue) {
@@ -546,8 +556,8 @@ class TijoriRepository(private val appContext: Context) {
 
         val monthlyKey = currentPeriodCycleKey("monthly")
         val lastMonthly = db.getKv("last_auto_monthly_key")
-        val existingMonthly = db.loadInsight("monthly")
-        val monthlyMissing = existingMonthly == null || !existingMonthly.day.startsWith(nowDate.toString().take(7))
+        val existingMonthly = loadAnalystV2Local("monthly")
+        val monthlyMissing = existingMonthly == null || !existingMonthly.asOfDate.startsWith(nowDate.toString().take(7))
         val monthlyDue = ((nowDate.dayOfMonth == 1 || nowDate.dayOfMonth == 15) || monthlyMissing) &&
             lastMonthly != monthlyKey
         if (monthlyDue) {
@@ -1125,6 +1135,370 @@ class TijoriRepository(private val appContext: Context) {
         reloadFromLocal()
         scheduleBackgroundSync()
         return snapshots.size
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════
+    // STAGE 4 & 5: BATCHED LLM CLASSIFIER, FACTS & ANALYST V2
+    // ═══════════════════════════════════════════════════════════════
+
+    private fun saveAnalystV2Local(periodType: String, doc: AnalystV2Doc) {
+        db.putKv("analyst_v2_$periodType", gson.toJson(doc))
+    }
+
+    fun loadAnalystV2Local(periodType: String): AnalystV2Doc? {
+        val raw = db.getKv("analyst_v2_$periodType") ?: return null
+        return try { gson.fromJson(raw, AnalystV2Doc::class.java) } catch (ignored: Exception) { null }
+    }
+
+    fun getDismissedFactIds(): Set<String> =
+        db.getKv("dismissed_fact_ids").orEmpty().split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
+
+    fun getDismissedFactKinds(): Set<FactKind> =
+        db.getKv("dismissed_fact_kinds").orEmpty().split(",").mapNotNull { raw ->
+            FactKind.values().firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
+        }.toSet()
+
+    fun dismissFactId(factId: String) {
+        val next = (getDismissedFactIds() + factId).takeLast(120)
+        db.putKv("dismissed_fact_ids", next.joinToString(","))
+        reloadFromLocal()
+    }
+
+    fun dismissFactKind(kind: FactKind) {
+        val next = (getDismissedFactKinds() + kind).map { it.name }
+        db.putKv("dismissed_fact_kinds", next.joinToString(","))
+        reloadFromLocal()
+    }
+
+    fun resetDismissedInsights() {
+        db.putKv("dismissed_fact_ids", "")
+        db.putKv("dismissed_fact_kinds", "")
+        reloadFromLocal()
+    }
+
+    fun buildFactsForPeriod(periodType: String): FactsBundle {
+        return FactsEngine.buildFacts(
+            periodType = periodType,
+            entries = _entries.value,
+            rentLedger = _rentLedger.value,
+            kitchen = _kitchen.value,
+            confirmedNoSpendDates = getNoSpendDates(),
+            dismissedFactIds = getDismissedFactIds(),
+            dismissedKinds = getDismissedFactKinds()
+        )
+    }
+
+    /**
+     * Stage 4: Batched gemini-3.5-flash-lite classifier for unknown PENDING_LLM descriptions.
+     * Caches each result as an LLM PhraseRule (never overwrites USER / USER_RULE).
+     */
+    suspend fun runPendingCategoryBatchNow(): Int = withContext(Dispatchers.IO) {
+        val entriesNow = db.getAllEntries()
+        val rules = db.getAllPhraseRules()
+        val batch = CategoryBatchClassifier.collectPendingBatch(entriesNow, rules)
+        if (batch.isEmpty()) return@withContext 0
+
+        val outcomes = AiClient.classifyPendingPhrasesBatch(batch)
+        if (outcomes.isEmpty()) return@withContext 0
+
+        val byKey = outcomes.associateBy { it.phraseKey }
+        for (o in outcomes) {
+            if (o.categoryId != "unsorted") {
+                val rule = PhraseRule(
+                    phraseKey = o.phraseKey,
+                    categoryId = o.categoryId,
+                    tags = o.tags,
+                    source = CatSource.LLM.name,
+                    hits = 1,
+                    updatedAt = System.currentTimeMillis()
+                )
+                db.upsertPhraseRule(rule)
+                db.enqueueSyncOp("UPSERT_PHRASE_RULE", rule.phraseKey, gson.toJson(rule))
+            }
+        }
+
+        var updatedCount = 0
+        for (e in entriesNow) {
+            if (e.type != "expense" && e.type != "split") continue
+            if (CatSource.fromString(e.catSource) != CatSource.PENDING_LLM) continue
+            val normKey = CategoryEngine.normalizePhrase(e.note).key
+            val out = byKey[normKey] ?: continue
+            val def = CategoryEngine.defById(out.categoryId)
+            val upd = e.copy(
+                category = def.group,
+                subcategory = def.sub,
+                categoryId = def.id,
+                catSource = CatSource.LLM.name,
+                catSure = out.sure,
+                tags = (e.tags + out.tags).filter { it in CategoryEngine.ALLOWED_CLASSIFIER_TAGS }.distinct(),
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                syncStatus = "PENDING"
+            )
+            db.upsertEntry(upd)
+            db.enqueueSyncOp("UPSERT_ENTRY", upd.id, gson.toJson(upd))
+            updatedCount++
+        }
+        if (updatedCount > 0) {
+            reloadFromLocal()
+            scheduleBackgroundSync()
+        }
+        updatedCount
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // STAGE 8: KITCHEN PLATE DRAFT LINK (Eating-out entry -> 1-tap meal draft)
+    // ═══════════════════════════════════════════════════════════════
+
+    private fun loadPlateDraftsLocal(): List<PlateDraft> {
+        val raw = db.getKv("kitchen_plate_drafts") ?: return emptyList()
+        val t = object : com.google.gson.reflect.TypeToken<List<PlateDraft>>() {}.type
+        return try { gson.fromJson(raw, t) ?: emptyList() } catch (ignored: Exception) { emptyList() }
+    }
+
+    private fun savePlateDraftsLocal(list: List<PlateDraft>) {
+        db.putKv("kitchen_plate_drafts", gson.toJson(list.take(12)))
+    }
+
+    private fun maybeCreatePlateDraftForEntry(entry: Entry) {
+        if (entry.type != "expense" && entry.type != "split") return
+        if (!CategoryEngine.isEatingOut(entry)) return
+        if (entry.note.isBlank()) return
+        val cur = loadPlateDraftsLocal()
+        if (cur.any { it.entryId == entry.id }) return
+        val draft = PlateDraft(
+            id = "pd_${entry.id}",
+            entryId = entry.id,
+            date = entry.date,
+            title = entry.note.trim(),
+            amountRs = entry.amount
+        )
+        savePlateDraftsLocal(listOf(draft) + cur)
+    }
+
+    fun dismissPlateDraft(draftId: String) {
+        val next = loadPlateDraftsLocal().filterNot { it.id == draftId }
+        savePlateDraftsLocal(next)
+        reloadFromLocal()
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // SMS RADAR & WEEKLY MULTI-FILE STATEMENT TALLY
+    // ═══════════════════════════════════════════════════════════════
+
+    fun isSmsRadarEnabled(): Boolean = db.getKv("sms_radar_enabled") == "1"
+    fun setSmsRadarEnabled(enabled: Boolean) { db.putKv("sms_radar_enabled", if (enabled) "1" else "0") }
+
+    fun getOwnPhoneNumbersRaw(): String = db.getKv("own_phone_numbers").orEmpty()
+    fun getOwnPhoneSet(): Set<String> =
+        getOwnPhoneNumbersRaw().split(",", "\n", " ").map { it.filter { c -> c.isDigit() }.takeLast(10) }
+            .filter { it.length == 10 }.toSet()
+
+    fun saveOwnPhoneNumbers(raw: String) {
+        val clean = raw.split(",", "\n", " ").map { it.filter { c -> c.isDigit() }.takeLast(10) }
+            .filter { it.length == 10 }.distinct().joinToString(", ")
+        db.putKv("own_phone_numbers", clean)
+    }
+
+    private fun loadSmsAlertsLocal(): List<ParsedSmsAlert> {
+        val raw = db.getKv("parsed_sms_alerts") ?: return emptyList()
+        val t = object : com.google.gson.reflect.TypeToken<List<ParsedSmsAlert>>() {}.type
+        return try { gson.fromJson(raw, t) ?: emptyList() } catch (ignored: Exception) { emptyList() }
+    }
+
+    private fun saveSmsAlertsLocal(list: List<ParsedSmsAlert>) {
+        val sorted = list.sortedByDescending { it.timestampMs }.take(250)
+        db.putKv("parsed_sms_alerts", gson.toJson(sorted))
+    }
+
+    fun ingestIncomingSms(sender: String, body: String, timestampMs: Long) {
+        val parsed = SmsBankParser.parseSms(sender, body, timestampMs, getOwnPhoneSet()) ?: return
+        val existing = loadSmsAlertsLocal()
+        if (existing.any { it.id == parsed.id }) return
+        val matched = matchSmsAgainstEntries(parsed, _entries.value)
+        saveSmsAlertsLocal(listOf(matched) + existing)
+        reloadFromLocal()
+    }
+
+    fun scanSmsInboxDays(days: Int = 14): Int {
+        val cutoffMs = System.currentTimeMillis() - (days.toLong() * 86_400_000L)
+        val ownPhones = getOwnPhoneSet()
+        val existing = loadSmsAlertsLocal().associateBy { it.id }.toMutableMap()
+        var added = 0
+        try {
+            val uri = Telephony.Sms.Inbox.CONTENT_URI
+            val cols = arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE)
+            appContext.contentResolver.query(
+                uri,
+                cols,
+                "${Telephony.Sms.DATE} >= ?",
+                arrayOf(cutoffMs.toString()),
+                "${Telephony.Sms.DATE} DESC"
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val sender = c.getString(0).orEmpty()
+                    val body = c.getString(1).orEmpty()
+                    val ts = c.getLong(2)
+                    val parsed = SmsBankParser.parseSms(sender, body, ts, ownPhones) ?: continue
+                    if (parsed.id !in existing) {
+                        existing[parsed.id] = matchSmsAgainstEntries(parsed, _entries.value)
+                        added++
+                    }
+                }
+            }
+        } catch (ignored: SecurityException) {
+            return -1
+        } catch (ignored: Exception) {}
+
+        // Re-check unmatched SMS against latest entries
+        val refreshed = existing.values.map { a ->
+            if (a.status == "UNMATCHED") matchSmsAgainstEntries(a, _entries.value) else a
+        }
+        saveSmsAlertsLocal(refreshed)
+        reloadFromLocal()
+        return added
+    }
+
+    private fun matchSmsAgainstEntries(alert: ParsedSmsAlert, entries: List<Entry>): ParsedSmsAlert {
+        if (alert.isSelfWalletLoad) return alert.copy(status = "SELF_TRANSFER")
+        val deduped = FinanceEngine.dedupeSplitGroups(entries)
+        val hit = deduped.firstOrNull { e ->
+            if (e.account != alert.account) return@firstOrNull false
+            val eAmt = if (e.type == "split") (e.totalAmount ?: e.amount) else e.amount
+            val eDir = if (e.type == "income" || e.type == "collect") "CREDIT" else "DEBIT"
+            eDir == alert.direction && kotlin.math.abs(eAmt - alert.amount) < 0.01 &&
+                try {
+                    kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(LocalDate.parse(e.date), LocalDate.parse(alert.date))) <= 2L
+                } catch (ignored: Exception) { false }
+        }
+        return if (hit != null) alert.copy(status = "MATCHED", linkedEntryId = hit.id) else alert
+    }
+
+    private fun autoMatchSmsAlertsWithEntry(entry: Entry) {
+        val cur = loadSmsAlertsLocal()
+        if (cur.none { it.status == "UNMATCHED" }) return
+        val updated = cur.map { a ->
+            if (a.status == "UNMATCHED") matchSmsAgainstEntries(a, listOf(entry)) else a
+        }
+        saveSmsAlertsLocal(updated)
+    }
+
+    fun logSmsAlertAsEntry(alertId: String) {
+        val cur = loadSmsAlertsLocal()
+        val alert = cur.find { it.id == alertId } ?: return
+        val entryType = if (alert.direction == "CREDIT") "income" else "expense"
+        val entry = Entry(
+            id = System.currentTimeMillis().toString(),
+            date = alert.date,
+            type = entryType,
+            amount = alert.amount,
+            account = alert.account,
+            note = alert.merchant,
+            syncStatus = "PENDING"
+        )
+        addEntryOfflineFirst(entry)
+        val next = loadSmsAlertsLocal().map { if (it.id == alertId) it.copy(status = "MATCHED", linkedEntryId = entry.id) else it }
+        saveSmsAlertsLocal(next)
+        reloadFromLocal()
+    }
+
+    fun ignoreSmsAlert(alertId: String) {
+        val next = loadSmsAlertsLocal().map { if (it.id == alertId) it.copy(status = "IGNORED") else it }
+        saveSmsAlertsLocal(next)
+        reloadFromLocal()
+    }
+
+    suspend fun parseStatementUris(uris: List<Uri>): Result<List<ParsedStatement>> = withContext(Dispatchers.IO) {
+        try {
+            val out = mutableListOf<ParsedStatement>()
+            for (uri in uris) {
+                val name = resolveFileName(uri)
+                val lower = name.lowercase(Locale.US)
+                val parsed = if (lower.endsWith(".xlsx")) {
+                    appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                        StatementParser.parseXlsxStatement(stream, name)
+                    }
+                } else {
+                    val txt = PdfTextExtractor.extractTextFromUri(appContext, uri)
+                    StatementParser.parseBankPdfText(txt, name)
+                }
+                if (parsed != null) {
+                    if (parsed.detectedOwnerPhone.length == 10 && parsed.detectedOwnerPhone !in getOwnPhoneSet()) {
+                        val existing = getOwnPhoneNumbersRaw()
+                        saveOwnPhoneNumbers(if (existing.isBlank()) parsed.detectedOwnerPhone else "$existing, ${parsed.detectedOwnerPhone}")
+                    }
+                    out.add(parsed)
+                }
+            }
+            Result.success(out)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun resolveFileName(uri: Uri): String {
+        try {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) return c.getString(0) ?: "statement.pdf"
+            }
+        } catch (ignored: Exception) {}
+        return uri.lastPathSegment?.substringAfterLast("/") ?: "statement.pdf"
+    }
+
+    fun runWeeklyTally(
+        statements: List<ParsedStatement>,
+        days: Int,
+        partialMode: Boolean
+    ): TallySessionResult {
+        val today = LocalDate.now()
+        val start = today.minusDays((days - 1).coerceAtLeast(0).toLong()).toString()
+        val end = today.toString()
+        return TallyEngine.reconcileWeekly(
+            statements = statements,
+            tijoriEntries = _entries.value,
+            smsAlerts = _smsAlerts.value,
+            ownPhones = getOwnPhoneSet(),
+            windowStart = start,
+            windowEnd = end,
+            partialMode = partialMode
+        )
+    }
+
+    suspend fun runTallyAiDetectiveNow(session: TallySessionResult): Result<List<AiDetectiveProposal>> = withContext(Dispatchers.IO) {
+        try {
+            Result.success(AiClient.runTallyDetective(session))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun logStatementRowAsEntry(row: StatementRow) {
+        val entry = Entry(
+            id = System.currentTimeMillis().toString(),
+            date = row.date,
+            type = if (row.direction == "CREDIT") "income" else "expense",
+            amount = row.amount,
+            account = "Bank",
+            note = row.description,
+            syncStatus = "PENDING"
+        )
+        addEntryOfflineFirst(entry)
+    }
+
+    fun adjustEntryAmount(entryId: String, newAmount: Double) {
+        val cur = _entries.value.find { it.id == entryId } ?: return
+        val upd = if (cur.type == "split") {
+            val delta = newAmount - (cur.totalAmount ?: cur.amount)
+            cur.copy(totalAmount = newAmount, amount = (cur.amount + delta).coerceAtLeast(0.0))
+        } else {
+            cur.copy(amount = newAmount)
+        }
+        updateEntryOfflineFirst(upd)
+    }
+
+    fun moveEntryToAccount(entryId: String, targetAccount: String) {
+        val cur = _entries.value.find { it.id == entryId } ?: return
+        updateEntryOfflineFirst(cur.copy(account = targetAccount))
     }
 
     companion object {

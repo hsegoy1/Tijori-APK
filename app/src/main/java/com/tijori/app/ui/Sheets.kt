@@ -332,11 +332,11 @@ fun QuickEntrySheet(
                                 fontSize = 44.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = TijoriColors.TextBright,
-                                textAlign = TextAlign.Center
+                                textAlign = TextAlign.Start
                             ),
                             cursorBrush = SolidColor(TijoriColors.Accent),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
-                            modifier = Modifier.widthIn(min = 64.dp, max = 260.dp)
+                            modifier = Modifier.width(IntrinsicSize.Min).widthIn(min = 32.dp, max = 240.dp)
                         )
                     }
                 }
@@ -346,6 +346,26 @@ fun QuickEntrySheet(
                         style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
                         color = TijoriColors.Accent
                     )
+                }
+                if (type == "split" && (evaluatedAmt ?: 0.0) > 0.0) {
+                    val tot = evaluatedAmt ?: 0.0
+                    val mineNow = evaluateAmountExpr(myShareTxt) ?: 0.0
+                    val friendsNow = splitPeople.sumOf { evaluateAmountExpr(it.amountTxt) ?: 0.0 }
+                    val rem = round((tot - mineNow - friendsNow) * 100.0) / 100.0
+                    val (pillTxt, pillBg, pillCol) = when {
+                        abs(rem) <= 1.0 -> Triple("Balanced ✓", TijoriColors.AccentSoft, TijoriColors.Free)
+                        rem > 1.0 -> Triple("${fmtRs(rem)} left to assign", TijoriColors.KitchenSoft, TijoriColors.Committed)
+                        else -> Triple("Over by ${fmtRs(abs(rem))}", TijoriColors.DueSoft, TijoriColors.Due)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Surface(shape = RoundedCornerShape(999.dp), color = pillBg) {
+                        Text(
+                            text = pillTxt,
+                            style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                            color = pillCol,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                        )
+                    }
                 }
             }
 
@@ -516,12 +536,19 @@ fun QuickEntrySheet(
                         Surface(
                             onClick = {
                                 val mine = evaluateAmountExpr(myShareTxt) ?: 0.0
-                                val rem = max(0.0, totalVal - mine)
-                                if (splitPeople.isNotEmpty()) {
-                                    val each = round((rem / splitPeople.size) * 100.0) / 100.0
-                                    for (i in splitPeople.indices) {
-                                        val put = if (i == splitPeople.lastIndex) round((rem - each * (splitPeople.size - 1)) * 100.0) / 100.0 else each
-                                        splitPeople[i] = splitPeople[i].copy(amountTxt = formatCleanNum(max(0.0, put)))
+                                val filledFriendsSum = splitPeople.sumOf { evaluateAmountExpr(it.amountTxt) ?: 0.0 }
+                                val rem = round((totalVal - mine - filledFriendsSum) * 100.0) / 100.0
+                                if (rem > 0.5) {
+                                    val emptyIndices = splitPeople.indices.filter { (evaluateAmountExpr(splitPeople[it].amountTxt) ?: 0.0) <= 0.0 }
+                                    if (emptyIndices.isNotEmpty()) {
+                                        val each = round((rem / emptyIndices.size) * 100.0) / 100.0
+                                        emptyIndices.forEachIndexed { pos, idx ->
+                                            val put = if (pos == emptyIndices.lastIndex) round((rem - each * (emptyIndices.size - 1)) * 100.0) / 100.0 else each
+                                            splitPeople[idx] = splitPeople[idx].copy(amountTxt = formatCleanNum(max(0.0, put)))
+                                        }
+                                    } else {
+                                        // All friends filled -> add remaining directly to Your share
+                                        myShareTxt = formatCleanNum(round((mine + rem) * 100.0) / 100.0)
                                     }
                                 }
                             },
@@ -576,22 +603,21 @@ fun QuickEntrySheet(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        TextButton(onClick = { splitPeople.add(SplitPersonInput()) }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(
+                            onClick = { splitPeople.add(SplitPersonInput()) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
                             Icon(Icons.Rounded.Add, contentDescription = null, tint = TijoriColors.Accent, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Add person", fontSize = 12.5.sp, color = TijoriColors.Accent)
                         }
                         if (knownPeople.isNotEmpty()) {
                             Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                knownPeople.take(4).forEach { p ->
+                                knownPeople.forEach { p ->
                                     Surface(
                                         onClick = {
                                             val emptyIdx = splitPeople.indexOfFirst { it.name.isBlank() }
@@ -601,7 +627,7 @@ fun QuickEntrySheet(
                                         shape = RoundedCornerShape(999.dp),
                                         color = TijoriColors.SurfaceAlt
                                     ) {
-                                        Text(p, fontSize = 11.5.sp, color = TijoriColors.Text, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                                        Text(p, fontSize = 12.sp, color = TijoriColors.Text, modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp))
                                     }
                                 }
                             }

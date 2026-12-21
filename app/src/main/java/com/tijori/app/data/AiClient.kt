@@ -848,4 +848,165 @@ object AiClient {
 
     internal fun parseJsonObjectShared(raw: String): JsonObject? = parseJsonObject(raw)
 
+
+    // ═══════════════════════════════════════════════════════════════
+    // STAGE 4: BATCHED LLM CATEGORY CLASSIFIER (gemini-3.5-flash-lite)
+    // ═══════════════════════════════════════════════════════════════
+    fun classifyPendingPhrasesBatch(batch: List<BatchClassifyItem>): List<BatchClassifyOutcome> {
+        if (batch.isEmpty()) return emptyList()
+        val userPrompt = CategoryBatchClassifier.buildUserPrompt(batch)
+        for ((provider, model) in FAST_ENTRY_CHAIN) {
+            try {
+                val (raw, _) = callModelWithRotation(
+                    provider = provider,
+                    model = model,
+                    systemText = CategoryBatchClassifier.SYSTEM_PROMPT,
+                    userText = userPrompt,
+                    imageB64 = null,
+                    expectJson = true,
+                    maxTokens = 2500
+                )
+                if (raw.isNullOrBlank()) continue
+                val parsed = CategoryBatchClassifier.parseAndValidateResponse(raw, batch)
+                if (parsed.isNotEmpty()) return parsed
+            } catch (ignored: Exception) {}
+        }
+        return emptyList()
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // STAGE 5: ANALYST V2 (gemini-4-hydrogen + Strict Validator + Retry + Template Fallback)
+    // ═══════════════════════════════════════════════════════════════
+    fun generateAnalystV2(
+        bundle: FactsBundle,
+        entries: List<Entry>,
+        dismissedKinds: Set<FactKind> = emptySet()
+    ): AnalystV2Doc {
+        // Quiet day: zero LLM call!
+        if (bundle.isQuietDay) {
+            lastAnalysisDiagnostic = "Quiet day · skipped LLM (offline template)"
+            return AnalystV2.buildTemplateFallback(bundle)
+        }
+
+        val trace = mutableListOf<String>()
+        for ((provider, model) in DEEP_ANALYSIS_CHAIN) {
+            val label = model.substringAfterLast("/").removeSuffix(":free")
+            val thinkLvl = if (provider == "gemini" && model.startsWith("gemini-4")) "HIGH" else null
+            val maxTok = if (provider == "gemini") 65536 else 8192
+
+            var retryFeedback: String? = null
+            for (attempt in 0..1) {
+                try {
+                    val userPrompt = AnalystV2.buildUserPrompt(
+                        bundle = bundle,
+                        entries = entries,
+                        dismissedKinds = dismissedKinds,
+                        retryFeedback = retryFeedback
+                    )
+                    val (raw, diag) = callModelWithRotation(
+                        provider = provider,
+                        model = model,
+                        systemText = AnalystV2.SYSTEM_PROMPT,
+                        userText = userPrompt,
+                        imageB64 = null,
+                        expectJson = true,
+                        maxTokens = maxTok,
+                        thinkingLevel = thinkLvl
+                    )
+                    if (raw.isNullOrBlank()) {
+                        trace.add("$label: $diag")
+                        break
+                    }
+                    val validation = AnalystV2.parseAndValidate(raw, bundle, label)
+                    if (validation.valid && validation.doc != null) {
+                        lastAnalysisDiagnostic = AiModelRouter.formatDiagnostic(label, AiModelRouter.PRIMARY_ANALYST_MODEL, thinkLvl, trace)
+                        return validation.doc
+                    } else {
+                        val errStr = validation.errors.joinToString("; ").take(180)
+                        if (attempt == 0) {
+                            retryFeedback = errStr
+                        } else {
+                            trace.add("$label: validation failed ($errStr)")
+                        }
+                    }
+                } catch (e: Exception) {
+                    trace.add("$label: ${e.message ?: "error"}")
+                    break
+                }
+            }
+        }
+
+        // Deterministic offline template fallback if every model fails or rejects validation
+        lastAnalysisDiagnostic = "template fallback · ${trace.joinToString(" | ")}".take(320)
+        return AnalystV2.buildTemplateFallback(bundle)
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // WEEKLY TALLY AI DETECTIVE (Runs ONLY on unmatched leftovers, masked!)
+    // ═══════════════════════════════════════════════════════════════
+    fun runTallyDetective(session: TallySessionResult): List<AiDetectiveProposal> {
+        if (session.missingInTijori.isEmpty() && session.missingOnStatement.isEmpty()) return emptyList()
+
+        val stmtLines = session.missingInTijori.take(20).joinToString("\n") { r ->
+            val masked = SmsBankParser.maskSensitiveDigits(r.description)
+            "${r.id}|${r.sourceName}|${r.date}|${r.timeLabel}|${r.direction}|Rs.${r.amount}|$masked"
+        }.ifBlank { "(none)" }
+
+        val entryLines = session.missingOnStatement.take(20).joinToString("\n") { e ->
+            "${e.id}|${e.date}|${e.type}|Rs.${e.totalAmount ?: e.amount}|${e.category}|${e.note.take(40)}"
+        }.ifBlank { "(none)" }
+
+        val prompt = """
+            You are Tijori's reconciliation detective inspecting ONLY the unmatched leftovers from a weekly bank/wallet tally in Nepal.
+            Never invent transactions. Look one by one for:
+            - LINK_PAIR: a statement row that likely matches a Tijori entry despite small fee/rounding/date difference
+            - MISSING_IN_TIJORI: a real statement expense/fee the user forgot to log
+            - LIKELY_DUPLICATE: an entry logged twice in Tijori when bank debited once
+            - WRONG_ACCOUNT: an entry in Tijori Bank that might actually be Credit Card or another wallet
+            - WALLET_FLOAT: an internal wallet/bank transfer or float
+
+            UNMATCHED STATEMENT ROWS:
+            $stmtLines
+
+            UNMATCHED TIJORI BANK ENTRIES:
+            $entryLines
+
+            Respond ONLY with valid JSON:
+            {"proposals":[{"kind":"LINK_PAIR|MISSING_IN_TIJORI|LIKELY_DUPLICATE|WRONG_ACCOUNT|WALLET_FLOAT","statementRowId":"id or null","entryId":"id or null","title":"short <=45 chars","detail":"1 concise sentence","suggestedAmount":null}]}
+        """.trimIndent()
+
+        for ((provider, model) in FAST_ENTRY_CHAIN) {
+            try {
+                val (raw, _) = callModelWithRotation(
+                    provider = provider,
+                    model = model,
+                    systemText = "You reconcile unmatched Nepali bank statement lines against personal ledger entries into strict JSON.",
+                    userText = prompt,
+                    imageB64 = null,
+                    expectJson = true,
+                    maxTokens = 2500
+                )
+                if (raw.isNullOrBlank()) continue
+                val obj = parseJsonObject(raw) ?: continue
+                val arr = obj.getAsJsonArray("proposals") ?: continue
+                val out = arr.mapNotNull { el ->
+                    val o = try { el.asJsonObject } catch (ignored: Exception) { return@mapNotNull null }
+                    val kind = o.get("kind")?.asString?.trim()?.uppercase().orEmpty()
+                    val title = o.get("title")?.asString?.trim().orEmpty()
+                    if (kind.isBlank() || title.isBlank()) return@mapNotNull null
+                    AiDetectiveProposal(
+                        kind = kind,
+                        statementRowId = o.get("statementRowId")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() },
+                        entryId = o.get("entryId")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() },
+                        title = title,
+                        detail = o.get("detail")?.asString?.trim().orEmpty(),
+                        suggestedAmount = o.get("suggestedAmount")?.takeIf { !it.isJsonNull }?.asDouble
+                    )
+                }
+                if (out.isNotEmpty()) return out
+            } catch (ignored: Exception) {}
+        }
+        return emptyList()
+    }
+
 }

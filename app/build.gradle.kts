@@ -12,8 +12,8 @@ android {
         applicationId = "com.tijori.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "2.1.0-stage3"
+        versionCode = 9
+        versionName = "2.2.0"
     }
 
     buildTypes {
@@ -67,6 +67,7 @@ dependencies {
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 
     testImplementation("junit:junit:4.13.2")
 }

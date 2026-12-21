@@ -127,6 +127,13 @@ fun LedgerScreen(vm: TijoriViewModel) {
                         }
                     }
                     Surface(
+                        onClick = { vm.openTallyScreen() },
+                        shape = RoundedCornerShape(999.dp),
+                        color = TijoriColors.Surface
+                    ) {
+                        Text("Tally", fontSize = 11.5.sp, color = TijoriColors.Committed, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                    }
+                    Surface(
                         onClick = { vm.openResortHistoryPreview() },
                         shape = RoundedCornerShape(999.dp),
                         color = TijoriColors.Surface
