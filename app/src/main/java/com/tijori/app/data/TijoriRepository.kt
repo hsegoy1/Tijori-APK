@@ -1159,8 +1159,8 @@ class TijoriRepository(private val appContext: Context) {
             FactKind.values().firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
         }.toSet()
 
-    fun dismissFactId(factId: String) {
-        val next = (getDismissedFactIds() + factId).takeLast(120)
+   fun dismissFactId(factId: String) {
+        val next = (getDismissedFactIds() + factId).toList().takeLast(120)
         db.putKv("dismissed_fact_ids", next.joinToString(","))
         reloadFromLocal()
     }
