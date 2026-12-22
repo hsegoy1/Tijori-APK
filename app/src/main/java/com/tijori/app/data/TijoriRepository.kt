@@ -1722,7 +1722,9 @@ class TijoriRepository(private val appContext: Context) {
 
     fun loadCaReportLocal(periodType: String): CaReportDoc? {
         val raw = db.getKv("ca_report_$periodType") ?: return null
-        return try { gson.fromJson(raw, CaReportDoc::class.java) } catch (ignored: Exception) { null }
+        return try {
+            gson.fromJson(raw, CaReportDoc::class.java)?.let { CaAnalystEngine.sanitizeReport(it) }
+        } catch (ignored: Exception) { null }
     }
 
     fun loadSavedStatementBatchLocal(): SavedStatementBatch? {
@@ -1839,7 +1841,7 @@ class TijoriRepository(private val appContext: Context) {
         val raw = db.getKv("ca_report_archive_map") ?: return emptyList()
         val t = object : com.google.gson.reflect.TypeToken<Map<String, CaReportDoc>>() {}.type
         val map: Map<String, CaReportDoc> = try { gson.fromJson(raw, t) ?: emptyMap() } catch (ignored: Exception) { emptyMap() }
-        return map.values.sortedByDescending { it.generatedAt.ifBlank { it.asOfDate } }
+        return map.values.map { CaAnalystEngine.sanitizeReport(it) }.sortedByDescending { it.generatedAt.ifBlank { it.asOfDate } }
     }
 
     private fun archiveCaReportAndSync(doc: CaReportDoc) {

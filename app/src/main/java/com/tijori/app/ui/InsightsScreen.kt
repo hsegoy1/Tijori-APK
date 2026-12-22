@@ -109,45 +109,70 @@ fun InsightsScreen(vm: TijoriViewModel) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column {
-                Text("Personal CA", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
-                Text("Finance · Liquidity · Cashflow Advisor", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Personal CA",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TijoriColors.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Finance · Cashflow Advisor",
+                    fontSize = 11.5.sp,
+                    color = TijoriColors.TextDim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 if (caArchive.isNotEmpty()) {
                     Surface(
                         onClick = { showArchiveSheet = true },
                         shape = RoundedCornerShape(999.dp),
                         color = TijoriColors.SurfaceV2
                     ) {
-                        Text("Archive (${caArchive.size})", fontSize = 11.5.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp))
+                        Text(
+                            text = "Archive (${caArchive.size})",
+                            fontSize = 11.5.sp,
+                            color = TijoriColors.TextDim,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
                     }
                 }
-            Surface(
-                onClick = { if (!isRegen) vm.regenerateInsight(period) },
-                shape = RoundedCornerShape(999.dp),
-                color = TijoriColors.SurfaceV2
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Surface(
+                    onClick = { if (!isRegen) vm.regenerateInsight(period) },
+                    shape = RoundedCornerShape(999.dp),
+                    color = TijoriColors.SurfaceV2
                 ) {
-                    if (isRegen) {
-                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = TijoriColors.Free)
-                    } else {
-                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = TijoriColors.Free, modifier = Modifier.size(15.dp))
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (isRegen) {
+                            CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = TijoriColors.Free)
+                        } else {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = TijoriColors.Free, modifier = Modifier.size(14.dp))
+                        }
+                        Text(
+                            text = if (isRegen) "Auditing…" else "Run AI",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TijoriColors.Ink,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
-                    Text(
-                        text = if (isRegen) "Auditing…" else "Run CA AI",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TijoriColors.Ink
-                    )
                 }
-            }
             }
         }
 
@@ -389,6 +414,22 @@ private fun DailyCaContent(
         if (report.findings.isNotEmpty()) {
             CaFindingsList(report.findings, onFindingTap, onFindingAction)
         }
+
+        if (report.watchlist.isNotEmpty()) {
+            CaWatchlistCard(report.watchlist)
+        }
+    }
+}
+
+@Composable
+private fun CaWatchlistCard(items: List<String>) {
+    Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("CA Watchlist", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Owed)
+            items.forEach { w ->
+                Text("• $w", fontSize = 13.sp, color = TijoriColors.Ink, lineHeight = 18.sp)
+            }
+        }
     }
 }
 
@@ -588,6 +629,10 @@ private fun WeeklyCaContent(
 
         if (report.findings.isNotEmpty()) {
             CaFindingsList(report.findings, onFindingTap, onFindingAction)
+        }
+
+        if (report.watchlist.isNotEmpty()) {
+            CaWatchlistCard(report.watchlist)
         }
     }
 }

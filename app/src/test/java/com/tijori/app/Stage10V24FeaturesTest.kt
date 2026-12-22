@@ -2,6 +2,8 @@ package com.tijori.app
 
 import com.tijori.app.data.AccountWatermark
 import com.tijori.app.data.AtmCashEngine
+import com.tijori.app.data.CaAnalystEngine
+import com.tijori.app.data.CaReportDoc
 import com.tijori.app.data.Entry
 import com.tijori.app.data.FinanceEngine
 import com.tijori.app.data.MerchantAlias
@@ -186,4 +188,46 @@ class Stage10V24FeaturesTest {
         assertTrue(radar.items.any { it.kind == "RENT" })
         assertEquals(17000.0, radar.totalExpected, 0.01)
     }
+
+    @Test
+    fun caSanitizerHealsEmbeddedFindingsAndWatchlistInsideExecutiveBrief() {
+        val corruptedBrief = """
+            No spend today vs 1.3k baseline. Free cash 551k after earmarking 34.4k for dues.
+
+            Liquidity strong: 551k free cash covers 16.2 months.
+
+            Daily burn zero vs 1.3k baseline; 14-day median variable 675/day.
+
+            Month-end forecast 42.3k. Runway holds at 16.2m.
+
+            [{"kind":"PRIORITY","title":"Two months rent arrears 24.3k","analysis":"Rent unpaid for Kartik and Mangsir.","actionNote":"Pay both months.","action":"MARK_RENT_PAID","evidenceIds":[]},{"kind":"RISK","title":"Receivables 27.2k ageing","analysis":"Four counterparties owe 27,215.","actionNote":"Send reminders.","action":"DRAFT_REMINDER","evidenceIds":["101"]}]
+
+            ["Rent payment execution for 2 months","Ranjan receivable collection"]
+        """.trimIndent()
+
+        val healed = CaAnalystEngine.sanitizeReport(
+            CaReportDoc(
+                periodType = "daily",
+                headline = "Zero spend Tuesday",
+                executiveBrief = corruptedBrief
+            )
+        )
+        assertFalse(healed.executiveBrief.contains("[{\"kind\""))
+        assertFalse(healed.executiveBrief.contains("[\"Rent"))
+        assertEquals("No spend today vs 1.3k baseline. Free cash 551k after earmarking 34.4k for dues.", healed.executiveBrief)
+        assertEquals("Liquidity strong: 551k free cash covers 16.2 months.", healed.shelfCommentary)
+        assertEquals("Daily burn zero vs 1.3k baseline; 14-day median variable 675/day.", healed.paceOrStructureNote)
+        assertEquals("Month-end forecast 42.3k. Runway holds at 16.2m.", healed.forecastOrAnnualNote)
+        assertEquals(2, healed.findings.size)
+        assertEquals("PRIORITY", healed.findings[0].kind)
+        assertEquals("MARK_RENT_PAID", healed.findings[0].action)
+        assertEquals(listOf("101"), healed.findings[1].evidenceIds)
+        assertEquals(2, healed.watchlist.size)
+
+        val schema = CaAnalystEngine.buildGeminiResponseSchema()
+        assertEquals("OBJECT", schema.get("type").asString)
+        assertTrue(schema.getAsJsonObject("properties").has("findings"))
+        assertTrue(schema.getAsJsonObject("properties").has("watchlist"))
+    }
+
 }

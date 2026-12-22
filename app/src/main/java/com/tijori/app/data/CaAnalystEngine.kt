@@ -1,6 +1,8 @@
 package com.tijori.app.data
 
 import com.google.gson.Gson
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.time.Instant
 import java.util.Locale
@@ -39,6 +41,65 @@ object CaAnalystEngine {
     private val gson = Gson()
     private val VALID_KINDS = setOf("PRIORITY", "LEAK", "RISK", "EFFICIENCY", "WIN")
     private val VALID_ACTIONS = setOf("MARK_RENT_PAID", "PAY_CARD", "DRAFT_REMINDER", "OPEN_TALLY", "OPEN_ENTRIES", "NONE")
+
+    /**
+     * Strict Gemini Structured Output schema (generationConfig.responseSchema).
+     * Guarantees Gemini NEVER collapses findings/watchlist arrays or chart notes into executiveBrief.
+     */
+    fun buildGeminiResponseSchema(): JsonObject {
+        fun strSchema(): JsonObject = JsonObject().apply { addProperty("type", "STRING") }
+        val findingProps = JsonObject().apply {
+            add("kind", JsonObject().apply {
+                addProperty("type", "STRING")
+                add("enum", JsonArray().apply {
+                    listOf("PRIORITY", "LEAK", "RISK", "EFFICIENCY", "WIN").forEach { add(it) }
+                })
+            })
+            add("title", strSchema())
+            add("analysis", strSchema())
+            add("actionNote", strSchema())
+            add("action", JsonObject().apply {
+                addProperty("type", "STRING")
+                add("enum", JsonArray().apply {
+                    listOf("MARK_RENT_PAID", "PAY_CARD", "DRAFT_REMINDER", "OPEN_TALLY", "OPEN_ENTRIES", "NONE").forEach { add(it) }
+                })
+            })
+            add("evidenceIds", JsonObject().apply {
+                addProperty("type", "ARRAY")
+                add("items", strSchema())
+            })
+        }
+        val findingSchema = JsonObject().apply {
+            addProperty("type", "OBJECT")
+            add("properties", findingProps)
+            add("required", JsonArray().apply {
+                listOf("kind", "title", "analysis", "actionNote", "action", "evidenceIds").forEach { add(it) }
+            })
+        }
+        val rootProps = JsonObject().apply {
+            add("headline", strSchema())
+            add("executiveBrief", strSchema())
+            add("shelfCommentary", strSchema())
+            add("paceOrStructureNote", strSchema())
+            add("forecastOrAnnualNote", strSchema())
+            add("findings", JsonObject().apply {
+                addProperty("type", "ARRAY")
+                add("items", findingSchema)
+            })
+            add("watchlist", JsonObject().apply {
+                addProperty("type", "ARRAY")
+                add("items", strSchema())
+            })
+        }
+        return JsonObject().apply {
+            addProperty("type", "OBJECT")
+            add("properties", rootProps)
+            add("required", JsonArray().apply {
+                listOf("headline", "executiveBrief", "shelfCommentary", "paceOrStructureNote", "forecastOrAnnualNote", "findings", "watchlist").forEach { add(it) }
+            })
+        }
+    }
+
 
     val SYSTEM_PROMPT = """
         You are a sharp, calm Personal Chartered Accountant, Economist, and Financial Advisor inside Tijori for a salaried professional in Kathmandu, Nepal (currency: NPR / Rs.).
@@ -215,21 +276,134 @@ object CaAnalystEngine {
             try { restoreAliases(it.asString).takeIf { s -> s.isNotBlank() } } catch (ignored: Exception) { null }
         }?.take(4).orEmpty()
 
-        return CaReportDoc(
-            periodType = bundle.periodType,
-            asOfDate = bundle.asOfDate,
-            generatedAt = Instant.now().toString(),
-            model = modelLabel,
-            keySlotUsed = keySlot,
-            isOfflineFallback = false,
-            headline = headline.ifBlank { "Financial Review" },
+        return sanitizeReport(
+            CaReportDoc(
+                periodType = bundle.periodType,
+                asOfDate = bundle.asOfDate,
+                generatedAt = Instant.now().toString(),
+                model = modelLabel,
+                keySlotUsed = keySlot,
+                isOfflineFallback = false,
+                headline = headline.ifBlank { "Financial Review" },
+                executiveBrief = brief,
+                shelfCommentary = restoreAliases(obj.get("shelfCommentary")?.asString.orEmpty()),
+                paceOrStructureNote = restoreAliases(obj.get("paceOrStructureNote")?.asString.orEmpty()),
+                forecastOrAnnualNote = restoreAliases(obj.get("forecastOrAnnualNote")?.asString.orEmpty()),
+                findings = findings,
+                watchlist = watch
+            )
+        )
+    }
+
+    /**
+     * Defensive sanitizer & auto-healer:
+     * If a model (or an already-cached v2.4 report) packed raw JSON arrays (findings/watchlist) or
+     * multiple chart-note paragraphs inside `executiveBrief`, extracts them cleanly into the real
+     * structured fields so raw JSON NEVER leaks onto the Insights screen.
+     */
+    fun sanitizeReport(doc: CaReportDoc): CaReportDoc {
+        var brief = doc.executiveBrief.trim()
+        var shelf = doc.shelfCommentary.trim()
+        var pace = doc.paceOrStructureNote.trim()
+        var forecast = doc.forecastOrAnnualNote.trim()
+        var findings = doc.findings
+        var watch = doc.watchlist
+
+        // 1. Extract any embedded JSON findings array ([{"kind":...}]) out of executiveBrief
+        val findingsStart = Regex("\\[\\s*\\{\\s*\"kind\"").find(brief)?.range?.first
+        if (findingsStart != null) {
+            val findingsEnd = findMatchingBracketEnd(brief, findingsStart)
+            if (findingsEnd > findingsStart) {
+                val arrStr = brief.substring(findingsStart, findingsEnd + 1)
+                if (findings.isEmpty()) {
+                    try {
+                        val arr = JsonParser.parseString(arrStr).asJsonArray
+                        findings = arr.mapNotNull { el ->
+                            val fo = try { el.asJsonObject } catch (ignored: Exception) { return@mapNotNull null }
+                            val t = fo.get("title")?.asString?.trim().orEmpty()
+                            val a = fo.get("analysis")?.asString?.trim().orEmpty()
+                            if (t.isBlank() && a.isBlank()) return@mapNotNull null
+                            val rawKind = fo.get("kind")?.asString?.trim()?.uppercase(Locale.US).orEmpty()
+                            val rawAct = fo.get("action")?.asString?.trim()?.uppercase(Locale.US).orEmpty()
+                            val evIds = fo.getAsJsonArray("evidenceIds")?.mapNotNull {
+                                try { it.asString.trim().takeIf { s -> s.isNotBlank() } } catch (ignored: Exception) { null }
+                            }.orEmpty()
+                            CaFinding(
+                                kind = if (rawKind in VALID_KINDS) rawKind else "EFFICIENCY",
+                                title = t,
+                                analysis = a,
+                                actionNote = fo.get("actionNote")?.asString?.trim().orEmpty(),
+                                action = if (rawAct in VALID_ACTIONS) rawAct else "NONE",
+                                evidenceIds = evIds
+                            )
+                        }.take(5)
+                    } catch (ignored: Exception) {}
+                }
+                brief = (brief.substring(0, findingsStart) + "\n\n" + brief.substring(findingsEnd + 1)).trim()
+            }
+        }
+
+        // 2. Extract any trailing JSON string array (["...","..."]) into watchlist
+        val watchStart = Regex("\\[\\s*\"").find(brief)?.range?.first
+        if (watchStart != null) {
+            val watchEnd = findMatchingBracketEnd(brief, watchStart)
+            if (watchEnd > watchStart) {
+                val arrStr = brief.substring(watchStart, watchEnd + 1)
+                if (watch.isEmpty()) {
+                    try {
+                        val arr = JsonParser.parseString(arrStr).asJsonArray
+                        watch = arr.mapNotNull {
+                            try { it.asString.trim().takeIf { s -> s.isNotBlank() } } catch (ignored: Exception) { null }
+                        }.take(4)
+                    } catch (ignored: Exception) {}
+                }
+                brief = (brief.substring(0, watchStart) + "\n\n" + brief.substring(watchEnd + 1)).trim()
+            }
+        }
+
+        // 3. If chart-note fields are blank while brief has multiple separated paragraphs, distribute cleanly!
+        val paras = brief.split(Regex("\\n\\s*\\n")).map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("[") && !it.startsWith("{") }
+        if (paras.size >= 2 && shelf.isBlank() && pace.isBlank()) {
+            brief = paras[0]
+            shelf = paras.getOrElse(1) { "" }
+            pace = paras.getOrElse(2) { "" }
+            if (forecast.isBlank()) forecast = paras.getOrElse(3) { "" }
+        } else if (paras.isNotEmpty()) {
+            brief = paras.joinToString("\n\n")
+        }
+
+        return doc.copy(
             executiveBrief = brief,
-            shelfCommentary = restoreAliases(obj.get("shelfCommentary")?.asString.orEmpty()),
-            paceOrStructureNote = restoreAliases(obj.get("paceOrStructureNote")?.asString.orEmpty()),
-            forecastOrAnnualNote = restoreAliases(obj.get("forecastOrAnnualNote")?.asString.orEmpty()),
+            shelfCommentary = shelf,
+            paceOrStructureNote = pace,
+            forecastOrAnnualNote = forecast,
             findings = findings,
             watchlist = watch
         )
+    }
+
+    private fun findMatchingBracketEnd(s: String, openIdx: Int): Int {
+        var depth = 0
+        var inStr = false
+        var i = openIdx
+        while (i < s.length) {
+            val c = s[i]
+            if (inStr) {
+                if (c == '\\') { i += 2; continue }
+                if (c == '"') inStr = false
+                i++; continue
+            }
+            when (c) {
+                '"' -> inStr = true
+                '[' -> depth++
+                ']' -> {
+                    depth--
+                    if (depth == 0) return i
+                }
+            }
+            i++
+        }
+        return -1
     }
 
     fun buildOfflineCaFallback(bundle: FactsBundle, unmatchedSmsCount: Int = 0): CaReportDoc {

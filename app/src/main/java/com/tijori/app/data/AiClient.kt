@@ -628,7 +628,8 @@ object AiClient {
         imageB64: String?,
         expectJson: Boolean = true,
         maxTokens: Int = 4096,
-        thinkingLevel: String? = null
+        thinkingLevel: String? = null,
+        responseSchema: JsonObject? = null
     ): Pair<String?, String> {
         val endpoints = AiModelRouter.endpointsForGeminiKey(apiKey, model)
         var lastDiag = "Gemini error"
@@ -644,7 +645,8 @@ object AiClient {
                 expectJson = expectJson,
                 maxTokens = maxTokens,
                 thinkingLevel = thinkingLevel,
-                includeTemperature = !AiModelRouter.supportsThinkingConfig(model)
+                includeTemperature = !AiModelRouter.supportsThinkingConfig(model),
+                responseSchema = responseSchema
             )
             if (!firstTry.first.isNullOrBlank()) return firstTry.first to firstTry.second
 
@@ -652,7 +654,7 @@ object AiClient {
             lastDiag = firstTry.second
 
             // If thinkingConfig triggered HTTP 400, retry the SAME model once without thinkingConfig before falling back
-            if (AiModelRouter.shouldRetryWithoutThinkingConfig(code, thinkingLevel)) {
+            if (AiModelRouter.shouldRetryWithoutThinkingConfig(code, thinkingLevel) || (code == 400 && responseSchema != null)) {
                 val retry = executeGeminiOnce(
                     url = url,
                     apiKey = apiKey,
@@ -663,9 +665,10 @@ object AiClient {
                     expectJson = expectJson,
                     maxTokens = maxTokens,
                     thinkingLevel = null,
-                    includeTemperature = false
+                    includeTemperature = false,
+                    responseSchema = null
                 )
-                if (!retry.first.isNullOrBlank()) return retry.first to "${retry.second} (no-think retry)"
+                if (!retry.first.isNullOrBlank()) return retry.first to "${retry.second} (compat retry)"
                 lastDiag = retry.second
             }
 
@@ -685,7 +688,8 @@ object AiClient {
         expectJson: Boolean,
         maxTokens: Int,
         thinkingLevel: String?,
-        includeTemperature: Boolean
+        includeTemperature: Boolean,
+        responseSchema: JsonObject? = null
     ): Triple<String?, String, Int> {
         val parts = JsonArray().apply {
             add(JsonObject().apply { addProperty("text", userText) })
@@ -705,7 +709,10 @@ object AiClient {
         val genCfg = JsonObject().apply {
             if (includeTemperature) addProperty("temperature", 0.2)
             addProperty("maxOutputTokens", maxTokens)
-            if (expectJson) addProperty("responseMimeType", "application/json")
+            if (expectJson) {
+                addProperty("responseMimeType", "application/json")
+                if (responseSchema != null) add("responseSchema", responseSchema)
+            }
             if (!thinkingLevel.isNullOrBlank() && AiModelRouter.supportsThinkingConfig(model)) {
                 add("thinkingConfig", JsonObject().apply {
                     addProperty("thinkingLevel", thinkingLevel)
@@ -1077,7 +1084,8 @@ object AiClient {
                         imageB64 = null,
                         expectJson = true,
                         maxTokens = maxTok,
-                        thinkingLevel = thinkLvl
+                        thinkingLevel = thinkLvl,
+                        responseSchema = CaAnalystEngine.buildGeminiResponseSchema()
                     )
                 } else {
                     callOpenRouter(
