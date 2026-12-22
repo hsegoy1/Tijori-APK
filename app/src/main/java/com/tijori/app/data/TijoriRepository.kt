@@ -1633,7 +1633,9 @@ class TijoriRepository(private val appContext: Context) {
 
     suspend fun runTallyAiDetectiveNow(session: TallySessionResult): Result<List<AiDetectiveProposal>> = withContext(Dispatchers.IO) {
         try {
-            Result.success(AiClient.runTallyDetective(session))
+            val props = AiClient.runTallyDetective(session)
+            if (props != null) Result.success(props)
+            else Result.failure(RuntimeException("Heavy AI unavailable — queued for off-peak retry"))
         } catch (e: Exception) {
             Result.failure(e)
         }

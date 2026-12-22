@@ -583,6 +583,7 @@ private fun MetricTile(
     value: String,
     valueColor: androidx.compose.ui.graphics.Color,
     sub: String,
+    peekRawAmount: Double? = null,
     onClick: () -> Unit
 ) {
     Surface(
