@@ -489,7 +489,7 @@ object AiClient {
             "recentTransactions" to recent
         )
 
-        val allTime = FinanceEngine.searchAllTimeLedger(entries, userText)
+        val allTime = FinanceEngine.searchAllTimeLedger(entries, text)
         val allTimeBlock = if (allTime.matchedCount > 0) {
             val rows = allTime.topMatches.joinToString("; ") { "${it.date} ${it.note.take(28)} Rs.${it.amount.toInt()} (${it.account})" }
             "ALL-TIME LEDGER SEARCH (${allTime.queryTokens.joinToString(", ")}): ${allTime.matchedCount} matches from ${allTime.firstDate} to ${allTime.lastDate}, EXACT TOTAL = Rs.${allTime.totalAmount.toInt()}. Sample rows: $rows"

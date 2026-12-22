@@ -323,7 +323,7 @@ private fun FloatingEntryMode(
     // Parse spoken voice input (e.g. "250 petrol bank" or "180 momo cash") locally with zero API cost!
     LaunchedEffect(spokenPhrase) {
         val raw = spokenPhrase?.trim() ?: return@LaunchedEffect
-        val amtMatch = Regex("(\d+(?:\.\d+)?)").find(raw)
+        val amtMatch = Regex("(\\d+(?:\\.\\d+)?)").find(raw)
         if (amtMatch != null) {
             amountTxt = amtMatch.groupValues[1]
         }
@@ -334,10 +334,10 @@ private fun FloatingEntryMode(
             account = "Bank"
         }
         val cleanedNote = raw
-            .replace(Regex("\b(rs\.?|rupees|npr)\b", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("\b\d+(?:\.\d+)?\b"), " ")
-            .replace(Regex("\b(bank|credit card|card|via|from)\b", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("\s+"), " ")
+            .replace(Regex("\\b(rs\\.?|rupees|npr)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\b\\d+(?:\\.\\d+)?\\b"), " ")
+            .replace(Regex("\\b(bank|credit card|card|via|from)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\s+"), " ")
             .trim()
         if (cleanedNote.isNotBlank()) noteTxt = cleanedNote
         onConsumeSpoken()
