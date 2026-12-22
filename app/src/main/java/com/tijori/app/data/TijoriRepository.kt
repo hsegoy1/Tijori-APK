@@ -2,6 +2,7 @@ package com.tijori.app.data
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Telephony
 import androidx.work.Constraints
@@ -73,6 +74,15 @@ class TijoriRepository(private val appContext: Context) {
 
     private val _smsAiProposals = MutableStateFlow<List<AiDetectiveProposal>>(emptyList())
     val smsAiProposals: StateFlow<List<AiDetectiveProposal>> = _smsAiProposals.asStateFlow()
+
+    private val _caArchive = MutableStateFlow<List<CaReportDoc>>(emptyList())
+    val caArchive: StateFlow<List<CaReportDoc>> = _caArchive.asStateFlow()
+
+    private val _merchantAliases = MutableStateFlow<Map<String, MerchantAlias>>(emptyMap())
+    val merchantAliases: StateFlow<Map<String, MerchantAlias>> = _merchantAliases.asStateFlow()
+
+    private val _watermarks = MutableStateFlow<Map<String, AccountWatermark>>(emptyMap())
+    val watermarks: StateFlow<Map<String, AccountWatermark>> = _watermarks.asStateFlow()
 
     init {
         loadAndApplyApiKeys()
@@ -156,6 +166,9 @@ class TijoriRepository(private val appContext: Context) {
         _caReports.value = caMap
         _savedStatementBatch.value = loadSavedStatementBatchLocal()
         _smsAiProposals.value = loadSmsAiProposalsLocal()
+        _caArchive.value = loadCaArchiveLocal()
+        _merchantAliases.value = loadMerchantAliasesLocal()
+        _watermarks.value = loadWatermarksLocal()
         WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap, _kitchen.value)
     }
 
@@ -182,17 +195,36 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     fun classifyEntryOffline(entry: Entry): Entry {
+        // Description-driven ATM withdrawal detection (e.g. "ATM", "ATM withdrawal 5000")
+        if (entry.type == "expense" && AtmCashEngine.isAtmWithdrawalDescription(entry.note)) {
+            return entry.copy(
+                type = AtmCashEngine.TYPE_ATM_WITHDRAWAL,
+                account = "Bank",
+                category = "Home and bills",
+                subcategory = "Household",
+                categoryId = "home_bills.household",
+                catSource = CatSource.WORDLIST.name,
+                catSure = true,
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION
+            )
+        }
         if (entry.type != "expense" && entry.type != "split") return entry
-        val curSrc = CatSource.fromString(entry.catSource)
+
+        // Description-driven ATM cash spend: standalone word "cash" routes to ATM Cash envelope (no Bank double-deduct!)
+        val isCashSpend = AtmCashEngine.isStandaloneCashDescription(entry.note)
+        val effectiveAccount = if (isCashSpend) AtmCashEngine.ACCOUNT_ATM_CASH else entry.account
+        val noteForCat = if (isCashSpend) AtmCashEngine.stripCashWordForClassification(entry.note) else entry.note
+        val entryWithAcc = entry.copy(account = effectiveAccount)
+        val curSrc = CatSource.fromString(entryWithAcc.catSource)
         if (curSrc == CatSource.USER) {
-            val cid = entry.categoryId ?: CategoryEngine.findIdByDisplay(entry.category, entry.subcategory)
+            val cid = entryWithAcc.categoryId ?: CategoryEngine.findIdByDisplay(entryWithAcc.category, entryWithAcc.subcategory)
             val def = CategoryEngine.defById(cid)
-            val norm = CategoryEngine.normalizePhrase(entry.note)
+            val norm = CategoryEngine.normalizePhrase(noteForCat)
             if (norm.key.isNotBlank()) {
                 val rule = PhraseRule(
                     phraseKey = norm.key,
                     categoryId = def.id,
-                    tags = entry.tags,
+                    tags = entryWithAcc.tags,
                     source = CatSource.USER_RULE.name,
                     hits = 1,
                     updatedAt = System.currentTimeMillis()
@@ -200,7 +232,7 @@ class TijoriRepository(private val appContext: Context) {
                 db.upsertPhraseRule(rule)
                 db.enqueueSyncOp("UPSERT_PHRASE_RULE", rule.phraseKey, gson.toJson(rule))
             }
-            return entry.copy(
+            return entryWithAcc.copy(
                 category = def.group,
                 subcategory = def.sub,
                 categoryId = def.id,
@@ -209,21 +241,21 @@ class TijoriRepository(private val appContext: Context) {
                 taxonomyVer = CategoryEngine.TAXONOMY_VERSION
             )
         }
-        val norm = CategoryEngine.normalizePhrase(entry.note)
+        val norm = CategoryEngine.normalizePhrase(noteForCat)
         val rules = db.getAllPhraseRules()
         val ftsIds = db.searchFtsCandidateIds(norm.tokens)
         val allEntries = _entries.value
         val candidates = if (ftsIds.isNotEmpty()) allEntries.filter { it.id in ftsIds } else allEntries
-        val result = CategoryEngine.classifyOffline(entry.note, rules, candidates)
+        val result = CategoryEngine.classifyOffline(noteForCat, rules, candidates)
         result.matchedRuleKey?.let { db.incrementPhraseRuleHit(it) }
-        return entry.copy(
+        return entryWithAcc.copy(
             category = result.group,
             subcategory = result.sub,
             categoryId = result.categoryId,
             catSource = result.source.name,
             catSure = result.sure,
             tags = result.tags,
-            legacyCategory = entry.legacyCategory ?: "${entry.category} / ${entry.subcategory}",
+            legacyCategory = entryWithAcc.legacyCategory ?: "${entryWithAcc.category} / ${entryWithAcc.subcategory}",
             taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
             isMixed = result.isMixed
         )
@@ -241,11 +273,17 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     fun addEntriesOfflineFirst(list: List<Entry>) {
+        val preparedList = mutableListOf<Entry>()
         for (e in list) {
             val prepared = classifyEntryOffline(e)
             val pending = prepared.copy(syncStatus = "PENDING")
             db.upsertEntry(pending)
             db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
+            preparedList.add(pending)
+        }
+        for (p in FinanceEngine.dedupeSplitGroups(preparedList)) {
+            maybeCreatePlateDraftForEntry(p)
+            autoMatchSmsAlertsWithEntry(p)
         }
         reloadFromLocal()
         scheduleBackgroundSync()
@@ -473,6 +511,15 @@ class TijoriRepository(private val appContext: Context) {
                         val v = gson.fromJson(op.payloadJson, FirestoreRestClient.RemoteAiKeyVault::class.java)
                         FirestoreRestClient.saveAiKeyVault(v)
                     }
+                    "SAVE_CA_ARCHIVE" -> {
+                        FirestoreRestClient.saveCaReportArchive(op.docId, op.payloadJson)
+                    }
+                    "SAVE_MERCHANT_ALIASES" -> {
+                        FirestoreRestClient.saveConfigBlob("merchant_aliases", op.payloadJson)
+                    }
+                    "SAVE_WATERMARKS" -> {
+                        FirestoreRestClient.saveConfigBlob("tally_watermarks", op.payloadJson)
+                    }
                 }
                 db.deleteSyncOp(op.opId)
             }
@@ -508,6 +555,27 @@ class TijoriRepository(private val appContext: Context) {
                         }
                         loadAndApplyApiKeys()
                     }
+                }
+            } catch (ignored: Exception) {}
+
+            try {
+                val remoteArchive = FirestoreRestClient.fetchCaReportArchive()
+                if (remoteArchive.isNotEmpty()) mergeRemoteCaArchive(remoteArchive)
+            } catch (ignored: Exception) {}
+
+            try {
+                val remoteAliases = FirestoreRestClient.fetchConfigBlob("merchant_aliases")
+                if (remoteAliases != null && remoteAliases.second > db.getKv("merchant_aliases_updated_at").orEmpty()) {
+                    db.putKv("merchant_aliases_json", remoteAliases.first)
+                    db.putKv("merchant_aliases_updated_at", remoteAliases.second)
+                }
+            } catch (ignored: Exception) {}
+
+            try {
+                val remoteWm = FirestoreRestClient.fetchConfigBlob("tally_watermarks")
+                if (remoteWm != null && remoteWm.second > db.getKv("tally_watermarks_updated_at").orEmpty()) {
+                    db.putKv("tally_watermarks_json", remoteWm.first)
+                    db.putKv("tally_watermarks_updated_at", remoteWm.second)
                 }
             } catch (ignored: Exception) {}
 
@@ -560,12 +628,15 @@ class TijoriRepository(private val appContext: Context) {
                 ?.filter { it.isBankFee }
                 ?.sumOf { it.amount } ?: 0.0
 
-            val doc = AiClient.generateCaReport(bundle, _entries.value, unmatchedSms, bankFees)
+            val priorArchive = loadCaArchiveLocal().filter { it.periodType == periodType || it.periodType == "monthly" }.take(3)
+            val radar = getUpcoming14DayRadar()
+            val doc = AiClient.generateCaReport(bundle, _entries.value, unmatchedSms, bankFees, priorArchive, radar.summaryLine)
             if (AiClient.lastAnalysisDiagnostic.isNotBlank()) {
                 db.putKv("last_ai_diag", AiClient.lastAnalysisDiagnostic)
             }
             if (doc != null) {
                 saveCaReportLocal(periodType, doc)
+                archiveCaReportAndSync(doc)
                 db.putKv("last_auto_${periodType}_key", currentPeriodCycleKey(periodType))
                 db.putKv("last_auto_insight_at", Instant.now().toString())
                 db.putKv("ca_pending_$periodType", "0")
@@ -1367,7 +1438,9 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     fun ingestIncomingSms(sender: String, body: String, timestampMs: Long) {
-        val parsed = SmsBankParser.parseSms(sender, body, timestampMs, getOwnPhoneSet()) ?: return
+        val rawParsed = SmsBankParser.parseSms(sender, body, timestampMs, getOwnPhoneSet()) ?: return
+        val decodedName = MerchantAliasEngine.decodeDescription(rawParsed.merchant, rawParsed.recipientPhone, _merchantAliases.value)
+        val parsed = rawParsed.copy(merchant = decodedName)
         val existing = loadSmsAlertsLocal()
         if (existing.any { it.id == parsed.id }) return
         val matched = matchSmsAgainstEntries(parsed, _entries.value)
@@ -1394,7 +1467,8 @@ class TijoriRepository(private val appContext: Context) {
                     val sender = c.getString(0).orEmpty()
                     val body = c.getString(1).orEmpty()
                     val ts = c.getLong(2)
-                    val parsed = SmsBankParser.parseSms(sender, body, ts, ownPhones) ?: continue
+                    val rawP = SmsBankParser.parseSms(sender, body, ts, ownPhones) ?: continue
+                    val parsed = rawP.copy(merchant = MerchantAliasEngine.decodeDescription(rawP.merchant, rawP.recipientPhone, _merchantAliases.value))
                     if (parsed.id !in existing) {
                         existing[parsed.id] = matchSmsAgainstEntries(parsed, _entries.value)
                         added++
@@ -1463,29 +1537,65 @@ class TijoriRepository(private val appContext: Context) {
         reloadFromLocal()
     }
 
-    suspend fun parseStatementUris(uris: List<Uri>): Result<List<ParsedStatement>> = withContext(Dispatchers.IO) {
+    fun isAutoDeleteStatementsEnabled(): Boolean = db.getKv("tally_auto_delete") != "0"
+    fun setAutoDeleteStatementsEnabled(enabled: Boolean) { db.putKv("tally_auto_delete", if (enabled) "1" else "0") }
+
+    suspend fun parseStatementUris(
+        uris: List<Uri>,
+        allowDeleteOriginals: Boolean = true
+    ): Result<Pair<List<ParsedStatement>, Int>> = withContext(Dispatchers.IO) {
         try {
             val out = mutableListOf<ParsedStatement>()
+            var deletedCount = 0
+            val shouldDelete = allowDeleteOriginals && isAutoDeleteStatementsEnabled()
+
             for (uri in uris) {
                 val name = resolveFileName(uri)
+                val mime = try { appContext.contentResolver.getType(uri).orEmpty() } catch (ignored: Exception) { "" }
                 val lower = name.lowercase(Locale.US)
-                val parsed = if (lower.endsWith(".xlsx")) {
-                    appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                val isImage = mime.startsWith("image/") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
+                val isXlsx = lower.endsWith(".xlsx") || mime.contains("spreadsheetml")
+
+                val parsed = when {
+                    isXlsx -> appContext.contentResolver.openInputStream(uri)?.use { stream ->
                         StatementParser.parseXlsxStatement(stream, name)
                     }
-                } else {
-                    val txt = PdfTextExtractor.extractTextFromUri(appContext, uri)
-                    StatementParser.parseBankPdfText(txt, name)
+                    isImage -> {
+                        val tmpDir = File(appContext.cacheDir, "cc_imports").apply { mkdirs() }
+                        val tmpFile = File(tmpDir, "cc_${System.currentTimeMillis()}.jpg")
+                        appContext.contentResolver.openInputStream(uri)?.use { inp -> tmpFile.outputStream().use { inp.copyTo(it) } }
+                        val ccParsed = if (tmpFile.exists() && tmpFile.length() > 0L) AiClient.parseNabilCcImage(tmpFile.absolutePath, name) else null
+                        tmpFile.delete()
+                        ccParsed
+                    }
+                    else -> {
+                        val txt = PdfTextExtractor.extractTextFromUri(appContext, uri)
+                        StatementParser.parseBankPdfText(txt, name)
+                    }
                 }
+
                 if (parsed != null) {
                     if (parsed.detectedOwnerPhone.length == 10 && parsed.detectedOwnerPhone !in getOwnPhoneSet()) {
                         val existing = getOwnPhoneNumbersRaw()
                         saveOwnPhoneNumbers(if (existing.isBlank()) parsed.detectedOwnerPhone else "$existing, ${parsed.detectedOwnerPhone}")
                     }
+                    if (parsed.isCreditCardStatement && parsed.ccDueDate.length == 10) {
+                        db.putKv("nabil_cc_due_date", parsed.ccDueDate)
+                        db.putKv("nabil_cc_due_amount", parsed.ccTotalOutstanding.toString())
+                    }
                     out.add(parsed)
+
+                    // Delete original statement file from Downloads ONLY after confirmed successful parse!
+                    if (shouldDelete) {
+                        try {
+                            if (DocumentsContract.deleteDocument(appContext.contentResolver, uri)) {
+                                deletedCount++
+                            }
+                        } catch (ignored: Exception) {}
+                    }
                 }
             }
-            Result.success(out)
+            Result.success(out to deletedCount)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1513,6 +1623,8 @@ class TijoriRepository(private val appContext: Context) {
             tijoriEntries = _entries.value,
             smsAlerts = _smsAlerts.value,
             ownPhones = getOwnPhoneSet(),
+            learnedAliases = _merchantAliases.value,
+            watermarks = _watermarks.value,
             windowStart = start,
             windowEnd = end,
             partialMode = partialMode
@@ -1672,7 +1784,7 @@ class TijoriRepository(private val appContext: Context) {
             return@withContext true
         }
         val props = AiClient.runTallyDetective(session)
-        if (props.isNotEmpty()) {
+        if (props != null) {
             saveStatementBatchLocal(
                 batch.copy(
                     aiStatus = "DONE",
@@ -1702,6 +1814,207 @@ class TijoriRepository(private val appContext: Context) {
 
     fun markSaturdayStatementReminderSent() {
         db.putKv("last_sat_tally_reminder_day", LocalDate.now().toString())
+    }
+
+
+    // ═══════════════════════════════════════════════════════════════
+    // v2.4: CA ARCHIVE, MERCHANT ALIASES, WATERMARKS, ATM ENVELOPE & CC REMINDERS
+    // ═══════════════════════════════════════════════════════════════
+
+    private fun caArchiveKeyFor(doc: CaReportDoc): String {
+        val d = try { LocalDate.parse(doc.asOfDate) } catch (ignored: Exception) { LocalDate.now() }
+        return when (doc.periodType) {
+            "monthly" -> "monthly_${d.toString().take(7)}"
+            "weekly" -> {
+                val wf = WeekFields.ISO
+                "weekly_${d.get(wf.weekBasedYear())}-W${d.get(wf.weekOfWeekBasedYear()).toString().padStart(2, '0')}"
+            }
+            else -> "daily_${d}"
+        }
+    }
+
+    fun loadCaArchiveLocal(): List<CaReportDoc> {
+        val raw = db.getKv("ca_report_archive_map") ?: return emptyList()
+        val t = object : com.google.gson.reflect.TypeToken<Map<String, CaReportDoc>>() {}.type
+        val map: Map<String, CaReportDoc> = try { gson.fromJson(raw, t) ?: emptyMap() } catch (ignored: Exception) { emptyMap() }
+        return map.values.sortedByDescending { it.generatedAt.ifBlank { it.asOfDate } }
+    }
+
+    private fun archiveCaReportAndSync(doc: CaReportDoc) {
+        val key = caArchiveKeyFor(doc)
+        val raw = db.getKv("ca_report_archive_map")
+        val t = object : com.google.gson.reflect.TypeToken<MutableMap<String, CaReportDoc>>() {}.type
+        val map: MutableMap<String, CaReportDoc> = try { gson.fromJson(raw, t) ?: LinkedHashMap() } catch (ignored: Exception) { LinkedHashMap() }
+        map[key] = doc
+        // Keep up to 60 archived periods locally
+        val trimmed = map.entries.sortedByDescending { it.value.generatedAt.ifBlank { it.value.asOfDate } }
+            .take(60).associate { it.key to it.value }
+        db.putKv("ca_report_archive_map", gson.toJson(trimmed))
+        db.enqueueSyncOp("SAVE_CA_ARCHIVE", key, gson.toJson(doc))
+        scheduleBackgroundSync()
+    }
+
+    private fun mergeRemoteCaArchive(remote: List<Pair<String, String>>) {
+        val raw = db.getKv("ca_report_archive_map")
+        val t = object : com.google.gson.reflect.TypeToken<MutableMap<String, CaReportDoc>>() {}.type
+        val map: MutableMap<String, CaReportDoc> = try { gson.fromJson(raw, t) ?: LinkedHashMap() } catch (ignored: Exception) { LinkedHashMap() }
+        for ((key, blob) in remote) {
+            val parsed = try { gson.fromJson(blob, CaReportDoc::class.java) } catch (ignored: Exception) { null } ?: continue
+            val existing = map[key]
+            if (existing == null || parsed.generatedAt > existing.generatedAt) {
+                map[key] = parsed
+                // Also hydrate latest per-period slot if newer than local
+                val curSlot = loadCaReportLocal(parsed.periodType)
+                if (curSlot == null || parsed.generatedAt > curSlot.generatedAt) {
+                    saveCaReportLocal(parsed.periodType, parsed)
+                }
+            }
+        }
+        db.putKv("ca_report_archive_map", gson.toJson(map))
+    }
+
+    fun loadMerchantAliasesLocal(): Map<String, MerchantAlias> {
+        val raw = db.getKv("merchant_aliases_json") ?: return emptyMap()
+        val t = object : com.google.gson.reflect.TypeToken<Map<String, MerchantAlias>>() {}.type
+        return try { gson.fromJson(raw, t) ?: emptyMap() } catch (ignored: Exception) { emptyMap() }
+    }
+
+    fun learnMerchantAlias(rawDesc: String, cleanLabel: String, phone: String = "") {
+        val alias = MerchantAliasEngine.buildLearnedAlias(rawDesc, cleanLabel, phone) ?: return
+        val cur = loadMerchantAliasesLocal().toMutableMap()
+        val prev = cur[alias.rawKey]
+        cur[alias.rawKey] = alias.copy(hits = (prev?.hits ?: 0) + 1, updatedAt = System.currentTimeMillis())
+        val json = gson.toJson(cur)
+        db.putKv("merchant_aliases_json", json)
+        db.putKv("merchant_aliases_updated_at", Instant.now().toString())
+        db.enqueueSyncOp("SAVE_MERCHANT_ALIASES", "merchant_aliases", json)
+        reloadFromLocal()
+        scheduleBackgroundSync()
+    }
+
+    fun loadWatermarksLocal(): Map<String, AccountWatermark> {
+        val raw = db.getKv("tally_watermarks_json") ?: return emptyMap()
+        val t = object : com.google.gson.reflect.TypeToken<Map<String, AccountWatermark>>() {}.type
+        return try { gson.fromJson(raw, t) ?: emptyMap() } catch (ignored: Exception) { emptyMap() }
+    }
+
+    /**
+     * Finish Week Purge: updates Continuity Watermarks per account (and syncs to Firestore),
+     * then wipes raw imported statement rows from local SQLite so nothing sensitive lingers!
+     */
+    fun finishWeeklyTallyAndPurge(): Int {
+        val batch = loadSavedStatementBatchLocal() ?: return 0
+        val curWm = loadWatermarksLocal().toMutableMap()
+        var updated = 0
+        for (st in batch.statements) {
+            if (st.isCreditCardStatement) continue
+            val closeBal = st.closingBalance ?: st.rows.firstOrNull()?.balance ?: continue
+            val lastDate = st.rows.maxOfOrNull { it.date } ?: todayIso()
+            curWm[st.sourceName] = AccountWatermark(st.sourceName, lastDate, closeBal)
+            updated++
+        }
+        val json = gson.toJson(curWm)
+        db.putKv("tally_watermarks_json", json)
+        db.putKv("tally_watermarks_updated_at", Instant.now().toString())
+        db.enqueueSyncOp("SAVE_WATERMARKS", "tally_watermarks", json)
+        // Purge raw statement batch from SQLite!
+        saveStatementBatchLocal(null)
+        scheduleBackgroundSync()
+        return updated
+    }
+
+    fun logAllUnloggedBankFees(fees: List<StatementRow>): Int {
+        if (fees.isEmpty()) return 0
+        val baseId = System.currentTimeMillis()
+        val entriesToAdd = fees.mapIndexed { idx, row ->
+            Entry(
+                id = (baseId + idx).toString(),
+                date = row.date,
+                type = "expense",
+                amount = row.amount,
+                category = "Admin and learning",
+                subcategory = "Fees and documents",
+                categoryId = "admin_learning.fees_docs",
+                catSource = CatSource.USER.name,
+                catSure = true,
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                account = "Bank",
+                note = "${row.sourceName} fee: ${row.description.take(40)}",
+                syncStatus = "PENDING"
+            )
+        }
+        addEntriesOfflineFirst(entriesToAdd)
+        return entriesToAdd.size
+    }
+
+    fun logCcStatementSwipe(row: StatementRow) {
+        addEntryOfflineFirst(
+            Entry(
+                id = System.currentTimeMillis().toString(),
+                date = row.date,
+                type = if (row.direction == "CREDIT") "cc_payment" else "expense",
+                amount = row.amount,
+                account = if (row.direction == "CREDIT") "Bank" else "Credit Card",
+                note = row.description,
+                syncStatus = "PENDING"
+            )
+        )
+    }
+
+    fun closeAtmCashEnvelope(): Double {
+        val status = AtmCashEngine.computeEnvelopeStatus(_entries.value)
+        if (status.remainingCash <= 0.5) return 0.0
+        addEntryOfflineFirst(
+            Entry(
+                id = System.currentTimeMillis().toString(),
+                date = todayIso(),
+                type = "expense",
+                amount = status.remainingCash,
+                category = "Unsorted",
+                subcategory = "Unsorted",
+                categoryId = "unsorted",
+                catSource = CatSource.USER.name,
+                catSure = true,
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                account = AtmCashEngine.ACCOUNT_ATM_CASH,
+                note = "Pocket cash remainder (envelope closed)",
+                syncStatus = "PENDING"
+            )
+        )
+        return status.remainingCash
+    }
+
+    fun getUpcoming14DayRadar(): FinanceEngine.Upcoming14DayRadar {
+        val ccDueDate = db.getKv("nabil_cc_due_date")
+        val ccDueAmt = db.getKv("nabil_cc_due_amount")?.toDoubleOrNull()
+        return FinanceEngine.computeUpcoming14DayRadar(_entries.value, _rentLedger.value, ccDueDate, ccDueAmt)
+    }
+
+    fun shouldSendMonthlyCcReminderToday(): Boolean {
+        val today = LocalDate.now()
+        if (today.dayOfMonth != 27) return false
+        return db.getKv("last_monthly_cc_reminder").orEmpty() != today.toString().take(7)
+    }
+
+    fun markMonthlyCcReminderSent() {
+        db.putKv("last_monthly_cc_reminder", LocalDate.now().toString().take(7))
+    }
+
+    fun checkUpcomingCcDueReminder(): String? {
+        val dueIso = db.getKv("nabil_cc_due_date") ?: return null
+        val ccDue = FinanceEngine.computeSummary(_entries.value, _rentLedger.value).ccDue
+        if (ccDue <= 0.5) return null
+        val today = LocalDate.now()
+        val lastSent = db.getKv("last_cc_predue_day").orEmpty()
+        if (lastSent == today.toString()) return null
+        return try {
+            val dueDate = LocalDate.parse(dueIso)
+            val days = java.time.temporal.ChronoUnit.DAYS.between(today, dueDate)
+            if (days in 0..3) {
+                db.putKv("last_cc_predue_day", today.toString())
+                "Nabil Credit Card due on $dueIso (${if (days == 0L) "today" else "in $days days"}) · current balance ${fmtRs(ccDue)}."
+            } else null
+        } catch (ignored: Exception) { null }
     }
 
     companion object {

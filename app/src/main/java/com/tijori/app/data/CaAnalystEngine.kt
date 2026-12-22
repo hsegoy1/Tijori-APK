@@ -64,7 +64,9 @@ object CaAnalystEngine {
         bundle: FactsBundle,
         entries: List<Entry>,
         unmatchedSmsCount: Int,
-        bankFeesInWindow: Double
+        bankFeesInWindow: Double,
+        archivedHistory: List<CaReportDoc> = emptyList(),
+        upcomingRadarLine: String = ""
     ): String {
         val shelf = bundle.byId("tijori_shelf")?.values.orEmpty()
         val spend = bundle.byId("period_spend")?.values.orEmpty()
@@ -128,6 +130,15 @@ object CaAnalystEngine {
             <recent_ledger_rows>
             $recentRows
             </recent_ledger_rows>
+
+            <upcoming_14_day_outflows>
+            ${upcomingRadarLine.ifBlank { "none scheduled" }}
+            </upcoming_14_day_outflows>
+
+            <prior_archived_ca_reports>
+            ${archivedHistory.take(3).joinToString("
+") { r -> "${r.periodType} (${r.asOfDate}): ${r.headline} — ${r.executiveBrief.take(140)}" }.ifBlank { "none yet" }}
+            </prior_archived_ca_reports>
 
             Respond ONLY with valid JSON:
             {

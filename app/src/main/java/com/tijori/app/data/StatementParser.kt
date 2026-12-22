@@ -20,7 +20,9 @@ data class StatementRow(
     val balance: Double? = null,
     val referenceId: String = "",
     val counterpartyPhone: String = "",
-    val isBankFee: Boolean = false
+    val isBankFee: Boolean = false,
+    val isAtmWithdrawal: Boolean = false,
+    val isCashbackOrRefund: Boolean = false
 ) {
     val direction: String get() = if (credit > debit) "CREDIT" else "DEBIT"
     val amount: Double get() = if (credit > debit) credit else debit
@@ -33,7 +35,17 @@ data class ParsedStatement(
     val detectedOwnerName: String = "",
     val openingBalance: Double? = null,
     val closingBalance: Double? = null,
-    val rows: List<StatementRow> = emptyList()
+    val rows: List<StatementRow> = emptyList(),
+    val isCreditCardStatement: Boolean = false,
+    val ccStatementDate: String = "",
+    val ccDueDate: String = "",
+    val ccMinimumPayment: Double = 0.0,
+    val ccPreviousBalance: Double = 0.0,
+    val ccPurchasesTotal: Double = 0.0,
+    val ccPaymentsTotal: Double = 0.0,
+    val ccInterestCharges: Double = 0.0,
+    val ccFeesCharges: Double = 0.0,
+    val ccTotalOutstanding: Double = 0.0
 )
 
 /**
@@ -65,9 +77,17 @@ object StatementParser {
     /**
      * Auto-detects NMB vs Laxmi Sunrise from extracted PDF text and parses cleanly.
      */
+    fun isCashbackOrRefundDesc(desc: String, txType: String = ""): Boolean {
+        val l = desc.lowercase(Locale.US)
+        val t = txType.lowercase(Locale.US)
+        return t.contains("cashback") || t.contains("refund") || l.contains("cashback") || l.contains("refund")
+    }
+
     fun parseBankPdfText(fullText: String, fileName: String): ParsedStatement {
         val upper = fullText.uppercase(Locale.US)
         return when {
+            upper.contains("STATEMENT OF CREDIT CARD") || upper.contains("YOUR BILL SUMMARY") || upper.contains("TOTAL MINIMUM PAYMENT") ->
+                parseNabilCcPdfText(fullText, fileName)
             upper.contains("LAXMI SUNRISE") || upper.contains("ELECTRONIC ACCOUNT STATEMENT") || LS_ROW_REGEX.containsMatchIn(fullText) ->
                 parseLaxmiSunrisePdfText(fullText, fileName)
             else ->
@@ -176,7 +196,9 @@ object StatementParser {
                     balance = cur.bal,
                     referenceId = refId,
                     counterpartyPhone = phone,
-                    isBankFee = isFeeDescription(cur.desc)
+                    isBankFee = isFeeDescription(cur.desc),
+                    isAtmWithdrawal = AtmCashEngine.isStatementAtmRow(cur.desc),
+                    isCashbackOrRefund = isCashbackOrRefundDesc(cur.desc)
                 )
             )
         }
@@ -241,7 +263,9 @@ object StatementParser {
                     debit = dr,
                     credit = cr,
                     balance = bal,
-                    isBankFee = isFeeDescription(desc)
+                    isBankFee = isFeeDescription(desc),
+                    isAtmWithdrawal = AtmCashEngine.isStatementAtmRow(desc),
+                    isCashbackOrRefund = isCashbackOrRefundDesc(desc)
                 )
             )
         }
@@ -333,7 +357,9 @@ object StatementParser {
                     credit = cr,
                     balance = bal,
                     referenceId = ref,
-                    isBankFee = isFeeDescription(desc)
+                    isBankFee = isFeeDescription(desc),
+                    isAtmWithdrawal = AtmCashEngine.isStatementAtmRow(desc),
+                    isCashbackOrRefund = isCashbackOrRefundDesc(desc)
                 )
             )
         }
@@ -410,7 +436,9 @@ object StatementParser {
                     credit = cr,
                     balance = bal,
                     referenceId = txId,
-                    isBankFee = isFeeDescription(label, txType)
+                    isBankFee = isFeeDescription(label, txType),
+                    isAtmWithdrawal = AtmCashEngine.isStatementAtmRow(label),
+                    isCashbackOrRefund = isCashbackOrRefundDesc(label, txType)
                 )
             )
         }
@@ -518,4 +546,107 @@ object StatementParser {
             "$h12:${mn.toString().padStart(2, '0')} $ampm"
         } catch (ignored: Exception) { "" }
     }
+
+    private val NABIL_CC_DATE = Regex("([A-Z][a-z]{2}\\s+\\d{1,2},\\s+\\d{4})")
+    private val NABIL_CC_ROW = Regex(
+        "([A-Z][a-z]{2}\\s+\\d{1,2},\\s+\\d{4})\\s+([A-Z][a-z]{2}\\s+\\d{1,2},\\s+\\d{4})\\s+(.+?)\\s+(ACT_\\w+|\\w{6,})\\s+NPR\\s*([0-9,]+\\.\\d{2})\\s+([0-9,]+\\.\\d{2})"
+    )
+
+    private fun parseMonthDayYear(raw: String): String {
+        val clean = raw.trim().replace(Regex("\\s+"), " ")
+        return try {
+            val fmt = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US)
+            LocalDate.parse(clean, fmt).toString()
+        } catch (ignored: Exception) {
+            SmsBankParser.parseFlexibleDate(clean) ?: clean
+        }
+    }
+
+    /**
+     * Parses Monthly Nabil Credit Card PDF text (e.g. Statement Date Nov 25, 2026 / Due Date Dec 10, 2026).
+     * Strictly uses TRANSACTION DATE (column 1), NOT Posted Date (column 2), so rows match SMS & Tijori!
+     */
+    fun parseNabilCcPdfText(fullText: String, fileName: String): ParsedStatement {
+        val flat = fullText.replace("\r", "\n")
+
+        fun extractSummaryAmount(label: String): Double {
+            val re = Regex("$label\\s*[:\\s]*(?:NPR\\s*)?([0-9,]+\\.\\d{2})", RegexOption.IGNORE_CASE)
+            return re.find(flat)?.groupValues?.get(1)?.let { parseNum(it) } ?: 0.0
+        }
+
+        fun extractSummaryDate(label: String): String {
+            val re = Regex("$label\\s*[:\\s]*([A-Z][a-z]{2}\\s+\\d{1,2},\\s+\\d{4})", RegexOption.IGNORE_CASE)
+            return re.find(flat)?.groupValues?.get(1)?.let { parseMonthDayYear(it) } ?: ""
+        }
+
+        val stmtDate = extractSummaryDate("Statement Date")
+        val dueDate = extractSummaryDate("Payment Due Date")
+        val totalOut = extractSummaryAmount("Total Outstanding Balance")
+        val minPay = extractSummaryAmount("Total Minimum Payment")
+
+        // Middle summary strip: Previous Balance, Purchases & Advances, Payments & Credits, Interest, Fees, Total Outstandings
+        var prevBal = 0.0; var purchases = 0.0; var payments = 0.0; var interest = 0.0; var fees = 0.0
+        val stripIdx = flat.indexOf("PREVIOUS", ignoreCase = true)
+        if (stripIdx >= 0) {
+            val snippet = flat.substring(stripIdx, kotlin.math.min(flat.length, stripIdx + 320))
+            val nums = Regex("([0-9,]+\\.\\d{2})").findAll(snippet).map { parseNum(it.groupValues[1]) }.toList()
+            if (nums.size >= 6) {
+                prevBal = nums[0]
+                purchases = nums[1]
+                payments = nums[2]
+                interest = nums[3]
+                fees = nums[4]
+            }
+        }
+
+        // Collapse multi-line wrapped descriptions inside the transaction table
+        val singleLine = flat.replace("\n", " ").replace(Regex("\\s+"), " ")
+        val rows = mutableListOf<StatementRow>()
+        for ((idx, m) in NABIL_CC_ROW.findAll(singleLine).withIndex()) {
+            val txnDateIso = parseMonthDayYear(m.groupValues[1]) // TRANSACTION DATE (not Posted Date!)
+            val rawDesc = m.groupValues[3].trim()
+            val ref = m.groupValues[4].trim()
+            val amt = parseNum(m.groupValues[5])
+            if (amt <= 0.0) continue
+
+            val isPaymentCredit = rawDesc.contains("Payment Credit", ignoreCase = true) || rawDesc.contains("Payment Received", ignoreCase = true)
+            val cleanDesc = rawDesc
+                .replace(Regex("^Card number:\\s*[0-9*xX]+,\\s*(?:Purchase|Payment),\\s*", RegexOption.IGNORE_CASE), "")
+                .replace(Regex(",\\s*\\d{6,}$"), "")
+                .trim()
+                .ifBlank { if (isPaymentCredit) "Card Payment Credit" else "Card Purchase" }
+
+            rows.add(
+                StatementRow(
+                    id = "nabilcc_${txnDateIso}_${idx}_${amt.toInt()}",
+                    sourceName = "Nabil Credit Card",
+                    date = txnDateIso,
+                    description = cleanDesc,
+                    debit = if (!isPaymentCredit) amt else 0.0,
+                    credit = if (isPaymentCredit) amt else 0.0,
+                    referenceId = ref,
+                    isBankFee = isFeeDescription(cleanDesc)
+                )
+            )
+        }
+
+        return ParsedStatement(
+            sourceName = "Nabil Credit Card",
+            fileName = fileName,
+            openingBalance = prevBal,
+            closingBalance = if (totalOut > 0.0) totalOut else purchases,
+            rows = rows,
+            isCreditCardStatement = true,
+            ccStatementDate = stmtDate,
+            ccDueDate = dueDate,
+            ccMinimumPayment = minPay,
+            ccPreviousBalance = prevBal,
+            ccPurchasesTotal = purchases,
+            ccPaymentsTotal = payments,
+            ccInterestCharges = interest,
+            ccFeesCharges = fees,
+            ccTotalOutstanding = totalOut
+        )
+    }
+
 }

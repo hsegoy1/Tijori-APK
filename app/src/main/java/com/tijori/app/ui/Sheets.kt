@@ -38,6 +38,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -352,6 +354,11 @@ fun QuickEntrySheet(
                     val mineNow = evaluateAmountExpr(myShareTxt) ?: 0.0
                     val friendsNow = splitPeople.sumOf { evaluateAmountExpr(it.amountTxt) ?: 0.0 }
                     val rem = round((tot - mineNow - friendsNow) * 100.0) / 100.0
+                    val isBalancedNow = abs(rem) <= 1.0
+                    val splitHaptic = LocalHapticFeedback.current
+                    LaunchedEffect(isBalancedNow) {
+                        if (isBalancedNow) splitHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    }
                     val (pillTxt, pillBg, pillCol) = when {
                         abs(rem) <= 1.0 -> Triple("Balanced ✓", TijoriColors.AccentSoft, TijoriColors.Free)
                         rem > 1.0 -> Triple("${fmtRs(rem)} left to assign", TijoriColors.KitchenSoft, TijoriColors.Committed)
@@ -727,7 +734,7 @@ fun QuickEntrySheet(
             OutlinedTextField(
                 value = noteTxt,
                 onValueChange = { noteTxt = it },
-                placeholder = { Text("Description (auto-sorts e.g. chiya + samosa, chicken 1kg)", color = TijoriColors.TextDim, fontSize = 13.sp) },
+                placeholder = { Text("Description (add 'cash' for ATM cash, or 'ATM withdrawal')", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
                 singleLine = true,
                 shape = RoundedCornerShape(TijoriDimens.PillRadius),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -1069,7 +1076,7 @@ fun ReceiptReviewSheet(
                 }
                 Button(
                     onClick = {
-                        val groceryNames = items.filter { it.category == "Groceries" }.map { it.note }
+                        val groceryNames = items.filter { it.category == "Home food" || it.category == "Groceries" }.map { it.note }
                         vm.commitReceipt(
                             receiptId = receipt.id,
                             items = items.toList(),
@@ -1688,7 +1695,7 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
 
                     Text("Two-Tier AI Routing (Free Tier)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
                     Text(
-                        "• Analysis (Daily / Weekly / Monthly): gemini-4-hydrogen (HIGH · 65k output)\n• Receipt OCR & Quick AI Log: gemini-3.5-flash-lite\n• Background Auto-Run: 8:45 PM daily · Sunday weekly · 1st & 15th monthly",
+                        "• Personal CA & Tally: Gemini Helium → Hydrogen → Nemotron Ultra\n• Receipt OCR & Sorting: Gemini 3.5 Flash-Lite (4-key balanced)\n• Auto Schedule: 8:30 PM daily SMS/CA · Saturday 7:30 PM tally · 27th monthly CC",
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
                         color = TijoriColors.Accent

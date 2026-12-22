@@ -86,7 +86,7 @@ private class RadarListFactory(private val context: Context) : RemoteViewsServic
                 panels.add(
                     RadarPanelRow(
                         kicker = "Rent due",
-                        hero = fmtRs(unpaidRent, hidden),
+                        hero = fmtRs(unpaidRent, false),
                         sub = months.ifBlank { "Unpaid BS rent" },
                         actionLabel = "Mark paid",
                         deepLinkAction = MainActivity.ACTION_OPEN_RENT
@@ -97,7 +97,7 @@ private class RadarListFactory(private val context: Context) : RemoteViewsServic
                 panels.add(
                     RadarPanelRow(
                         kicker = "Credit card due",
-                        hero = fmtRs(cardDue, hidden),
+                        hero = fmtRs(cardDue, false),
                         sub = "${cardFact.values["itemCount"] ?: 0} unpaid charges",
                         actionLabel = "Pay card",
                         deepLinkAction = MainActivity.ACTION_OPEN_PAY_CC
@@ -112,7 +112,7 @@ private class RadarListFactory(private val context: Context) : RemoteViewsServic
                 panels.add(
                     RadarPanelRow(
                         kicker = "$realName owes",
-                        hero = fmtRs(amt, hidden),
+                        hero = fmtRs(amt, false),
                         sub = "$days days open",
                         actionLabel = "Remind",
                         deepLinkAction = MainActivity.ACTION_OPEN_PEOPLE
@@ -136,11 +136,11 @@ private class RadarListFactory(private val context: Context) : RemoteViewsServic
         // Panel 3 (Week): This week spend + 7-day dots + outside food
         val wkSpend = (weeklyBundle.byId("period_spend")?.values?.get("amount") as? Number)?.toDouble() ?: 0.0
         val discSpend = (weeklyBundle.byId("period_spend")?.values?.get("discretionarySpend") as? Number)?.toDouble() ?: 0.0
-        val weekSub = if (discSpend > 0.5) "Discretionary ${fmtRs(discSpend, hidden)}" else "Trailing 7 days burn"
+        val weekSub = if (discSpend > 0.5) "Discretionary ${fmtRs(discSpend, false)}" else "Trailing 7 days burn"
         panels.add(
             RadarPanelRow(
                 kicker = "This week",
-                hero = fmtRs(wkSpend, hidden),
+                hero = fmtRs(wkSpend, false),
                 sub = weekSub,
                 deepLinkAction = MainActivity.ACTION_OPEN_INSIGHTS,
                 chartKind = "DOTS"

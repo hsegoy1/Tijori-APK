@@ -50,7 +50,7 @@ import java.util.Locale
 fun LedgerScreen(vm: TijoriViewModel) {
     val entries by vm.entries.collectAsState()
     val isSyncing by vm.isSyncing.collectAsState()
-    val hidden by vm.privacyHidden.collectAsState()
+    val hidden = false // Selective Eye masks Bank & Free balances only
     val similarBulkPrompt by vm.similarBulkPrompt.collectAsState()
     val resortPreview by vm.resortPreview.collectAsState()
     val canUndoResort by vm.canUndoResort.collectAsState()

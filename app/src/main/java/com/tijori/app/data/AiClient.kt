@@ -51,10 +51,7 @@ object AiClient {
     }
 
     fun getEffectiveGeminiKeys(): List<String> {
-        val list = mutableListOf<String>()
-        list.addAll(userGeminiKeys)
-        if (DEFAULT_GEMINI_KEY !in list) list.add(DEFAULT_GEMINI_KEY)
-        return list
+        return if (userGeminiKeys.isNotEmpty()) userGeminiKeys else listOf(DEFAULT_GEMINI_KEY)
     }
 
     fun getEffectiveOpenRouterKey(): String = userOpenRouterKey.ifBlank { DEFAULT_OPENROUTER_KEY }
@@ -144,10 +141,10 @@ object AiClient {
               "vendor": "Store/restaurant name",
               "totalAmount": 1250,
               "date": "$today",
-              "category": "Food & Dining|Groceries|Transport|Housing & Utilities|Health & Fitness|Home & Kitchen|Family & Social|Personal Care|Shopping|Finance & Fees|Miscellaneous",
+              "category": "Home food|Eating out|Transport|Home and bills|Shopping|Health|Social and fun|Admin and learning|Unsorted",
               "subcategory": "best matching subcategory",
               "items": [
-                {"note": "Item name", "amount": 450, "category": "Groceries", "subcategory": "Vegetables & Fruits", "date": "$today"}
+                {"note": "Item name", "amount": 450, "category": "Home food", "subcategory": "Vegetables and fruit", "date": "$today"}
               ]
             }
             Rules:
@@ -171,7 +168,7 @@ object AiClient {
                 val obj = parseJsonObject(raw) ?: continue
                 val vendor = obj.get("vendor")?.asString?.trim().orEmpty().ifBlank { "Scanned receipt" }
                 val date = obj.get("date")?.asString?.trim()?.takeIf { it.length == 10 } ?: today
-                val cat = obj.get("category")?.asString?.trim().orEmpty().ifBlank { "Food & Dining" }
+                val cat = obj.get("category")?.asString?.trim().orEmpty().ifBlank { "Eating out" }
                 val sub = obj.get("subcategory")?.asString?.trim().orEmpty().ifBlank {
                     TijoriCategories.EXPENSE[cat]?.firstOrNull() ?: "Uncategorized"
                 }
@@ -492,6 +489,12 @@ object AiClient {
             "recentTransactions" to recent
         )
 
+        val allTime = FinanceEngine.searchAllTimeLedger(entries, userText)
+        val allTimeBlock = if (allTime.matchedCount > 0) {
+            val rows = allTime.topMatches.joinToString("; ") { "${it.date} ${it.note.take(28)} Rs.${it.amount.toInt()} (${it.account})" }
+            "ALL-TIME LEDGER SEARCH (${allTime.queryTokens.joinToString(", ")}): ${allTime.matchedCount} matches from ${allTime.firstDate} to ${allTime.lastDate}, EXACT TOTAL = Rs.${allTime.totalAmount.toInt()}. Sample rows: $rows"
+        } else "ALL-TIME LEDGER SEARCH: 0 keyword matches"
+
         val historyText = chatHistory.takeLast(8).joinToString("\n") { (role, msg) ->
             if (role == "user") "User: $msg" else "AI: $msg"
         }.ifBlank { "(No prior conversation)" }
@@ -503,7 +506,7 @@ object AiClient {
             ${gson.toJson(ctx)}
 
             === CATEGORIES ===
-            EXPENSE: Food & Dining, Groceries, Transport, Housing & Utilities, Health & Fitness, Home & Kitchen, Family & Social, Personal Care, Shopping, Finance & Fees, Miscellaneous
+            EXPENSE: Home food (Protein, Dal and staples, Vegetables and fruit, Other), Eating out (Meal, Khaja, Chiya and coffee, Delivery), Transport (Ride-hail and taxi, Public, Scooter fuel, Scooter service), Home and bills (Rent, Utilities, Internet and mobile, Household), Shopping (Clothing, Electronics, Home items), Health (Fitness, Medical, Personal care), Social and fun (Outings, Movies, Gifts), Admin and learning (Fees and documents, Courses, Subscriptions), Unsorted
             INCOME: Salary, Gift Received, Found / Refund, Loan Repayment Received, Other Income
             ACCOUNTS: Bank (default), Credit Card (ONLY these two accounts exist)
 
@@ -838,11 +841,16 @@ object AiClient {
         thinkingLevel: String? = null
     ): Pair<String?, String> {
         if (provider == "gemini") {
-            val keys = getEffectiveKitchenGeminiKeys()
+            val ordered = AiModelRouter.orderKeysLeastUsed(getEffectiveKitchenGeminiKeys(), model)
             var lastDiag = "no Gemini keys"
-            for ((idx, apiKey) in keys.withIndex()) {
+            for ((idx, apiKey) in ordered) {
                 val (text, diag) = callGemini(apiKey, model, systemText, userText, imageB64, expectJson, maxTokens, thinkingLevel)
-                if (!text.isNullOrBlank()) return text to diag
+                if (!text.isNullOrBlank()) {
+                    AiModelRouter.recordCallSuccess(idx, model)
+                    return text to diag
+                }
+                if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(idx, model, 429)
+                else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(idx, model, 503)
                 lastDiag = "kKey#${idx + 1}: $diag"
             }
             return null to lastDiag
@@ -949,7 +957,7 @@ object AiClient {
     // ═══════════════════════════════════════════════════════════════
     // WEEKLY TALLY AI DETECTIVE (Runs ONLY on unmatched leftovers, masked!)
     // ═══════════════════════════════════════════════════════════════
-    fun runTallyDetective(session: TallySessionResult): List<AiDetectiveProposal> {
+    fun runTallyDetective(session: TallySessionResult): List<AiDetectiveProposal>? {
         if (session.missingInTijori.isEmpty() && session.missingOnStatement.isEmpty()) return emptyList()
 
         val stmtLines = session.missingInTijori.take(20).joinToString("\n") { r ->
@@ -1032,10 +1040,10 @@ object AiClient {
                         suggestedAmount = o.get("suggestedAmount")?.takeIf { !it.isJsonNull }?.asDouble
                     )
                 }
-                if (out.isNotEmpty()) return out
+                return out
             } catch (ignored: Exception) {}
         }
-        return emptyList()
+        return null
     }
 
 
@@ -1046,9 +1054,11 @@ object AiClient {
         bundle: FactsBundle,
         entries: List<Entry>,
         unmatchedSmsCount: Int,
-        bankFeesInWindow: Double
+        bankFeesInWindow: Double,
+        archivedHistory: List<CaReportDoc> = emptyList(),
+        upcomingRadarLine: String = ""
     ): CaReportDoc? {
-        val userPrompt = CaAnalystEngine.buildUserPrompt(bundle, entries, unmatchedSmsCount, bankFeesInWindow)
+        val userPrompt = CaAnalystEngine.buildUserPrompt(bundle, entries, unmatchedSmsCount, bankFeesInWindow, archivedHistory, upcomingRadarLine)
         val plan = AiModelRouter.buildHeavyPlan(getEffectiveGeminiKeys(), getEffectiveOpenRouterKey())
         val trace = mutableListOf<String>()
 
@@ -1176,6 +1186,87 @@ object AiClient {
                         suggestedAmount = o.get("suggestedAmount")?.takeIf { !it.isJsonNull }?.asDouble
                     )
                 }
+            } catch (ignored: Exception) {}
+        }
+        return null
+    }
+
+
+    /**
+     * Parses a Nabil Credit Card statement image/screenshot into a ParsedStatement using fast vision.
+     */
+    fun parseNabilCcImage(imagePath: String, fileName: String): ParsedStatement? {
+        val b64 = compressReceiptToBase64(imagePath, maxSide = 1600, quality = 85)
+        val prompt = """
+            Extract this Nabil Bank Credit Card Statement into strict JSON.
+            Use TRANSACTION DATE (not Posted Date!) in YYYY-MM-DD format for every row.
+            Respond ONLY with valid JSON:
+            {
+              "statementDate": "YYYY-MM-DD",
+              "dueDate": "YYYY-MM-DD",
+              "totalOutstanding": 9755.0,
+              "minimumPayment": 1951.0,
+              "previousBalance": 5187.0,
+              "purchasesTotal": 9755.0,
+              "paymentsTotal": 5187.0,
+              "interestCharges": 0.0,
+              "feesCharges": 0.0,
+              "rows": [
+                {"date": "YYYY-MM-DD", "description": "Merchant name or Payment Credit", "amount": 1485.0, "isCredit": false, "reference": "ACT_..."}
+              ]
+            }
+        """.trimIndent()
+
+        for ((provider, model) in FAST_VISION_CHAIN) {
+            try {
+                val (raw, _) = callModelWithRotation(
+                    provider = provider,
+                    model = model,
+                    systemText = "You extract Nabil Credit Card statements with 100% numeric precision into JSON.",
+                    userText = prompt,
+                    imageB64 = b64,
+                    expectJson = true,
+                    maxTokens = 3000
+                )
+                if (raw.isNullOrBlank()) continue
+                val o = parseJsonObject(raw) ?: continue
+                val rows = o.getAsJsonArray("rows")?.mapIndexedNotNull { idx, el ->
+                    val r = try { el.asJsonObject } catch (ignored: Exception) { return@mapIndexedNotNull null }
+                    val dt = r.get("date")?.asString?.trim().orEmpty()
+                    val desc = r.get("description")?.asString?.trim().orEmpty()
+                    val amt = r.get("amount")?.asDouble ?: 0.0
+                    val isCr = try { r.get("isCredit")?.asBoolean == true } catch (ignored: Exception) { false }
+                    val ref = r.get("reference")?.asString?.trim().orEmpty()
+                    if (dt.length != 10 || amt <= 0.0) return@mapIndexedNotNull null
+                    StatementRow(
+                        id = "nabilcc_img_${dt}_${idx}_${amt.toInt()}",
+                        sourceName = "Nabil Credit Card",
+                        date = dt,
+                        description = desc.ifBlank { if (isCr) "Payment Credit" else "Card Purchase" },
+                        debit = if (!isCr) amt else 0.0,
+                        credit = if (isCr) amt else 0.0,
+                        referenceId = ref,
+                        isBankFee = StatementParser.isFeeDescription(desc)
+                    )
+                }.orEmpty()
+                val totalOut = o.get("totalOutstanding")?.asDouble ?: 0.0
+                return ParsedStatement(
+                    sourceName = "Nabil Credit Card",
+                    fileName = fileName,
+                    openingBalance = o.get("previousBalance")?.asDouble,
+                    closingBalance = totalOut,
+                    rows = rows,
+                    isCreditCardStatement = true,
+                    ccStatementDate = o.get("statementDate")?.asString.orEmpty(),
+                    ccDueDate = o.get("dueDate")?.asString.orEmpty(),
+                    ccMinimumPayment = o.get("minimumPayment")?.asDouble ?: 0.0,
+                    ccPreviousBalance = o.get("previousBalance")?.asDouble ?: 0.0,
+                    ccPurchasesTotal = o.get("purchasesTotal")?.asDouble ?: 0.0,
+                    ccPaymentsTotal = o.get("paymentsTotal")?.asDouble ?: 0.0,
+                    ccInterestCharges = o.get("interestCharges")?.asDouble ?: 0.0,
+                    ccFeesCharges = o.get("feesCharges")?.asDouble ?: 0.0,
+                    ccTotalOutstanding = totalOut
+                )
             } catch (ignored: Exception) {}
         }
         return null

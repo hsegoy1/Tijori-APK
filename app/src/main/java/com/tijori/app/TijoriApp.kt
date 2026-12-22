@@ -41,7 +41,7 @@ class TijoriApp : Application() {
                 "AI Financial Briefs",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Quiet evening notification when your scheduled Gemini 4 Hydrogen brief is ready"
+                description = "Quiet evening notification when your scheduled Personal CA & Tally brief is ready"
             }
             mgr.createNotificationChannel(receiptsCh)
             mgr.createNotificationChannel(insightsCh)
@@ -62,7 +62,7 @@ class TijoriApp : Application() {
             syncReq
         )
 
-        // Periodic backup safety net alongside the 8:45 PM AlarmManager trigger
+        // Periodic backup safety net alongside the 8:30 PM AlarmManager trigger
         val insightReq = PeriodicWorkRequestBuilder<AutoInsightWorker>(6, TimeUnit.HOURS)
             .setConstraints(constraints)
             .build()

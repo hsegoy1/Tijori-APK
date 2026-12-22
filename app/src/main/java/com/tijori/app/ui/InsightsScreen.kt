@@ -56,6 +56,7 @@ fun InsightsScreen(vm: TijoriViewModel) {
     val entries by vm.entries.collectAsState()
     val rentLedger by vm.rentLedger.collectAsState()
     val caReports by vm.caReports.collectAsState()
+    val caArchive by vm.caArchive.collectAsState()
     val smsAlerts by vm.smsAlerts.collectAsState()
     val isRegen by vm.isRegeneratingInsight.collectAsState()
     val hidden by vm.privacyHidden.collectAsState()
@@ -63,6 +64,7 @@ fun InsightsScreen(vm: TijoriViewModel) {
 
     var period by remember { mutableStateOf("daily") }
     var inspectingFinding by remember { mutableStateOf<CaFinding?>(null) }
+    var showArchiveSheet by remember { mutableStateOf(false) }
 
     val unmatchedSms = remember(smsAlerts) { smsAlerts.filter { it.status == "UNMATCHED" } }
     val bundle = remember(period, entries, rentLedger, caReports) {
@@ -113,6 +115,16 @@ fun InsightsScreen(vm: TijoriViewModel) {
                 Text("Personal CA", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
                 Text("Finance · Liquidity · Cashflow Advisor", fontSize = 11.5.sp, color = TijoriColors.TextDim)
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (caArchive.isNotEmpty()) {
+                    Surface(
+                        onClick = { showArchiveSheet = true },
+                        shape = RoundedCornerShape(999.dp),
+                        color = TijoriColors.SurfaceV2
+                    ) {
+                        Text("Archive (${caArchive.size})", fontSize = 11.5.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp))
+                    }
+                }
             Surface(
                 onClick = { if (!isRegen) vm.regenerateInsight(period) },
                 shape = RoundedCornerShape(999.dp),
@@ -135,6 +147,7 @@ fun InsightsScreen(vm: TijoriViewModel) {
                         color = TijoriColors.Ink
                     )
                 }
+            }
             }
         }
 
@@ -178,7 +191,7 @@ fun InsightsScreen(vm: TijoriViewModel) {
                 "weekly" -> WeeklyCaContent(
                     bundle = bundle,
                     report = report,
-                    hidden = hidden,
+                    hidden = false,
                     onFindingTap = { f -> inspectingFinding = f },
                     onFindingAction = { a, f -> executeAction(a, f) }
                 )
@@ -195,6 +208,7 @@ fun InsightsScreen(vm: TijoriViewModel) {
                     report = report,
                     entries = entries,
                     unmatchedSms = unmatchedSms,
+                    upcomingRadar = remember(entries, rentLedger) { vm.getUpcoming14DayRadar() },
                     hidden = hidden,
                     onMarkRentPaid = { vm.openRentTab() },
                     onPayCard = { vm.openPayCc() },
@@ -222,6 +236,10 @@ fun InsightsScreen(vm: TijoriViewModel) {
         )
 
         Spacer(Modifier.height(84.dp))
+    }
+
+    if (showArchiveSheet) {
+        CaArchiveSheet(archive = caArchive, onDismiss = { showArchiveSheet = false })
     }
 
     inspectingFinding?.let { finding ->
@@ -271,6 +289,7 @@ private fun DailyCaContent(
     report: CaReportDoc,
     entries: List<Entry>,
     unmatchedSms: List<ParsedSmsAlert>,
+    upcomingRadar: FinanceEngine.Upcoming14DayRadar,
     hidden: Boolean,
     onMarkRentPaid: () -> Unit,
     onPayCard: () -> Unit,
@@ -292,6 +311,19 @@ private fun DailyCaContent(
         .firstOrNull { ((it.values["daysOverdue"] as? Number)?.toInt() ?: 0) >= 14 }
 
     Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+        if (upcomingRadar.items.isNotEmpty()) {
+            Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.EventNote, contentDescription = null, tint = TijoriColors.Committed, modifier = Modifier.size(16.dp))
+                    Text(upcomingRadar.summaryLine, fontSize = 12.5.sp, color = TijoriColors.Ink, lineHeight = 17.sp)
+                }
+            }
+        }
+
         if (unmatchedSms.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -310,7 +342,7 @@ private fun DailyCaContent(
                                 Text("${sms.account} · ${sms.date}${if (sms.timeLabel.isNotBlank()) " ${sms.timeLabel}" else ""}", fontSize = 11.5.sp, color = TijoriColors.TextDim)
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(fmtRs(sms.amount, hidden), style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Committed)
+                                Text(fmtRs(sms.amount, false), style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Committed)
                                 Surface(onClick = { onLogSms(sms.id) }, shape = RoundedCornerShape(999.dp), color = TijoriColors.Free) {
                                     Text("+ Log", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Bg, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
                                 }
@@ -329,17 +361,17 @@ private fun DailyCaContent(
                 Text("Actionable items", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextDim)
                 rentFact?.let { rf ->
                     val months = (rf.values["months"] as? List<*>)?.joinToString(", ") { it.toString() }.orEmpty()
-                    ActionObligationRow("Rent: $months", fmtRs(unpaidRent, hidden), "Mark paid", TijoriColors.Committed, onMarkRentPaid)
+                    ActionObligationRow("Rent: $months", fmtRs(unpaidRent, false), "Mark paid", TijoriColors.Committed, onMarkRentPaid)
                 }
                 if (cardDue > 0.5) {
-                    ActionObligationRow("Credit card float", fmtRs(cardDue, hidden), "Pay card", TijoriColors.Due, onPayCard)
+                    ActionObligationRow("Credit card float", fmtRs(cardDue, false), "Pay card", TijoriColors.Due, onPayCard)
                 }
                 overdueRec?.let { rec ->
                     val alias = rec.values["personAlias"] as? String ?: ""
                     val name = bundle.personAliasToReal[alias] ?: alias
                     val amt = (rec.values["amount"] as? Number)?.toDouble() ?: 0.0
                     val days = (rec.values["daysOverdue"] as? Number)?.toInt() ?: 0
-                    ActionObligationRow("$name · ${days}d overdue", fmtRs(amt, hidden), "Remind", TijoriColors.Owed, onDraftReminder)
+                    ActionObligationRow("$name · ${days}d overdue", fmtRs(amt, false), "Remind", TijoriColors.Owed, onDraftReminder)
                 }
             }
         }
@@ -350,7 +382,7 @@ private fun DailyCaContent(
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            DayStripWithMedian(entries = entries, hidden = hidden)
+            DayStripWithMedian(entries = entries, hidden = false)
             PairedCaCommentary(report.paceOrStructureNote)
         }
 
@@ -400,7 +432,7 @@ fun TijoriShelf(
     ) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom) {
             Text("Yours after dues", fontSize = 13.5.sp, color = TijoriColors.TextDim)
-            Text(fmtRs(freeCash, hidden), style = TabularNumStyle.copy(fontSize = 23.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Ink)
+            QuickPeekAmount(amount = freeCash, masked = hidden, style = TabularNumStyle.copy(fontSize = 23.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Ink)
         }
 
         Canvas(modifier = Modifier.fillMaxWidth().height(12.dp)) {
@@ -436,11 +468,11 @@ fun TijoriShelf(
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("free ${fmtRs(freeCash, hidden)}", style = TabularNumStyle.copy(fontSize = 11.5.sp), color = TijoriColors.Free)
-            if (unpaidRent > 0.5) Text("rent ${fmtRs(unpaidRent, hidden)}", style = TabularNumStyle.copy(fontSize = 11.5.sp), color = TijoriColors.Committed)
-            if (cardDue > 0.5) Text("card ${fmtRs(cardDue, hidden)}", style = TabularNumStyle.copy(fontSize = 11.5.sp), color = TijoriColors.Due)
+            if (unpaidRent > 0.5) Text("rent ${fmtRs(unpaidRent, false)}", style = TabularNumStyle.copy(fontSize = 11.5.sp), color = TijoriColors.Committed)
+            if (cardDue > 0.5) Text("card ${fmtRs(cardDue, false)}", style = TabularNumStyle.copy(fontSize = 11.5.sp), color = TijoriColors.Due)
         }
         if (owedToUser > 0.5) {
-            Text("+ ${fmtRs(owedToUser, hidden)} owed to you", style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium), color = TijoriColors.Owed)
+            Text("+ ${fmtRs(owedToUser, false)} owed to you", style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium), color = TijoriColors.Owed)
         }
     }
 }
@@ -661,7 +693,7 @@ private fun MonthlyCaContent(
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 MonthSummaryStat("Inflow", inc, TijoriColors.Free, hidden)
-                MonthSummaryStat("Outflow", outAll, TijoriColors.Ink, hidden)
+                MonthSummaryStat("Outflow", outAll, TijoriColors.Ink, false)
                 MonthSummaryStat("Retained", kept, if (kept >= 0) TijoriColors.Free else TijoriColors.Due, hidden)
             }
             if (inc > 0.5) {
@@ -708,7 +740,7 @@ private fun MonthlyCaContent(
             } else {
                 val maxCat = categoryTotals.maxOfOrNull { it.second }?.coerceAtLeast(1.0) ?: 1.0
                 categoryTotals.forEach { (cat, amt) ->
-                    SimpleMetricBarRow(cat, amt, maxCat, TijoriColors.Free, hidden)
+                    SimpleMetricBarRow(cat, amt, maxCat, TijoriColors.Free, false)
                 }
             }
             if (oneOffFacts.isNotEmpty()) {
@@ -725,13 +757,13 @@ private fun MonthlyCaContent(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom) {
                 Text("Month-end projection", fontSize = 13.5.sp, color = TijoriColors.TextDim)
-                Text(fmtRs(expMonth, hidden), style = TabularNumStyle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Ink)
+                Text(fmtRs(expMonth, false), style = TabularNumStyle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Ink)
             }
             val maxProj = max(expMonth, outAll).coerceAtLeast(1.0)
-            SimpleMetricBarRow("Spent so far", outAll, maxProj, TijoriColors.Free, hidden)
-            SimpleMetricBarRow("Projected", expMonth, maxProj, TijoriColors.Committed, hidden)
+            SimpleMetricBarRow("Spent so far", outAll, maxProj, TijoriColors.Free, false)
+            SimpleMetricBarRow("Projected", expMonth, maxProj, TijoriColors.Committed, false)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Cash still to leave: ${fmtRs(cashToLeave, hidden)}", style = TabularNumStyle.copy(fontSize = 11.5.sp), color = TijoriColors.TextDim)
+                Text("Cash still to leave: ${fmtRs(cashToLeave, false)}", style = TabularNumStyle.copy(fontSize = 11.5.sp), color = TijoriColors.TextDim)
                 if (runway != null) {
                     Text("Runway: ${runway} mos", style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Free)
                 }
@@ -829,7 +861,7 @@ private fun SimpleMetricBarRow(
 private fun MonthSummaryStat(label: String, amount: Double, color: Color, hidden: Boolean) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(label, fontSize = 12.sp, color = TijoriColors.TextDim)
-        Text(fmtRs(amount, hidden), style = TabularNumStyle.copy(fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold), color = color)
+        QuickPeekAmount(amount = amount, masked = hidden, style = TabularNumStyle.copy(fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold), color = color)
     }
 }
 
@@ -935,6 +967,43 @@ private fun DebugDetailRow(
                 if (generatedAt.isNotBlank()) Text("Updated: ${generatedAt.take(19).replace("T", " ")} UTC", fontSize = 10.5.sp, color = TijoriColors.TextDim)
                 TextButton(onClick = onResetHidden, contentPadding = PaddingValues(0.dp)) {
                     Text("Restore hidden items", fontSize = 11.5.sp, color = TijoriColors.Free)
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun CaArchiveSheet(
+    archive: List<CaReportDoc>,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = TijoriColors.SurfaceV2) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("CA Report Archive (${archive.size})", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
+            Text("Synced to Firestore so your Personal CA remembers multi-month trends.", fontSize = 12.sp, color = TijoriColors.TextDim)
+            archive.take(20).forEach { doc ->
+                Surface(shape = RoundedCornerShape(14.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("${doc.periodType.replaceFirstChar { it.uppercase() }} · ${doc.asOfDate}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Free)
+                            Text(doc.model, fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                        }
+                        Text(doc.headline, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
+                        if (doc.executiveBrief.isNotBlank()) {
+                            Text(doc.executiveBrief, fontSize = 12.5.sp, color = TijoriColors.TextDim, lineHeight = 18.sp)
+                        }
+                    }
                 }
             }
         }

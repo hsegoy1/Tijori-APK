@@ -102,7 +102,7 @@ fun RentPeopleScreen(vm: TijoriViewModel) {
 private fun RentLedgerContent(vm: TijoriViewModel) {
     val entries by vm.entries.collectAsState()
     val ledger by vm.rentLedger.collectAsState()
-    val hidden by vm.privacyHidden.collectAsState()
+    val hidden = false // Selective Eye masks Bank & Free balances only
 
     val curBs = remember { NepaliCalendar.getNepaliDate() }
     var bsYear by remember { mutableIntStateOf(curBs.year) }
@@ -434,7 +434,7 @@ private fun RentLedgerContent(vm: TijoriViewModel) {
 @Composable
 private fun PeopleLedgerContent(vm: TijoriViewModel) {
     val entries by vm.entries.collectAsState()
-    val hidden by vm.privacyHidden.collectAsState()
+    val hidden = false // Selective Eye masks Bank & Free balances only
     val context = LocalContext.current
 
     var showAll by remember { mutableStateOf(false) }

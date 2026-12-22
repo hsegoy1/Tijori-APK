@@ -2,6 +2,7 @@ package com.tijori.app.data
 
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.floor
 import kotlin.math.max
@@ -9,7 +10,7 @@ import kotlin.math.min
 
 data class BsDate(
     val year: Int,
-    val month: Int,
+    val month: Int, // 0..11
     val monthName: String,
     val day: Int
 )
@@ -31,14 +32,50 @@ object NepaliCalendar {
         "Baisakh", "Jestha", "Ashad", "Shrawan", "Bhadra", "Ashwin",
         "Kartik", "Mangsir", "Poush", "Magh", "Falgun", "Chaitra"
     )
-    private val MONTH_LENGTHS = intArrayOf(31, 31, 32, 32, 31, 30, 30, 29, 30, 30, 29, 30)
+
+    // Exact Bikram Sambat month lengths (2078 BS .. 2090 BS), anchored to 2078-01-01 BS == 2021-04-14 AD
+    private val ANCHOR_AD = LocalDate.of(2021, 4, 14)
+    private const val ANCHOR_BS_YEAR = 2078
+    private val BS_MONTH_TABLE: Map<Int, IntArray> = mapOf(
+        2078 to intArrayOf(31, 31, 31, 32, 31, 31, 30, 29, 30, 29, 30, 30),
+        2079 to intArrayOf(31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30),
+        2080 to intArrayOf(31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 30),
+        2081 to intArrayOf(31, 32, 31, 32, 31, 30, 30, 30, 29, 30, 29, 31),
+        2082 to intArrayOf(31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30),
+        2083 to intArrayOf(31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30),
+        2084 to intArrayOf(31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 31),
+        2085 to intArrayOf(31, 31, 31, 32, 31, 31, 29, 30, 30, 29, 30, 30),
+        2086 to intArrayOf(31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30),
+        2087 to intArrayOf(31, 32, 31, 32, 31, 30, 30, 30, 29, 29, 30, 30),
+        2088 to intArrayOf(31, 32, 31, 32, 31, 30, 30, 30, 29, 30, 29, 31),
+        2089 to intArrayOf(31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30),
+        2090 to intArrayOf(31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30)
+    )
+    private val FALLBACK_MONTH_LENGTHS = intArrayOf(31, 31, 32, 31, 31, 31, 30, 29, 30, 29, 30, 30)
 
     fun getNepaliDate(date: LocalDate = LocalDate.now()): BsDate {
-        val year = date.year
-        val month0 = date.monthValue - 1
-        val day = date.dayOfMonth
-        var nepaliYear = year + 57
-        val dayOfYear = month0 * 30.4 + day
+        val diff = ChronoUnit.DAYS.between(ANCHOR_AD, date)
+        if (diff >= 0L) {
+            var rem = diff.toInt()
+            var y = ANCHOR_BS_YEAR
+            while (BS_MONTH_TABLE.containsKey(y)) {
+                val months = BS_MONTH_TABLE.getValue(y)
+                val yLen = months.sum()
+                if (rem < yLen) {
+                    for (m in 0 until 12) {
+                        if (rem < months[m]) {
+                            return BsDate(y, m, MONTHS[m], rem + 1)
+                        }
+                        rem -= months[m]
+                    }
+                }
+                rem -= yLen
+                y++
+            }
+        }
+        // Fallback approximation only for dates outside 2078..2090 BS
+        var nepaliYear = date.year + 57
+        val dayOfYear = (date.monthValue - 1) * 30.4 + date.dayOfMonth
         var nepaliDayOfYear = dayOfYear - 104.0
         if (nepaliDayOfYear < 0) {
             nepaliDayOfYear += 365.0
@@ -47,20 +84,15 @@ object NepaliCalendar {
         var nepaliMonth = 0
         var remaining = nepaliDayOfYear
         for (i in 0 until 12) {
-            if (remaining <= MONTH_LENGTHS[i]) {
+            if (remaining <= FALLBACK_MONTH_LENGTHS[i]) {
                 nepaliMonth = i
                 break
             }
-            remaining -= MONTH_LENGTHS[i]
+            remaining -= FALLBACK_MONTH_LENGTHS[i]
             nepaliMonth = i + 1
         }
         if (nepaliMonth >= 12) nepaliMonth = 0
-        return BsDate(
-            year = nepaliYear,
-            month = nepaliMonth,
-            monthName = MONTHS[nepaliMonth],
-            day = max(1, floor(remaining).toInt())
-        )
+        return BsDate(nepaliYear, nepaliMonth, MONTHS[nepaliMonth], max(1, floor(remaining).toInt()))
     }
 
     fun absKey(year: Int, monthIdx: Int): Int = year * 12 + monthIdx
@@ -122,8 +154,9 @@ object NepaliCalendar {
     }
 
     fun rentPaidFor(ledger: RentLedger, a: Int, entries: List<Entry>): Double {
+        val stored = ledger.months[a.toString()] ?: 0.0
         val live = rentPaidLive(a, entries)
-        return if (live > 0.0) live else (ledger.months[a.toString()] ?: 0.0)
+        return max(stored, live)
     }
 
     fun rentRemainingMonths(

@@ -24,8 +24,25 @@ class ScheduledInsightReceiver : BroadcastReceiver() {
             ACTION_SATURDAY_TALLY_REMINDER -> {
                 val repo = TijoriRepository.get(context)
                 if (repo.shouldSendSaturdayStatementReminderToday()) {
-                    postSaturdayReminderNotification(context)
+                    postReminder(
+                        context,
+                        7950,
+                        "Saturday Weekly Tally",
+                        "Upload your bank PDFs & eSewa/Khalti Excels tonight — AI will audit them overnight for your Sunday review."
+                    )
                     repo.markSaturdayStatementReminderSent()
+                }
+            }
+            ACTION_MONTHLY_CC_REMINDER -> {
+                val repo = TijoriRepository.get(context)
+                if (repo.shouldSendMonthlyCcReminderToday()) {
+                    postReminder(
+                        context,
+                        7951,
+                        "Monthly Nabil Credit Card Statement",
+                        "Drop your Nabil Credit Card PDF or screenshot in Tally to check all purchases, payments, fees, and due date."
+                    )
+                    repo.markMonthlyCcReminderSent()
                 }
             }
             ACTION_OFFPEAK_RETRY -> InsightScheduler.enqueueOffPeakWorker(context)
@@ -35,7 +52,7 @@ class ScheduledInsightReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun postSaturdayReminderNotification(context: Context) {
+    private fun postReminder(context: Context, id: Int, title: String, body: String) {
         if (Build.VERSION.SDK_INT >= 33) {
             val ok = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
             if (!ok) return
@@ -44,22 +61,23 @@ class ScheduledInsightReceiver : BroadcastReceiver() {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_ACTION, MainActivity.ACTION_OPEN_TALLY)
         }
-        val pi = PendingIntent.getActivity(context, 7950, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val pi = PendingIntent.getActivity(context, id, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notif = NotificationCompat.Builder(context, TijoriApp.CHANNEL_INSIGHTS)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Saturday Weekly Tally")
-            .setContentText("Upload your bank PDFs & eSewa/Khalti Excels tonight — AI will audit them overnight for your Sunday review.")
-            .setStyle(NotificationCompat.BigTextStyle().bigText("Upload your bank PDFs & eSewa/Khalti Excels tonight — Tijori saves them locally and audits them with Helium/Hydrogen overnight so everything is ready on Sunday."))
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
-        try { NotificationManagerCompat.from(context).notify(7950, notif) } catch (ignored: SecurityException) {}
+        try { NotificationManagerCompat.from(context).notify(id, notif) } catch (ignored: SecurityException) {}
     }
 
     companion object {
         const val ACTION_RUN_NIGHTLY = "com.tijori.app.ACTION_RUN_NIGHTLY_INSIGHT"
         const val ACTION_SATURDAY_TALLY_REMINDER = "com.tijori.app.ACTION_SATURDAY_TALLY_REMINDER"
+        const val ACTION_MONTHLY_CC_REMINDER = "com.tijori.app.ACTION_MONTHLY_CC_REMINDER"
         const val ACTION_OFFPEAK_RETRY = "com.tijori.app.ACTION_OFFPEAK_RETRY"
     }
 }

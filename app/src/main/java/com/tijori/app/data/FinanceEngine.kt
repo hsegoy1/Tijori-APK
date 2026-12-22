@@ -39,7 +39,7 @@ object FinanceEngine {
     }
 
     fun computeAccountBalances(entries: List<Entry>): Map<String, Double> {
-        val balances = mutableMapOf("Bank" to 0.0, "Cash" to 0.0, "Credit Card" to 0.0)
+        val balances = mutableMapOf("Bank" to 0.0, "Cash" to 0.0, AtmCashEngine.ACCOUNT_ATM_CASH to 0.0, "Credit Card" to 0.0)
         val seenSplits = HashSet<String>()
         for (e in entries) {
             val amt = e.amount
@@ -58,6 +58,10 @@ object FinanceEngine {
                 "cc_payment" -> {
                     balances[e.account] = (balances[e.account] ?: 0.0) - amt
                     balances["Credit Card"] = (balances["Credit Card"] ?: 0.0) + amt
+                }
+                AtmCashEngine.TYPE_ATM_WITHDRAWAL -> {
+                    balances[e.account] = (balances[e.account] ?: 0.0) - amt
+                    balances[AtmCashEngine.ACCOUNT_ATM_CASH] = (balances[AtmCashEngine.ACCOUNT_ATM_CASH] ?: 0.0) + amt
                 }
                 "adjustment" -> balances[e.account] = (balances[e.account] ?: 0.0) + amt
             }
@@ -877,6 +881,167 @@ object FinanceEngine {
         }
 
         return mirrors
+    }
+
+
+    data class AllTimeQueryResult(
+        val queryTokens: List<String>,
+        val matchedCount: Int,
+        val totalAmount: Double,
+        val firstDate: String,
+        val lastDate: String,
+        val topMatches: List<Entry>
+    )
+
+    /**
+     * True All-Time SQLite/in-memory ledger search for "Ask Your Ledger" questions
+     * (e.g. "How much did I spend on scooter service in 2026?" or "Total at Samikshya last 3 months?").
+     */
+    fun searchAllTimeLedger(entries: List<Entry>, userQuestion: String, today: LocalDate = LocalDate.now()): AllTimeQueryResult {
+        val q = userQuestion.lowercase(Locale.US)
+        val stop = setOf(
+            "how", "much", "did", "spend", "spent", "total", "on", "in", "at", "for", "my", "the", "of",
+            "last", "this", "past", "month", "months", "year", "week", "weeks", "days", "all", "time",
+            "show", "me", "was", "were", "what", "when", "many", "times", "have", "since", "from", "to", "a", "an"
+        )
+
+        // Optional date filter inferred from natural question
+        var startDate = "1900-01-01"
+        var endDate = today.toString()
+        Regex("\\b(202[0-9])\\b").find(q)?.let { m ->
+            val yr = m.groupValues[1]
+            startDate = "$yr-01-01"
+            endDate = "$yr-12-31"
+        }
+        Regex("last\\s+(\\d+)\\s+months?").find(q)?.let { m ->
+            val n = m.groupValues[1].toLongOrNull() ?: 1L
+            startDate = today.minusMonths(n).toString()
+        }
+        Regex("last\\s+(\\d+)\\s+weeks?").find(q)?.let { m ->
+            val n = m.groupValues[1].toLongOrNull() ?: 1L
+            startDate = today.minusWeeks(n).toString()
+        }
+        if (q.contains("this month")) startDate = today.withDayOfMonth(1).toString()
+        else if (q.contains("last month")) {
+            val pm = today.minusMonths(1)
+            startDate = pm.withDayOfMonth(1).toString()
+            endDate = pm.withDayOfMonth(pm.lengthOfMonth()).toString()
+        }
+
+        val tokens = q.split(Regex("[^a-z0-9]+"))
+            .map { it.trim() }
+            .filter { it.length >= 3 && it !in stop && !it.all { c -> c.isDigit() } }
+            .distinct()
+
+        val deduped = dedupeSplitGroups(entries).filter {
+            (it.type == "expense" || it.type == "split" || it.type == "income" || it.type == "lending" || it.type == "collect") &&
+                it.date in startDate..endDate
+        }
+
+        val matched = if (tokens.isEmpty()) emptyList() else {
+            deduped.filter { e ->
+                val hay = "${e.note} ${e.category} ${e.subcategory} ${e.person} ${e.account}".lowercase(Locale.US)
+                tokens.all { t -> hay.contains(t) }
+            }.ifEmpty {
+                // Relax to any-token match if strict all-token returns 0
+                deduped.filter { e ->
+                    val hay = "${e.note} ${e.category} ${e.subcategory} ${e.person}".lowercase(Locale.US)
+                    tokens.any { t -> hay.contains(t) }
+                }
+            }
+        }.sortedByDescending { it.date }
+
+        val sum = round(matched.sumOf { it.amount } * 100.0) / 100.0
+        return AllTimeQueryResult(
+            queryTokens = tokens,
+            matchedCount = matched.size,
+            totalAmount = sum,
+            firstDate = matched.lastOrNull()?.date.orEmpty(),
+            lastDate = matched.firstOrNull()?.date.orEmpty(),
+            topMatches = matched.take(15)
+        )
+    }
+
+    data class UpcomingOutflowItem(
+        val label: String,
+        val dueDate: String,
+        val amount: Double,
+        val kind: String // CC_DUE | RENT | RECURRING
+    )
+
+    data class Upcoming14DayRadar(
+        val totalExpected: Double,
+        val items: List<UpcomingOutflowItem>,
+        val summaryLine: String
+    )
+
+    /**
+     * Upcoming 14-Day Cash Outflow Radar:
+     * Combines Nabil CC statement due date, unpaid BS rent, and recurring bills detected from 3+ prior cycles.
+     */
+    fun computeUpcoming14DayRadar(
+        entries: List<Entry>,
+        rentLedger: RentLedger?,
+        ccDueDateIso: String?,
+        ccDueAmount: Double?,
+        today: LocalDate = LocalDate.now()
+    ): Upcoming14DayRadar {
+        val items = mutableListOf<UpcomingOutflowItem>()
+        val horizon = today.plusDays(14)
+
+        // 1. Nabil Credit Card exact due date (if within next 14 days or overdue, and card still has balance!)
+        val curCcDue = computeSummary(entries, rentLedger, today).ccDue
+        if (!ccDueDateIso.isNullOrBlank() && curCcDue > 0.5) {
+            try {
+                val dueD = LocalDate.parse(ccDueDateIso)
+                if (!dueD.isAfter(horizon) && !dueD.isBefore(today.minusDays(7))) {
+                    val amt = if (ccDueAmount != null && ccDueAmount > 0.5) kotlin.math.min(ccDueAmount, curCcDue) else curCcDue
+                    items.add(UpcomingOutflowItem("Nabil CC", dueD.toString(), round(amt * 100.0) / 100.0, "CC_DUE"))
+                }
+            } catch (ignored: Exception) {}
+        }
+
+        // 2. Unpaid BS Rent
+        if (rentLedger != null) {
+            val rem = NepaliCalendar.rentRemainingMonths(rentLedger, entries, today)
+            val rentAmt = round(rem.sumOf { it.remaining } * 100.0) / 100.0
+            if (rentAmt > 0.5) {
+                items.add(UpcomingOutflowItem("BS Rent (${rem.size} mo)", today.toString(), rentAmt, "RENT"))
+            }
+        }
+
+        // 3. Recurring bills (3+ prior cycles) whose usual day falls within [today..today+14] and not yet paid this month
+        val deduped = dedupeSplitGroups(entries).filter { it.type == "expense" || it.type == "split" }
+        val curYm = today.toString().take(7)
+        val paidThisMonthSubs = deduped.filter { it.date.startsWith(curYm) }.map { it.subcategory.lowercase(Locale.US) }.toSet()
+        val prior = deduped.filter { !it.date.startsWith(curYm) }
+        val recurringSubs = listOf("Internet and mobile", "Internet/Mobile", "Utilities", "Electricity", "Fitness", "Gym")
+        val seenLabels = HashSet<String>()
+        for (sub in recurringSubs) {
+            if (sub.lowercase(Locale.US) in paidThisMonthSubs) continue
+            val subRows = prior.filter { it.subcategory.equals(sub, ignoreCase = true) }
+            val byMo = subRows.groupBy { it.date.take(7) }
+            if (byMo.size >= 3) {
+                val medDay = computeMedian(byMo.values.mapNotNull { l -> l.minOfOrNull { it.date.drop(8).take(2).toIntOrNull() ?: 1 }?.toDouble() }).toInt().coerceIn(1, 28)
+                val nextDue = if (medDay >= today.dayOfMonth) today.withDayOfMonth(medDay) else today.plusMonths(1).withDayOfMonth(medDay)
+                if (!nextDue.isAfter(horizon)) {
+                    val medAmt = round(computeMedian(byMo.values.map { l -> l.sumOf { it.amount } }) * 100.0) / 100.0
+                    val niceName = sub.replace("Internet/Mobile", "Internet").replace("Internet and mobile", "Internet")
+                    if (seenLabels.add(niceName) && medAmt > 0.5) {
+                        items.add(UpcomingOutflowItem(niceName, nextDue.toString(), medAmt, "RECURRING"))
+                    }
+                }
+            }
+        }
+
+        val total = round(items.sumOf { it.amount } * 100.0) / 100.0
+        val fmtShort = DateTimeFormatter.ofPattern("MMM d", Locale.US)
+        val parts = items.take(3).map { it ->
+            val dStr = try { LocalDate.parse(it.dueDate).format(fmtShort) } catch (ignored: Exception) { "" }
+            if (it.kind == "RENT") it.label else "${it.label} $dStr"
+        }
+        val line = if (items.isEmpty()) "" else "Next 14 days: ~${fmtRs(total)} expected — ${parts.joinToString(", ")}"
+        return Upcoming14DayRadar(total, items, line)
     }
 
 }

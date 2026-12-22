@@ -250,8 +250,9 @@ class Stage4To8CompleteTest {
         assertEquals(2, session.selfTransfersCancelled.size)
         // Real NEA bill Rs 275 matched cleanly!
         assertEquals(1, session.matched.size)
-        // Only the 2 unlogged bank fees (Rs 8 NMB + Rs 250 Laxmi) remain in missingInTijori!
-        assertEquals(2, session.missingInTijori.size)
+        // The 2 unlogged bank fees (Rs 8 NMB + Rs 250 Laxmi) are cleanly bundled into unloggedBankFees!
+        assertEquals(2, session.unloggedBankFees.size)
+        assertEquals(0, session.missingInTijori.size)
         assertTrue(session.missingOnStatement.isEmpty())
         // Combined closing balance = 593,256.22 + 757.07 + 19.35 = 594,032.64
         assertEquals(594032.64, session.combinedClosingBalance!!, 0.01)

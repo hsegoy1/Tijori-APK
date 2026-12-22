@@ -162,6 +162,7 @@ class MainActivity : FragmentActivity() {
                                     "application/pdf",
                                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                     "application/vnd.ms-excel",
+                                    "image/*",
                                     "*/*"
                                 )
                             )
@@ -248,6 +249,29 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleDeepLink(intent: Intent?) {
+        // Handle "Share -> Tijori" for Bank PDFs, Wallet Excels, or Nabil CC Images!
+        when (intent?.action) {
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                if (uri != null) {
+                    vm.switchToSpace(AppSpace.Finance)
+                    vm.openTallyScreen()
+                    vm.importStatementFiles(listOf(uri), fromShareIntent = true)
+                    return
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                if (!uris.isNullOrEmpty()) {
+                    vm.switchToSpace(AppSpace.Finance)
+                    vm.openTallyScreen()
+                    vm.importStatementFiles(uris, fromShareIntent = true)
+                    return
+                }
+            }
+        }
         when (intent?.getStringExtra(EXTRA_ACTION)) {
             ACTION_QUICK_LOG -> { vm.switchToSpace(AppSpace.Finance); vm.openQuickLog() }
             ACTION_SNAP_BILL -> { vm.switchToSpace(AppSpace.Finance); startCameraFor(CapturePurpose.FINANCE_RECEIPT) }

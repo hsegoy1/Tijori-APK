@@ -30,7 +30,9 @@ import com.tijori.app.data.PhraseRule
 import com.tijori.app.data.ResortPreviewItem
 import com.tijori.app.data.AiDetectiveProposal
 import com.tijori.app.data.AnalystV2Doc
+import com.tijori.app.data.AccountWatermark
 import com.tijori.app.data.CaReportDoc
+import com.tijori.app.data.MerchantAlias
 import com.tijori.app.data.SavedStatementBatch
 import com.tijori.app.worker.InsightScheduler
 import com.tijori.app.data.FactKind
@@ -63,6 +65,12 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val phraseRules: StateFlow<Map<String, PhraseRule>> = repo.phraseRules
     val analystV2Docs: StateFlow<Map<String, AnalystV2Doc>> = repo.analystV2Docs
     val caReports: StateFlow<Map<String, CaReportDoc>> = repo.caReports
+    val caArchive: StateFlow<List<CaReportDoc>> = repo.caArchive
+    val merchantAliases: StateFlow<Map<String, MerchantAlias>> = repo.merchantAliases
+    val watermarks: StateFlow<Map<String, AccountWatermark>> = repo.watermarks
+
+    private val _autoDeleteStatements = MutableStateFlow(repo.isAutoDeleteStatementsEnabled())
+    val autoDeleteStatements: StateFlow<Boolean> = _autoDeleteStatements.asStateFlow()
     val savedStatementBatch: StateFlow<SavedStatementBatch?> = repo.savedStatementBatch
     val smsAlerts: StateFlow<List<ParsedSmsAlert>> = repo.smsAlerts
     val smsAiProposals: StateFlow<List<AiDetectiveProposal>> = repo.smsAiProposals
@@ -910,11 +918,16 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         repo.ignoreSmsAlert(alertId)
     }
 
-    fun importStatementFiles(uris: List<Uri>) {
+    fun setAutoDeleteStatements(enabled: Boolean) {
+        _autoDeleteStatements.value = enabled
+        repo.setAutoDeleteStatementsEnabled(enabled)
+    }
+
+    fun importStatementFiles(uris: List<Uri>, fromShareIntent: Boolean = false) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            val res = repo.parseStatementUris(uris)
-            res.onSuccess { list ->
+            val res = repo.parseStatementUris(uris, allowDeleteOriginals = !fromShareIntent)
+            res.onSuccess { (list, deletedCnt) ->
                 if (list.isEmpty()) {
                     showMessage("No transactions detected in selected file(s)")
                 } else {
@@ -929,13 +942,89 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
                     )
                     repo.saveStatementBatchLocal(batch)
                     recomputeTally()
-                    showMessage("Saved ${list.sumOf { it.rows.size }} rows locally · starting heavy AI audit…")
+                    val delNote = when {
+                        deletedCnt > 0 -> " · deleted $deletedCnt original file(s)"
+                        fromShareIntent && _autoDeleteStatements.value -> " · shared read-only (clear file from Downloads)"
+                        else -> ""
+                    }
+                    showMessage("Loaded ${list.sumOf { it.rows.size }} rows$delNote · auditing…")
                     runAiTallyDetective()
                 }
             }
             res.onFailure { e -> showMessage("Parse error: ${e.message}") }
         }
     }
+
+    fun finishWeeklyTally(): Boolean {
+        val sess = _tallySession.value
+        val updated = repo.finishWeeklyTallyAndPurge()
+        _uploadedStatements.value = emptyList()
+        _tallySession.value = null
+        showMessage("Week finished · $updated watermark(s) saved & raw files cleared ✓")
+        return (sess?.closingBalanceGap?.let { kotlin.math.abs(it) < 1.0 } ?: true)
+    }
+
+    fun logAllBankFees() {
+        val fees = _tallySession.value?.unloggedBankFees.orEmpty()
+        if (fees.isEmpty()) return
+        val n = repo.logAllUnloggedBankFees(fees)
+        recomputeTally()
+        showMessage("Logged $n bank fee(s) under Admin & learning ✓")
+    }
+
+    fun logCcStatementSwipe(row: StatementRow) {
+        repo.logCcStatementSwipe(row)
+        recomputeTally()
+        showMessage("Logged ${row.description.take(24)}")
+    }
+
+    fun learnMerchantAlias(rawDesc: String, cleanLabel: String, phone: String = "") {
+        repo.learnMerchantAlias(rawDesc, cleanLabel, phone)
+        recomputeTally()
+        showMessage("Saved alias: $cleanLabel")
+    }
+
+    fun applyStatementAiProposal(p: AiDetectiveProposal, index: Int) {
+        val sess = _tallySession.value ?: return
+        when (p.kind) {
+            "MISSING_IN_TIJORI" -> {
+                val row = (sess.missingInTijori + sess.unloggedBankFees).find { it.id == p.statementRowId }
+                if (row != null) logTallyStatementRow(row)
+            }
+            "LINK_PAIR" -> {
+                val eid = p.entryId
+                val amt = p.suggestedAmount ?: sess.missingInTijori.find { it.id == p.statementRowId }?.amount
+                if (!eid.isNullOrBlank() && amt != null && amt > 0.0) {
+                    adjustEntryFromTally(eid, amt)
+                }
+            }
+            "LIKELY_DUPLICATE" -> {
+                p.entryId?.let { deleteEntryFromTally(it) }
+            }
+            "WRONG_ACCOUNT" -> {
+                p.entryId?.let { moveEntryToCcFromTally(it) }
+            }
+        }
+        dismissStatementAiProposal(index)
+    }
+
+    fun dismissStatementAiProposal(index: Int) {
+        val b = repo.loadSavedStatementBatchLocal() ?: return
+        val next = b.aiProposals.toMutableList()
+        if (index in next.indices) {
+            next.removeAt(index)
+            repo.saveStatementBatchLocal(b.copy(aiProposals = next))
+            recomputeTally()
+        }
+    }
+
+    fun closeAtmEnvelope() {
+        val swept = repo.closeAtmCashEnvelope()
+        if (swept > 0.5) showMessage("Closed ATM envelope (${com.tijori.app.data.fmtRs(swept)} pocket remainder)")
+        else showMessage("ATM cash envelope is already clear")
+    }
+
+    fun getUpcoming14DayRadar() = repo.getUpcoming14DayRadar()
 
     fun clearUploadedStatements() {
         _uploadedStatements.value = emptyList()

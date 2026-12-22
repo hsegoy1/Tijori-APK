@@ -64,6 +64,7 @@ fun HomeScreen(
     val hidden by vm.privacyHidden.collectAsState()
 
     val summary = remember(entries, rentLedger) { FinanceEngine.computeSummary(entries, rentLedger) }
+    val atmStatus = remember(entries) { com.tijori.app.data.AtmCashEngine.computeEnvelopeStatus(entries) }
     val rentRem = remember(entries, rentLedger) { NepaliCalendar.rentRemainingMonths(rentLedger, entries) }
     val rentPaidTill = remember(entries, rentLedger) { NepaliCalendar.rentPaidTill(rentLedger, entries) }
     val readyReceipts = remember(receipts) { receipts.filter { it.status == "READY" } }
@@ -78,9 +79,9 @@ fun HomeScreen(
     // Smooth hero number count-up & ring arc sweep
     val animatedHero = remember { Animatable(0f) }
     val animatedSweep = remember { Animatable(0f) }
-    LaunchedEffect(summary.trueLiquid) {
+    LaunchedEffect(summary.freeCash) {
         animatedHero.animateTo(
-            targetValue = summary.trueLiquid.toFloat(),
+            targetValue = summary.freeCash.toFloat(),
             animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing)
         )
     }
@@ -293,7 +294,7 @@ fun HomeScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     val heroColor by animateColorAsState(
-                        targetValue = if (summary.trueLiquid < 0) TijoriColors.Due else TijoriColors.Accent,
+                        targetValue = if (summary.freeCash < 0) TijoriColors.Due else TijoriColors.Accent,
                         animationSpec = tween(300),
                         label = "heroColor"
                     )
@@ -322,13 +323,14 @@ fun HomeScreen(
                     }
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = "True liquid",
+                            text = "Yours after dues",
                             fontSize = 13.sp,
                             color = TijoriColors.TextDim
                         )
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = fmtRs(animatedHero.value.toDouble(), masked = hidden),
+                        QuickPeekAmount(
+                            amount = animatedHero.value.toDouble(),
+                            masked = hidden,
                             style = TabularNumStyle.copy(
                                 fontSize = 31.sp,
                                 fontWeight = FontWeight.Bold,
@@ -339,10 +341,15 @@ fun HomeScreen(
                             softWrap = false
                         )
                         Spacer(Modifier.height(4.dp))
-                        val paceDelta = if (summary.prevMonthBaselineValid && summary.prevMonthSameDaySpend > 0 && !hidden) {
-                            val pct = (((summary.monthSpend - summary.prevMonthSameDaySpend) / summary.prevMonthSameDaySpend) * 100.0).roundToInt()
-                            if (pct > 0) "+$pct% vs last mo" else "$pct% vs last mo"
-                        } else "Day ${now.dayOfMonth} of $daysInMonth"
+                        val paceDelta = when {
+                            hidden -> "Hold number to peek"
+                            summary.unpaidRent > 0.5 || summary.ccDue > 0.5 -> "After rent & card dues"
+                            summary.prevMonthBaselineValid && summary.prevMonthSameDaySpend > 0 -> {
+                                val pct = (((summary.monthSpend - summary.prevMonthSameDaySpend) / summary.prevMonthSameDaySpend) * 100.0).roundToInt()
+                                if (pct > 0) "+$pct% vs last mo" else "$pct% vs last mo"
+                            }
+                            else -> "Day ${now.dayOfMonth} of $daysInMonth"
+                        }
                         Text(
                             text = paceDelta,
                             fontSize = 12.sp,
@@ -413,14 +420,15 @@ fun HomeScreen(
                 label = "Bank",
                 value = fmtRs(summary.bank, masked = hidden),
                 valueColor = if (summary.bank < 0) TijoriColors.Due else TijoriColors.Text,
-                sub = if (summary.ccDue > 0) "CC stays separate" else "Matches bank app",
+                sub = if (hidden) "Hold to peek" else if (summary.ccDue > 0) "CC stays separate" else "Matches bank app",
+                peekRawAmount = if (hidden) summary.bank else null,
                 onClick = { vm.openReconcile() }
             )
             MetricTile(
                 modifier = Modifier.weight(1f),
                 icon = Icons.Rounded.CreditCard,
                 label = "CC due",
-                value = fmtRs(summary.ccDue, masked = hidden),
+                value = fmtRs(summary.ccDue, masked = false),
                 valueColor = if (summary.ccDue > 0) TijoriColors.Due else TijoriColors.Accent,
                 sub = if (summary.ccDue > 0) "Tap to settle" else "Settled",
                 onClick = { vm.openPayCc() }
@@ -444,7 +452,7 @@ fun HomeScreen(
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = fmtRs(summary.monthSpend, masked = hidden),
+                        text = fmtRs(summary.monthSpend, masked = false),
                         style = TabularNumStyle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
                         color = TijoriColors.Text,
                         maxLines = 1,
@@ -483,7 +491,7 @@ fun HomeScreen(
                 else -> "Set rent"
             }
             val rentSub = when {
-                rentRem.isNotEmpty() -> fmtRs(rentDueTotal, masked = hidden)
+                rentRem.isNotEmpty() -> fmtRs(rentDueTotal, masked = false)
                 rentPaidTill != null -> "Till ${NepaliCalendar.absToLabel(rentPaidTill)}"
                 else -> "Tap to configure"
             }
@@ -496,6 +504,40 @@ fun HomeScreen(
                 sub = rentSub,
                 onClick = { vm.openRentTab() }
             )
+        }
+
+        if (atmStatus.hasActiveEnvelope) {
+            Surface(
+                onClick = { vm.openTallyScreen() },
+                shape = RoundedCornerShape(18.dp),
+                color = TijoriColors.Surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("ATM cash envelope", fontSize = 12.5.sp, color = TijoriColors.TextDim)
+                        Text(
+                            if (atmStatus.remainingCash >= 0) "${fmtRs(atmStatus.remainingCash)} left · write 'cash' in notes"
+                            else "Overdrawn by ${fmtRs(kotlin.math.abs(atmStatus.remainingCash))} (log ATM withdrawal)",
+                            style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = if (atmStatus.remainingCash >= 0) TijoriColors.Free else TijoriColors.Committed
+                        )
+                    }
+                    if (atmStatus.remainingCash > 0.5) {
+                        Surface(
+                            onClick = { vm.closeAtmEnvelope() },
+                            shape = RoundedCornerShape(999.dp),
+                            color = TijoriColors.SurfaceAlt
+                        ) {
+                            Text("Close", fontSize = 11.5.sp, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
+                        }
+                    }
+                }
+            }
         }
 
         // 5. People Owed Summary Row
@@ -519,7 +561,7 @@ fun HomeScreen(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = fmtRs(summary.owedTotal, masked = hidden),
+                        text = fmtRs(summary.owedTotal, masked = false),
                         style = TabularNumStyle.copy(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
                         color = if (summary.owedTotal > 0.5) TijoriColors.Accent else TijoriColors.TextDim
                     )
@@ -555,13 +597,24 @@ private fun MetricTile(
                 Text(label, fontSize = 12.5.sp, color = TijoriColors.TextDim)
             }
             Spacer(Modifier.height(10.dp))
-            Text(
-                text = value,
-                style = TabularNumStyle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
-                color = valueColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (peekRawAmount != null) {
+                QuickPeekAmount(
+                    amount = peekRawAmount,
+                    masked = true,
+                    style = TabularNumStyle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
+                    color = valueColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            } else {
+                Text(
+                    text = value,
+                    style = TabularNumStyle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
+                    color = valueColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Spacer(Modifier.height(6.dp))
             Text(
                 text = sub,
@@ -670,7 +723,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                     color = TijoriColors.Text
                 )
                 Text(
-                    text = "Range total: ${fmtRs(totalInRange, masked = hidden)} · Slide finger across bars",
+                    text = "Range total: ${fmtRs(totalInRange, masked = false)} · Slide finger across bars",
                     fontSize = 12.sp,
                     color = TijoriColors.Accent
                 )

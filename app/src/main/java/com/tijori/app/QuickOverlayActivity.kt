@@ -5,7 +5,9 @@ package com.tijori.app
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.content.Intent
 import android.net.Uri
+import android.speech.RecognizerIntent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -65,6 +67,7 @@ import java.io.File
 class QuickOverlayActivity : ComponentActivity() {
     private lateinit var repo: TijoriRepository
     private var pendingCameraFile: File? = null
+    private var spokenPhrase by mutableStateOf<String?>(null)
 
     private val requestCameraPerm = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -84,6 +87,27 @@ class QuickOverlayActivity : ComponentActivity() {
             finish()
         } else {
             file?.delete()
+        }
+    }
+
+    private val voiceLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (!spoken.isNullOrBlank()) {
+            spokenPhrase = spoken
+        }
+    }
+
+    private fun startVoiceCapture() {
+        try {
+            val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Say amount & item (e.g. 250 petrol bank, 180 momo cash)")
+            }
+            voiceLauncher.launch(i)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Voice input unavailable on this device", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -116,6 +140,9 @@ class QuickOverlayActivity : ComponentActivity() {
                 FloatingQuickCardRoot(
                     repo = repo,
                     initialMode = initialMode,
+                    spokenPhrase = spokenPhrase,
+                    onConsumeSpoken = { spokenPhrase = null },
+                    onVoiceClick = { startVoiceCapture() },
                     onCameraClick = { startCamera() },
                     onGalleryClick = {
                         pickGalleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -170,14 +197,15 @@ class QuickOverlayActivity : ComponentActivity() {
 private fun FloatingQuickCardRoot(
     repo: TijoriRepository,
     initialMode: String,
+    spokenPhrase: String?,
+    onConsumeSpoken: () -> Unit,
+    onVoiceClick: () -> Unit,
     onCameraClick: () -> Unit,
     onGalleryClick: () -> Unit,
     onDoneAndClose: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var mode by remember { mutableStateOf(initialMode) }
-    val entries by repo.entries.collectAsState()
-    val habits = remember(entries) { FinanceEngine.computeTopHabits(entries, 6) }
 
     Box(
         modifier = Modifier
@@ -268,7 +296,7 @@ private fun FloatingQuickCardRoot(
                     when (activeMode) {
                         QuickOverlayActivity.MODE_AI -> FloatingAiMode(repo = repo, onDoneAndClose = onDoneAndClose)
                         QuickOverlayActivity.MODE_SCAN -> FloatingScanMode(onCameraClick = onCameraClick, onGalleryClick = onGalleryClick)
-                        else -> FloatingEntryMode(repo = repo, habits = habits, onDoneAndClose = onDoneAndClose)
+                        else -> FloatingEntryMode(repo = repo, spokenPhrase = spokenPhrase, onConsumeSpoken = onConsumeSpoken, onVoiceClick = onVoiceClick, onDoneAndClose = onDoneAndClose)
                     }
                 }
             }
@@ -279,7 +307,9 @@ private fun FloatingQuickCardRoot(
 @Composable
 private fun FloatingEntryMode(
     repo: TijoriRepository,
-    habits: List<HabitChip>,
+    spokenPhrase: String?,
+    onConsumeSpoken: () -> Unit,
+    onVoiceClick: () -> Unit,
     onDoneAndClose: (String) -> Unit
 ) {
     var amountTxt by remember { mutableStateOf("") }
@@ -289,6 +319,29 @@ private fun FloatingEntryMode(
     var manualCatOverride by remember { mutableStateOf(false) }
     var showSubPicker by remember { mutableStateOf(false) }
     var noteTxt by remember { mutableStateOf("") }
+
+    // Parse spoken voice input (e.g. "250 petrol bank" or "180 momo cash") locally with zero API cost!
+    LaunchedEffect(spokenPhrase) {
+        val raw = spokenPhrase?.trim() ?: return@LaunchedEffect
+        val amtMatch = Regex("(\d+(?:\.\d+)?)").find(raw)
+        if (amtMatch != null) {
+            amountTxt = amtMatch.groupValues[1]
+        }
+        val lower = raw.lowercase()
+        if (lower.contains("credit") || lower.contains("card") || lower.contains("cc")) {
+            account = "Credit Card"
+        } else if (lower.contains("bank")) {
+            account = "Bank"
+        }
+        val cleanedNote = raw
+            .replace(Regex("\b(rs\.?|rupees|npr)\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\b\d+(?:\.\d+)?\b"), " ")
+            .replace(Regex("\b(bank|credit card|card|via|from)\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\s+"), " ")
+            .trim()
+        if (cleanedNote.isNotBlank()) noteTxt = cleanedNote
+        onConsumeSpoken()
+    }
 
     val liveAuto = remember(noteTxt) { repo.previewOfflineClassification(noteTxt) }
     LaunchedEffect(liveAuto, manualCatOverride) {
@@ -381,35 +434,6 @@ private fun FloatingEntryMode(
                     style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
                     color = TijoriColors.Accent
                 )
-            }
-        }
-
-        if (habits.isNotEmpty()) {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(habits) { h ->
-                    val label = h.note.replaceFirstChar { it.uppercase() }
-                    Surface(
-                        onClick = {
-                            amountTxt = h.amount.toInt().toString()
-                            category = h.category
-                            subcategory = h.subcategory
-                            account = if (h.account == "Credit Card") "Credit Card" else "Bank"
-                            noteTxt = label
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.SurfaceAlt
-                    ) {
-                        Text(
-                            text = "$label · ${h.amount.toInt()}",
-                            fontSize = 12.sp,
-                            color = TijoriColors.Text,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                        )
-                    }
-                }
             }
         }
 

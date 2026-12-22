@@ -15,7 +15,10 @@ import androidx.work.WorkerParameters
 import com.tijori.app.MainActivity
 import com.tijori.app.R
 import com.tijori.app.TijoriApp
+import com.tijori.app.data.ParsedSmsAlert
 import com.tijori.app.data.TijoriRepository
+import com.tijori.app.data.fmtRs
+import com.tijori.app.widget.QuickHabitReceiver
 
 class AutoInsightWorker(
     appContext: Context,
@@ -26,7 +29,8 @@ class AutoInsightWorker(
         val notif = NotificationCompat.Builder(applicationContext, TijoriApp.CHANNEL_INSIGHTS)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("Tijori CA & Tally")
-            .setContentText("Checking bank SMS, saved statements & CA insights…")
+            .setContentText("Auditing bank SMS, statements & CA brief…")
+            .setProgress(100, 0, true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .build()
@@ -39,17 +43,31 @@ class AutoInsightWorker(
             try { repo.syncWithFirestoreNow() } catch (ignored: Exception) {}
             try { repo.runPendingCategoryBatchNow() } catch (ignored: Exception) {}
 
-            val (unmatchedSms, smsDone) = try { repo.runAutonomousDailySmsAuditNow() } catch (ignored: Exception) { 0 to false }
-            if (unmatchedSms > 0 && smsDone) {
-                val top = repo.smsAlerts.value.firstOrNull { it.status == "UNMATCHED" }
-                val body = if (top != null) {
-                    "$unmatchedSms bank/card alert${if (unmatchedSms == 1) "" else "s"} need review — e.g. ${top.merchant} (Rs. ${top.amount.toInt()})."
-                } else {
-                    "$unmatchedSms bank/card SMS alert(s) need your review in Tally."
+            // 1. Evening-Only SMS Check -> Lock-Screen Action Buttons for 1..2 clean alerts, collapsed summary for 3+!
+            val (unmatchedCount, smsDone) = try { repo.runAutonomousDailySmsAuditNow() } catch (ignored: Exception) { 0 to false }
+            if (unmatchedCount > 0 && smsDone) {
+                val unmatchedList = repo.smsAlerts.value.filter { it.status == "UNMATCHED" }
+                if (unmatchedList.size in 1..2) {
+                    unmatchedList.forEachIndexed { idx, alert ->
+                        postActionableSmsNotification(NOTIF_ID_SMS_BASE + idx, alert)
+                    }
+                } else if (unmatchedList.size >= 3) {
+                    val totalAmt = unmatchedList.sumOf { it.amount }
+                    postNotification(
+                        NOTIF_ID_SMS_SUMMARY,
+                        "Tijori · ${unmatchedList.size} bank/card alerts to check",
+                        "Total ${fmtRs(totalAmt)} unlogged across recent SMS — tap to review in Tally.",
+                        MainActivity.ACTION_OPEN_TALLY
+                    )
                 }
-                postNotification(NOTIF_ID_SMS, "Tijori SMS Tally · $unmatchedSms to review", body, MainActivity.ACTION_OPEN_TALLY)
             }
 
+            // 2. Check upcoming Nabil CC due date (3 days prior warning)
+            repo.checkUpcomingCcDueReminder()?.let { dueMsg ->
+                postNotification(NOTIF_ID_CC_DUE, "Nabil Credit Card Due Soon", dueMsg, MainActivity.ACTION_OPEN_PAY_CC)
+            }
+
+            // 3. Process persisted Weekly Statement Batch saved in SQLite (off-peak safe!)
             val hadPendingBatch = repo.loadSavedStatementBatchLocal()?.aiStatus == "PENDING_AI"
             val batchDone = try { repo.runPendingStatementBatchAuditNow() } catch (ignored: Exception) { false }
             if (hadPendingBatch && batchDone) {
@@ -62,6 +80,7 @@ class AutoInsightWorker(
                 )
             }
 
+            // 4. Run due CA Insights
             val ranPeriods = repo.runScheduledInsightsIfDue()
             if (ranPeriods.isNotEmpty()) {
                 val p = ranPeriods.first()
@@ -83,11 +102,50 @@ class AutoInsightWorker(
         }
     }
 
-    private fun postNotification(id: Int, title: String, body: String, deepLinkAction: String) {
+    private fun canNotify(): Boolean {
         if (Build.VERSION.SDK_INT >= 33) {
-            val granted = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
+            return ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         }
+        return true
+    }
+
+    private fun postActionableSmsNotification(notifId: Int, alert: ParsedSmsAlert) {
+        if (!canNotify()) return
+        val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_ACTION, MainActivity.ACTION_OPEN_TALLY)
+        }
+        val openPi = PendingIntent.getActivity(applicationContext, notifId, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+        val logIntent = Intent(applicationContext, QuickHabitReceiver::class.java).apply {
+            action = QuickHabitReceiver.ACTION_LOG_SMS_ALERT
+            putExtra(QuickHabitReceiver.EXTRA_SMS_ALERT_ID, alert.id)
+            putExtra(QuickHabitReceiver.EXTRA_NOTIF_ID, notifId)
+        }
+        val logPi = PendingIntent.getBroadcast(applicationContext, notifId + 100, logIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+        val ignoreIntent = Intent(applicationContext, QuickHabitReceiver::class.java).apply {
+            action = QuickHabitReceiver.ACTION_IGNORE_SMS_ALERT
+            putExtra(QuickHabitReceiver.EXTRA_SMS_ALERT_ID, alert.id)
+            putExtra(QuickHabitReceiver.EXTRA_NOTIF_ID, notifId)
+        }
+        val ignorePi = PendingIntent.getBroadcast(applicationContext, notifId + 200, ignoreIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+        val notif = NotificationCompat.Builder(applicationContext, TijoriApp.CHANNEL_INSIGHTS)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("${alert.merchant} · ${fmtRs(alert.amount)}")
+            .setContentText("Unlogged ${alert.account} alert (${alert.date}${if (alert.timeLabel.isNotBlank()) " ${alert.timeLabel}" else ""})")
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .addAction(0, "+ Log ${fmtRs(alert.amount)}", logPi)
+            .addAction(0, "Ignore", ignorePi)
+            .build()
+        try { NotificationManagerCompat.from(applicationContext).notify(notifId, notif) } catch (ignored: SecurityException) {}
+    }
+
+    private fun postNotification(id: Int, title: String, body: String, deepLinkAction: String) {
+        if (!canNotify()) return
         val intent = Intent(applicationContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_ACTION, deepLinkAction)
@@ -108,7 +166,9 @@ class AutoInsightWorker(
     companion object {
         private const val NOTIF_ID_RUNNING = 7901
         private const val NOTIF_ID_DONE = 7902
-        private const val NOTIF_ID_SMS = 7903
+        private const val NOTIF_ID_SMS_SUMMARY = 7903
         private const val NOTIF_ID_STATEMENT = 7904
+        private const val NOTIF_ID_CC_DUE = 7905
+        private const val NOTIF_ID_SMS_BASE = 7920
     }
 }

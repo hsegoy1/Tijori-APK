@@ -20,10 +20,12 @@ object InsightScheduler {
     private const val ALARM_DAILY_REQ = 7845
     private const val ALARM_SAT_TALLY_REQ = 7846
     private const val ALARM_OFFPEAK_REQ = 7847
+    private const val ALARM_MONTHLY_CC_REQ = 7848
 
     fun scheduleNextEveningAlarm(context: Context) {
         scheduleDaily830Pm(context)
         scheduleSaturday730PmReminder(context)
+        scheduleMonthly27thCcReminder(context)
     }
 
     private fun scheduleDaily830Pm(context: Context) {
@@ -40,6 +42,18 @@ object InsightScheduler {
             target = target.plusDays(1)
         }
         scheduleAlarmAt(context, ALARM_SAT_TALLY_REQ, ScheduledInsightReceiver.ACTION_SATURDAY_TALLY_REMINDER, target)
+    }
+
+    /**
+     * Monthly 27th 7:30 PM reminder to drop Nabil Credit Card statement into Tally.
+     */
+    fun scheduleMonthly27thCcReminder(context: Context) {
+        val now = LocalDateTime.now()
+        var target = now.withDayOfMonth(27).withHour(19).withMinute(30).withSecond(0).withNano(0)
+        if (!target.isAfter(now.plusMinutes(1))) {
+            target = target.plusMonths(1).withDayOfMonth(27)
+        }
+        scheduleAlarmAt(context, ALARM_MONTHLY_CC_REQ, ScheduledInsightReceiver.ACTION_MONTHLY_CC_REMINDER, target)
     }
 
     fun scheduleNextOffPeakRetry(context: Context) {

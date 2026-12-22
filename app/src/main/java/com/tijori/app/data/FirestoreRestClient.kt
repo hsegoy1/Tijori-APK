@@ -597,4 +597,65 @@ object FirestoreRestClient {
         }
     }
 
+
+    fun saveCaReportArchive(periodKey: String, jsonBlob: String) {
+        val safeKey = periodKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        val fields = JsonObject().apply {
+            add("periodKey", fsStr(safeKey))
+            add("blob", fsStr(jsonBlob))
+            add("updatedAt", fsStr(java.time.Instant.now().toString()))
+        }
+        val payload = JsonObject().apply { add("fields", fields) }
+        val req = Request.Builder()
+            .url("$BASE/ca_reports/$safeKey")
+            .patch(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().close()
+    }
+
+    fun fetchCaReportArchive(): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        val req = Request.Builder().url("$BASE/ca_reports?pageSize=60").get().build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return out
+            val body = res.body?.string().orEmpty()
+            if (body.isBlank()) return out
+            val root = JsonParser.parseString(body).asJsonObject
+            val docs = root.getAsJsonArray("documents") ?: return out
+            for (el in docs) {
+                val f = el.asJsonObject.getAsJsonObject("fields") ?: continue
+                val key = readStr(f, "periodKey", "")
+                val blob = readStr(f, "blob", "")
+                if (key.isNotBlank() && blob.isNotBlank()) out.add(key to blob)
+            }
+        }
+        return out
+    }
+
+    fun saveConfigBlob(docName: String, jsonBlob: String) {
+        val fields = JsonObject().apply {
+            add("blob", fsStr(jsonBlob))
+            add("updatedAt", fsStr(java.time.Instant.now().toString()))
+        }
+        val payload = JsonObject().apply { add("fields", fields) }
+        val req = Request.Builder()
+            .url("$BASE/config/$docName")
+            .patch(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().close()
+    }
+
+    fun fetchConfigBlob(docName: String): Pair<String, String>? {
+        val req = Request.Builder().url("$BASE/config/$docName").get().build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return null
+            val body = res.body?.string().orEmpty()
+            if (body.isBlank()) return null
+            val f = JsonParser.parseString(body).asJsonObject.getAsJsonObject("fields") ?: return null
+            val blob = readStr(f, "blob", "")
+            val upd = readStr(f, "updatedAt", "")
+            return if (blob.isNotBlank()) (blob to upd) else null
+        }
+    }
+
 }
