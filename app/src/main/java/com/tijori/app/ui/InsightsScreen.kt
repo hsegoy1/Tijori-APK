@@ -77,7 +77,7 @@ fun InsightsScreen(vm: TijoriViewModel) {
     val activeHygiene = remember(hygieneItems) { hygieneItems.filterNot { it.dismissed } }
     val summary = remember(entries, rentLedger) { FinanceEngine.computeSummary(entries, rentLedger) }
     val rentRemTotal = remember(entries, rentLedger) {
-        NepaliCalendar.rentRemainingMonths(rentLedger, entries).sumOf { NepaliCalendar.rentDueFor(rentLedger, it) }
+        NepaliCalendar.rentRemainingMonths(rentLedger, entries).sumOf { it.remaining }
     }
     val cartReserve = remember(kitchen.shopItems, kitchen.priceHistory) {
         FoodEconomyEngine.estimateShopCart(kitchen.shopItems, kitchen.priceHistory).estimatedTotalRs
