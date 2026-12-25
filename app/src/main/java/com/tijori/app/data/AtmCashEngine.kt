@@ -8,6 +8,8 @@ data class AtmEnvelopeStatus(
     val totalSpentFromCash: Double = 0.0,
     val remainingCash: Double = 0.0,
     val lastWithdrawalDate: String = "",
+    val lastWithdrawalAmount: Double = 0.0,
+    val lastWithdrawalLocation: String = "",
     val hasActiveEnvelope: Boolean = false
 )
 
@@ -25,10 +27,11 @@ object AtmCashEngine {
 
     private val STANDALONE_CASH_WORD = Regex("(?<![a-zA-Z])cash(?![a-zA-Z])", RegexOption.IGNORE_CASE)
     private val ATM_WITHDRAWAL_PATTERN = Regex(
-        "\\b(atm\\s*withdraw(?:al)?|atm\\s*cash|cash\\s*withdraw(?:al)?|withdrew\\s*cash|atm\\s*pull)\\b|^atm$",
+        "\\b(atm\\s*withdraw(?:al)?|atm\\s*cash|cash\\s*withdraw(?:al)?|withdrew\\s*cash|atm\\s*pull|cwd\\s*atm)\\b|^atm$",
         RegexOption.IGNORE_CASE
     )
-    private val STATEMENT_ATM_PATTERN = Regex("\\b(atm|atmw|cash\\s*withdrawal|cwdr)\\b", RegexOption.IGNORE_CASE)
+    private val STATEMENT_ATM_PATTERN = Regex("\\b(atm|atmw|cash\\s*withdrawal|cwdr|cwd)\\b", RegexOption.IGNORE_CASE)
+    private val ATM_LOCATION_AT_REGEX = Regex("@\\s*([A-Za-z0-9\\- ]{2,26})")
 
     fun isStandaloneCashDescription(note: String): Boolean {
         val clean = note.trim()
@@ -43,6 +46,11 @@ object AtmCashEngine {
 
     fun isStatementAtmRow(desc: String): Boolean {
         return STATEMENT_ATM_PATTERN.containsMatchIn(desc)
+    }
+
+    fun extractAtmLocation(desc: String): String {
+        val m = ATM_LOCATION_AT_REGEX.find(desc) ?: return ""
+        return m.groupValues[1].trim().trimEnd('.', ',', ')').take(24)
     }
 
     /**
@@ -69,12 +77,16 @@ object AtmCashEngine {
         val withdrawn = round(withdrawals.sumOf { it.amount } * 100.0) / 100.0
         val spent = round(cashSpends.sumOf { if (it.type == "split") (it.totalAmount ?: it.amount) else it.amount } * 100.0) / 100.0
         val remaining = round((withdrawn - spent) * 100.0) / 100.0
-        val lastDate = withdrawals.maxOfOrNull { it.date }.orEmpty()
+        val latest = withdrawals.maxByOrNull { it.date + it.id }
+        val lastLoc = latest?.note?.let { extractAtmLocation(it).ifBlank { it.removePrefix("ATM ·").removePrefix("ATM:").trim().take(24) } }.orEmpty()
+        val cleanLoc = if (lastLoc.equals("ATM withdrawal", true) || lastLoc.equals("ATM", true)) "" else lastLoc
         return AtmEnvelopeStatus(
             totalWithdrawn = withdrawn,
             totalSpentFromCash = spent,
             remainingCash = remaining,
-            lastWithdrawalDate = lastDate,
+            lastWithdrawalDate = latest?.date.orEmpty(),
+            lastWithdrawalAmount = latest?.amount ?: 0.0,
+            lastWithdrawalLocation = cleanLoc,
             hasActiveEnvelope = remaining > 0.5 || remaining < -0.5
         )
     }

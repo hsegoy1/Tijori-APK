@@ -14,7 +14,7 @@ android {
         targetSdk = 35
         val ciVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
         versionCode = ciVersionCode ?: 12
-        versionName = "2.5.0"
+        versionName = "2.6.0"
     }
 
     signingConfigs {
@@ -84,6 +84,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
 }

@@ -69,6 +69,12 @@ class TijoriRepository(private val appContext: Context) {
     private val _groceryDrafts = MutableStateFlow<List<GroceryRestockDraft>>(emptyList())
     val groceryDrafts: StateFlow<List<GroceryRestockDraft>> = _groceryDrafts.asStateFlow()
 
+    private val _hygieneItems = MutableStateFlow<List<AiCleanupItem>>(emptyList())
+    val hygieneItems: StateFlow<List<AiCleanupItem>> = _hygieneItems.asStateFlow()
+
+    private val _recurringBills = MutableStateFlow<List<RecurringBill>>(RecurringBillsEngine.defaultBills())
+    val recurringBills: StateFlow<List<RecurringBill>> = _recurringBills.asStateFlow()
+
     private val _caReports = MutableStateFlow<Map<String, CaReportDoc>>(emptyMap())
     val caReports: StateFlow<Map<String, CaReportDoc>> = _caReports.asStateFlow()
 
@@ -163,6 +169,8 @@ class TijoriRepository(private val appContext: Context) {
         _smsAlerts.value = loadSmsAlertsLocal()
         _plateDrafts.value = loadPlateDraftsLocal()
         _groceryDrafts.value = loadGroceryDraftsLocal()
+        _hygieneItems.value = loadHygieneItemsLocal()
+        _recurringBills.value = loadRecurringBillsLocal()
         val caMap = mutableMapOf<String, CaReportDoc>()
         for (p in listOf("daily", "weekly", "monthly")) {
             loadCaReportLocal(p)?.let { caMap[p] = it }
@@ -1549,7 +1557,7 @@ class TijoriRepository(private val appContext: Context) {
     fun isSmsRadarEnabled(): Boolean = db.getKv("sms_radar_enabled") == "1"
     fun setSmsRadarEnabled(enabled: Boolean) { db.putKv("sms_radar_enabled", if (enabled) "1" else "0") }
 
-    fun getOwnPhoneNumbersRaw(): String = db.getKv("own_phone_numbers").orEmpty()
+    fun getOwnPhoneNumbersRaw(): String = db.getKv("own_phone_numbers").orEmpty().ifBlank { DEFAULT_OWN_PHONE }
     fun getOwnPhoneSet(): Set<String> =
         getOwnPhoneNumbersRaw().split(",", "\n", " ").map { it.filter { c -> c.isDigit() }.takeLast(10) }
             .filter { it.length == 10 }.toSet()
@@ -1649,7 +1657,11 @@ class TijoriRepository(private val appContext: Context) {
     fun logSmsAlertAsEntry(alertId: String) {
         val cur = loadSmsAlertsLocal()
         val alert = cur.find { it.id == alertId } ?: return
-        val entryType = if (alert.direction == "CREDIT") "income" else "expense"
+        val entryType = when {
+            alert.isAtmWithdrawal -> AtmCashEngine.TYPE_ATM_WITHDRAWAL
+            alert.direction == "CREDIT" -> "income"
+            else -> "expense"
+        }
         val entry = Entry(
             id = System.currentTimeMillis().toString(),
             date = alert.date,
@@ -2155,7 +2167,139 @@ class TijoriRepository(private val appContext: Context) {
         } catch (ignored: Exception) { null }
     }
 
+    // ═══════════════════════════════════════════════════════════════
+    // STAGE 12 (v2.6.0): WALLET CHECK, DAILY HYGIENE & RECURRING BILLS
+    // ═══════════════════════════════════════════════════════════════
+
+    fun reconcileWalletCash(actualRemainingRs: Double): Double {
+        val status = AtmCashEngine.computeEnvelopeStatus(_entries.value)
+        val diff = kotlin.math.round((status.remainingCash - actualRemainingRs) * 100.0) / 100.0
+        if (diff > 0.5) {
+            addEntryOfflineFirst(
+                Entry(
+                    id = System.currentTimeMillis().toString(),
+                    date = todayIso(),
+                    type = "expense",
+                    amount = diff,
+                    category = "Unsorted",
+                    subcategory = "Unsorted",
+                    categoryId = "unsorted",
+                    catSource = CatSource.USER.name,
+                    catSure = false,
+                    taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                    account = AtmCashEngine.ACCOUNT_ATM_CASH,
+                    note = "Pocket cash adjustment (left ${fmtRs(actualRemainingRs)})",
+                    syncStatus = "PENDING"
+                )
+            )
+            return diff
+        } else if (diff < -0.5) {
+            addEntryOfflineFirst(
+                Entry(
+                    id = System.currentTimeMillis().toString(),
+                    date = todayIso(),
+                    type = AtmCashEngine.TYPE_ATM_WITHDRAWAL,
+                    amount = kotlin.math.abs(diff),
+                    account = "Bank",
+                    note = "Wallet cash found / adjustment",
+                    syncStatus = "PENDING"
+                )
+            )
+            return diff
+        }
+        return 0.0
+    }
+
+    private fun loadHygieneItemsLocal(): List<AiCleanupItem> {
+        val raw = db.getKv("ai_hygiene_items") ?: return emptyList()
+        val t = object : com.google.gson.reflect.TypeToken<List<AiCleanupItem>>() {}.type
+        return try { gson.fromJson(raw, t) ?: emptyList() } catch (ignored: Exception) { emptyList() }
+    }
+
+    private fun saveHygieneItemsLocal(list: List<AiCleanupItem>) {
+        db.putKv("ai_hygiene_items", gson.toJson(list.take(30)))
+    }
+
+    fun runDailyHygienePassNow(): Int {
+        val curItems = loadHygieneItemsLocal()
+        val atmStatus = AtmCashEngine.computeEnvelopeStatus(_entries.value)
+        val res = HygieneEngine.buildHygienePass(
+            entries = _entries.value,
+            smsAlerts = loadSmsAlertsLocal(),
+            atmStatus = atmStatus,
+            existingItems = curItems,
+            phraseRules = db.getAllPhraseRules(),
+            asOfDate = todayIso()
+        )
+        for (u in res.autoUpdates) {
+            db.upsertEntry(u)
+            db.enqueueSyncOp("UPSERT_ENTRY", u.id, gson.toJson(u))
+        }
+        if (res.items.isNotEmpty() || res.autoUpdates.isNotEmpty()) {
+            saveHygieneItemsLocal(res.items + curItems)
+            reloadFromLocal()
+            if (res.autoUpdates.isNotEmpty()) scheduleBackgroundSync()
+        }
+        return res.items.size
+    }
+
+    fun undoHygieneItem(itemId: String): Boolean {
+        val cur = loadHygieneItemsLocal()
+        val item = cur.find { it.id == itemId } ?: return false
+        val entryId = item.entryId ?: return false
+        val entry = _entries.value.find { it.id == entryId } ?: return false
+        val reverted = entry.copy(
+            note = item.originalNote.ifBlank { entry.note },
+            category = item.originalCategory.ifBlank { entry.category },
+            subcategory = item.originalSubcategory.ifBlank { entry.subcategory },
+            categoryId = item.originalCategoryId,
+            catSource = CatSource.USER.name,
+            catSure = true,
+            syncStatus = "PENDING"
+        )
+        db.upsertEntry(reverted)
+        db.enqueueSyncOp("UPSERT_ENTRY", reverted.id, gson.toJson(reverted))
+        saveHygieneItemsLocal(cur.map { if (it.id == itemId) it.copy(undone = true, dismissed = true) else it })
+        reloadFromLocal()
+        scheduleBackgroundSync()
+        return true
+    }
+
+    fun dismissHygieneItem(itemId: String) {
+        val cur = loadHygieneItemsLocal()
+        saveHygieneItemsLocal(cur.map { if (it.id == itemId) it.copy(dismissed = true) else it })
+        reloadFromLocal()
+    }
+
+    private fun loadRecurringBillsLocal(): List<RecurringBill> {
+        val raw = db.getKv("recurring_bills_list") ?: return RecurringBillsEngine.defaultBills()
+        val t = object : com.google.gson.reflect.TypeToken<List<RecurringBill>>() {}.type
+        return try {
+            val parsed: List<RecurringBill>? = gson.fromJson(raw, t)
+            if (parsed.isNullOrEmpty()) RecurringBillsEngine.defaultBills() else parsed
+        } catch (ignored: Exception) {
+            RecurringBillsEngine.defaultBills()
+        }
+    }
+
+    fun saveRecurringBill(bill: RecurringBill) {
+        val cur = loadRecurringBillsLocal().toMutableList()
+        val idx = cur.indexOfFirst { it.id == bill.id }
+        if (idx >= 0) cur[idx] = bill else cur.add(bill)
+        db.putKv("recurring_bills_list", gson.toJson(cur))
+        reloadFromLocal()
+    }
+
+    fun deleteRecurringBill(billId: String) {
+        val cur = loadRecurringBillsLocal().filterNot { it.id == billId }
+        db.putKv("recurring_bills_list", gson.toJson(cur))
+        reloadFromLocal()
+    }
+
     companion object {
+        const val DEFAULT_OWN_PHONE = "9848032374"
+        const val DEFAULT_ESEWA_NAME = "Yogesh Paudel"
+
         @Volatile private var INSTANCE: TijoriRepository? = null
         fun get(context: Context): TijoriRepository {
             return INSTANCE ?: synchronized(this) {

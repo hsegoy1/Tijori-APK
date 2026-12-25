@@ -21,6 +21,7 @@ data class ParsedSmsAlert(
     val referenceId: String = "",
     val recipientPhone: String = "",
     val isSelfWalletLoad: Boolean = false,
+    val isAtmWithdrawal: Boolean = false,
     val rawSnippet: String = "",
     val status: String = "UNMATCHED", // UNMATCHED | MATCHED | IGNORED | SELF_TRANSFER
     val linkedEntryId: String? = null
@@ -143,7 +144,11 @@ object SmsBankParser {
             val paren = m.groupValues[4].trim()
             val refId = FPQR_REF_REGEX.find(paren)?.groupValues?.get(1) ?: paren.take(24)
             val dir = if (verb == "credited" || verb == "deposited") "CREDIT" else "DEBIT"
+            val isAtm = dir == "DEBIT" && (AtmCashEngine.isStatementAtmRow(paren) || AtmCashEngine.isStatementAtmRow(clean))
+            val atmLoc = if (isAtm) AtmCashEngine.extractAtmLocation(paren.ifBlank { clean }) else ""
             val label = when {
+                isAtm && atmLoc.isNotBlank() -> "ATM · $atmLoc"
+                isAtm -> "ATM withdrawal"
                 paren.contains("FPQR", ignoreCase = true) -> "Fonepay QR"
                 paren.isNotBlank() -> paren.take(26)
                 dir == "CREDIT" -> "Bank deposit"
@@ -161,6 +166,7 @@ object SmsBankParser {
                 account = "Bank",
                 merchant = label,
                 referenceId = refId,
+                isAtmWithdrawal = isAtm,
                 rawSnippet = maskSensitiveDigits(clean).take(140)
             )
         }
@@ -177,6 +183,8 @@ object SmsBankParser {
         if (amt <= 0.0) return null
         val dir = if (isCredit && !isDebit) "CREDIT" else "DEBIT"
         val isCard = lower.contains("credit card")
+        val isAtm = dir == "DEBIT" && !isCard && AtmCashEngine.isStatementAtmRow(clean)
+        val atmLoc = if (isAtm) AtmCashEngine.extractAtmLocation(clean) else ""
         val isoDate = dateFromMillis(timestampMs, fallbackDate)
         val id = "sms_gen_${sender.hashCode()}_${isoDate}_${amt.toInt()}_${timestampMs / 60000L}"
         return ParsedSmsAlert(
@@ -188,7 +196,13 @@ object SmsBankParser {
             amount = amt,
             direction = dir,
             account = if (isCard) "Credit Card" else "Bank",
-            merchant = if (dir == "CREDIT") "$sender credit" else "$sender debit",
+            merchant = when {
+                isAtm && atmLoc.isNotBlank() -> "ATM · $atmLoc"
+                isAtm -> "ATM withdrawal"
+                dir == "CREDIT" -> "$sender credit"
+                else -> "$sender debit"
+            },
+            isAtmWithdrawal = isAtm,
             rawSnippet = maskSensitiveDigits(clean).take(140)
         )
     }

@@ -42,6 +42,7 @@ class AutoInsightWorker(
         return try {
             try { repo.syncWithFirestoreNow() } catch (ignored: Exception) {}
             try { repo.runPendingCategoryBatchNow() } catch (ignored: Exception) {}
+            try { repo.runDailyHygienePassNow() } catch (ignored: Exception) {}
 
             // 1. Evening-Only SMS Check -> Lock-Screen Action Buttons for 1..2 clean alerts, collapsed summary for 3+!
             val (unmatchedCount, smsDone) = try { repo.runAutonomousDailySmsAuditNow() } catch (ignored: Exception) { 0 to false }

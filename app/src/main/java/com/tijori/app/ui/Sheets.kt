@@ -2,12 +2,16 @@
 
 package com.tijori.app.ui
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -289,6 +293,56 @@ fun QuickEntrySheet(
                     }
                 }
                 if (editing == null) {
+                    val voiceView = androidx.compose.ui.platform.LocalView.current
+                    val speechLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.StartActivityForResult()
+                    ) { result ->
+                        if (result.resultCode == Activity.RESULT_OK) {
+                            val spoken = result.data
+                                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                                ?.firstOrNull()
+                                ?.trim()
+                                .orEmpty()
+                            if (spoken.isNotBlank()) {
+                                val numMatch = Regex("""\b\d+(?:\.\d{1,2})?\b""").find(spoken)
+                                if (numMatch != null) {
+                                    amountTxt = numMatch.value
+                                    noteTxt = spoken.replace(numMatch.value, "")
+                                        .replace(Regex("""\b(rs|rupees|npr)\b""", RegexOption.IGNORE_CASE), "")
+                                        .replace(Regex("""\s+"""), " ")
+                                        .trim()
+                                        .ifBlank { spoken }
+                                } else {
+                                    noteTxt = spoken
+                                }
+                                if (AtmCashEngine.isStandaloneCashDescription(spoken)) {
+                                    account = AtmCashEngine.ACCOUNT_ATM_CASH
+                                }
+                                TijoriHaptics.confirm(voiceView)
+                            }
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            TijoriHaptics.tick(voiceView)
+                            try {
+                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Say e.g. 'chiya 80 cash' or 'momo 250'")
+                                }
+                                speechLauncher.launch(intent)
+                            } catch (ignored: Exception) {
+                                vm.showMessage("Voice input unavailable on this device")
+                            }
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = TijoriColors.SurfaceAlt,
+                        modifier = Modifier.border(1.dp, TijoriColors.Hairline, RoundedCornerShape(999.dp))
+                    ) {
+                        Box(modifier = Modifier.padding(10.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.Mic, contentDescription = "Voice quick log", tint = TijoriColors.Accent, modifier = Modifier.size(18.dp))
+                        }
+                    }
                     Surface(
                         onClick = { vm.closeQuickLog(); onPickGalleryClick() },
                         shape = RoundedCornerShape(999.dp),

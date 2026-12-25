@@ -575,6 +575,20 @@ fun TallyScreen(
                             modifier = Modifier.height(52.dp)
                         ) { Text("Save", fontSize = 12.5.sp) }
                     }
+
+                    OutlinedButton(
+                        onClick = {
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            } catch (ignored: Exception) {}
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp), tint = TijoriColors.Free)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Enable eSewa / Khalti / Bank Notification Capture", fontSize = 11.5.sp, color = TijoriColors.Ink)
+                    }
                 }
             }
 

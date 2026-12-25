@@ -256,9 +256,9 @@ fun LedgerScreen(vm: TijoriViewModel) {
                 Text("${filtered.size} entries", fontSize = 12.sp, color = TijoriColors.TextDim)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (income > 0) {
-                        Text("+${fmtRs(income, masked = hidden)}", style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium), color = TijoriColors.Accent)
+                        Text("+${fmtRs(income, masked = false)}", style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium), color = TijoriColors.Accent)
                     }
-                    Text("−${fmtRs(spend, masked = hidden)}", style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Text)
+                    Text("−${fmtRs(spend, masked = false)}", style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Text)
                 }
             }
 

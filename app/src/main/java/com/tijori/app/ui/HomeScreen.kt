@@ -507,33 +507,119 @@ fun HomeScreen(
         }
 
         if (atmStatus.hasActiveEnvelope) {
+            var showWalletCheckDialog by remember { mutableStateOf(false) }
+            var walletActualTxt by remember { mutableStateOf("") }
+            if (showWalletCheckDialog) {
+                AlertDialog(
+                    onDismissRequest = { showWalletCheckDialog = false },
+                    containerColor = TijoriColors.Surface,
+                    title = { Text("Wallet check", color = TijoriColors.TextBright, fontWeight = FontWeight.SemiBold) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "Tijori thinks you have ${fmtRs(atmStatus.remainingCash.coerceAtLeast(0.0), masked = hidden)} left. Enter the actual cash in your pocket to auto-log the difference.",
+                                fontSize = 12.5.sp,
+                                color = TijoriColors.TextDim
+                            )
+                            OutlinedTextField(
+                                value = walletActualTxt,
+                                onValueChange = { walletActualTxt = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                                label = { Text("Cash left in pocket (Rs.)") },
+                                singleLine = true,
+                                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                val actual = walletActualTxt.toDoubleOrNull()
+                                if (actual != null && actual >= 0.0) {
+                                    vm.reconcileWalletCash(actual)
+                                    walletActualTxt = ""
+                                    showWalletCheckDialog = false
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright)
+                        ) { Text("Update") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showWalletCheckDialog = false }) { Text("Cancel", color = TijoriColors.TextDim) }
+                    }
+                )
+            }
+
             Surface(
                 onClick = { vm.openTallyScreen() },
                 shape = RoundedCornerShape(18.dp),
                 color = TijoriColors.Surface,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("ATM cash envelope", fontSize = 12.5.sp, color = TijoriColors.TextDim)
-                        Text(
-                            if (atmStatus.remainingCash >= 0) "${fmtRs(atmStatus.remainingCash)} left · write 'cash' in notes"
-                            else "Overdrawn by ${fmtRs(kotlin.math.abs(atmStatus.remainingCash))} (log ATM withdrawal)",
-                            style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
-                            color = if (atmStatus.remainingCash >= 0) TijoriColors.Free else TijoriColors.Committed
-                        )
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            val headerSub = buildString {
+                                append("ATM cash envelope")
+                                if (atmStatus.lastWithdrawalLocation.isNotBlank()) append(" · ${atmStatus.lastWithdrawalLocation}")
+                                else if (atmStatus.lastWithdrawalDate.isNotBlank()) append(" · ${atmStatus.lastWithdrawalDate}")
+                            }
+                            Text(headerSub, fontSize = 12.sp, color = TijoriColors.TextDim, maxLines = 1)
+                            val mainTxt = when {
+                                atmStatus.remainingCash >= 0 -> "${fmtRs(atmStatus.remainingCash, masked = hidden)} left"
+                                else -> "Overdrawn by ${fmtRs(kotlin.math.abs(atmStatus.remainingCash), masked = hidden)}"
+                            }
+                            Text(
+                                mainTxt,
+                                style = TabularNumStyle.copy(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
+                                color = if (atmStatus.remainingCash >= 0) TijoriColors.Free else TijoriColors.Committed
+                            )
+                            Text(
+                                "Spent ${fmtRs(atmStatus.totalSpentFromCash, masked = false)} of ${fmtRs(atmStatus.totalWithdrawn, masked = hidden)} pulled",
+                                fontSize = 11.sp,
+                                color = TijoriColors.TextDim
+                            )
+                        }
+                        if (atmStatus.remainingCash > 0.5) {
+                            Surface(
+                                onClick = { vm.closeAtmEnvelope() },
+                                shape = RoundedCornerShape(999.dp),
+                                color = TijoriColors.SurfaceAlt
+                            ) {
+                                Text("Close", fontSize = 11.sp, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                            }
+                        }
                     }
-                    if (atmStatus.remainingCash > 0.5) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Surface(
-                            onClick = { vm.closeAtmEnvelope() },
+                            onClick = { vm.openCashSpendInFinance() },
                             shape = RoundedCornerShape(999.dp),
-                            color = TijoriColors.SurfaceAlt
+                            color = TijoriColors.AccentSoft,
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text("Close", fontSize = 11.5.sp, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
+                            Box(modifier = Modifier.padding(vertical = 7.dp), contentAlignment = Alignment.Center) {
+                                Text("+ Cash spend", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Accent)
+                            }
+                        }
+                        Surface(
+                            onClick = {
+                                walletActualTxt = ""
+                                showWalletCheckDialog = true
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = TijoriColors.SurfaceAlt,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(modifier = Modifier.padding(vertical = 7.dp), contentAlignment = Alignment.Center) {
+                                Text("Wallet check", fontSize = 11.5.sp, color = TijoriColors.Ink)
+                            }
                         }
                     }
                 }
@@ -719,7 +805,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = fmtRs(animatedActiveAmt.toDouble(), masked = hidden),
+                    text = fmtRs(animatedActiveAmt.toDouble(), masked = false),
                     style = TabularNumStyle.copy(fontSize = 30.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.6).sp),
                     color = TijoriColors.Text
                 )
@@ -826,7 +912,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(cat, fontSize = 13.5.sp, color = TijoriColors.Text)
                                 Text(
-                                    fmtRs(amt, masked = hidden),
+                                    fmtRs(amt, masked = false),
                                     style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
                                     color = TijoriColors.Text
                                 )

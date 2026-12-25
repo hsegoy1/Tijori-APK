@@ -39,8 +39,10 @@ import com.tijori.app.data.FactKind
 import com.tijori.app.data.FactsBundle
 import com.tijori.app.data.ParsedSmsAlert
 import com.tijori.app.data.ParsedStatement
+import com.tijori.app.data.AiCleanupItem
 import com.tijori.app.data.GroceryRestockDraft
 import com.tijori.app.data.PlateDraft
+import com.tijori.app.data.RecurringBill
 import com.tijori.app.data.StatementRow
 import com.tijori.app.data.TallySessionResult
 import com.tijori.app.data.todayIso
@@ -77,6 +79,8 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val smsAiProposals: StateFlow<List<AiDetectiveProposal>> = repo.smsAiProposals
     val plateDrafts: StateFlow<List<PlateDraft>> = repo.plateDrafts
     val groceryDrafts: StateFlow<List<GroceryRestockDraft>> = repo.groceryDrafts
+    val hygieneItems: StateFlow<List<AiCleanupItem>> = repo.hygieneItems
+    val recurringBills: StateFlow<List<RecurringBill>> = repo.recurringBills
 
     private val _showTallyScreen = MutableStateFlow(false)
     val showTallyScreen: StateFlow<Boolean> = _showTallyScreen.asStateFlow()
@@ -808,6 +812,55 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissGroceryDraft(draftId: String) = repo.dismissGroceryDraft(draftId)
+
+    fun openCashSpendInFinance() {
+        switchToSpace(AppSpace.Finance)
+        selectTab(AppTab.Home)
+        openQuickLogFromAi(
+            AiParsedEntry(
+                type = "expense",
+                amount = 0.0,
+                account = "ATM Cash",
+                category = "Eating out",
+                subcategory = "Tea and snacks",
+                date = todayIso(),
+                note = "cash"
+            )
+        )
+    }
+
+    fun reconcileWalletCash(actualRemainingRs: Double) {
+        val diff = repo.reconcileWalletCash(actualRemainingRs)
+        when {
+            diff > 0.5 -> showMessage("Logged ${com.tijori.app.data.fmtRs(diff)} pocket cash spend ✓")
+            diff < -0.5 -> showMessage("Added ${com.tijori.app.data.fmtRs(kotlin.math.abs(diff))} wallet cash ✓")
+            else -> showMessage("Wallet matches Tijori ✓")
+        }
+    }
+
+    fun runDailyHygienePassNow() {
+        val count = repo.runDailyHygienePassNow()
+        if (count > 0) showMessage("Cleanup found $count item(s) to check")
+        else showMessage("Everything looks clean ✓")
+    }
+
+    fun undoHygieneItem(itemId: String) {
+        if (repo.undoHygieneItem(itemId)) showMessage("Reverted AI change ✓")
+    }
+
+    fun dismissHygieneItem(itemId: String) = repo.dismissHygieneItem(itemId)
+
+    fun openEntryForEditById(entryId: String) {
+        val e = entries.value.find { it.id == entryId } ?: return
+        openQuickLog(edit = e)
+    }
+
+    fun saveRecurringBill(bill: RecurringBill) {
+        repo.saveRecurringBill(bill)
+        showMessage("Saved ${bill.name} ✓")
+    }
+
+    fun deleteRecurringBill(billId: String) = repo.deleteRecurringBill(billId)
 
     fun openGroceryExpenseInFinance(prefillAmountRs: Double = 0.0, noteHint: String = "Kitchen grocery restock") {
         switchToSpace(AppSpace.Finance)
