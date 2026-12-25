@@ -128,27 +128,19 @@ object FoodEconomyEngine {
         if (targetKey.isBlank()) return null
         val targetTokens = targetKey.split(" ").filter { it.length >= 2 }.toSet()
 
-        // 1. Exact normalized match
-        var matched = history.filter {
-            val k = it.normalizedKey.ifBlank { normalizeItemKey(it.itemName) }
-            k == targetKey && it.priceRs > 0.0
-        }
-
-        // 2. Fallback: token overlap / substring match (handles "Eggs" vs "Farm Eggs 1 tray")
-        if (matched.isEmpty() && targetTokens.isNotEmpty()) {
-            matched = history.filter { rec ->
-                if (rec.priceRs <= 0.0) return@filter false
-                val k = rec.normalizedKey.ifBlank { normalizeItemKey(rec.itemName) }
-                if (k.isBlank()) return@filter false
-                val recTokens = k.split(" ").filter { it.length >= 2 }.toSet()
-                val overlap = targetTokens.intersect(recTokens)
-                overlap.isNotEmpty() && (
-                    overlap.size == targetTokens.size ||
-                        overlap.size == recTokens.size ||
-                        k.contains(targetKey) ||
-                        targetKey.contains(k)
-                    )
-            }
+        val matched = history.filter { rec ->
+            if (rec.priceRs <= 0.0) return@filter false
+            val k = rec.normalizedKey.ifBlank { normalizeItemKey(rec.itemName) }
+            if (k.isBlank()) return@filter false
+            if (k == targetKey) return@filter true
+            if (targetTokens.isEmpty()) return@filter false
+            val recTokens = k.split(" ").filter { it.length >= 2 }.toSet()
+            if (recTokens.isEmpty()) return@filter false
+            val overlap = targetTokens.intersect(recTokens)
+            val maxExtraWords = 1
+            val targetInsideRec = overlap.size == targetTokens.size && (recTokens.size - targetTokens.size) <= maxExtraWords
+            val recInsideTarget = overlap.size == recTokens.size && (targetTokens.size - recTokens.size) <= maxExtraWords
+            targetInsideRec || recInsideTarget
         }
 
         if (matched.isEmpty()) return null

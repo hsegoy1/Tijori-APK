@@ -96,7 +96,7 @@ class Stage11V25BridgeTest {
                 type = "expense",
                 amount = 1200.0,
                 category = "Eating out",
-                categoryId = "eating_out.meals",
+                categoryId = "eat_out.meals",
                 date = "2026-12-21",
                 note = "Momo and pizza"
             )
