@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Icon
@@ -17,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -28,6 +30,7 @@ fun AppLockOverlay(
     onVerifyPin: (String) -> Boolean,
     onUnlocked: () -> Unit
 ) {
+    val view = LocalView.current
     var digits by remember { mutableStateOf("") }
     var wrongAttempt by remember { mutableStateOf(false) }
 
@@ -38,11 +41,15 @@ fun AppLockOverlay(
         digits = next
         if (next.length == 4) {
             if (onVerifyPin(next)) {
+                TijoriHaptics.confirm(view)
                 onUnlocked()
             } else {
+                TijoriHaptics.reject(view)
                 wrongAttempt = true
                 digits = ""
             }
+        } else {
+            TijoriHaptics.tick(view)
         }
     }
 
@@ -75,7 +82,11 @@ fun AppLockOverlay(
                     Text(".", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Accent)
                 }
                 Text(
-                    text = if (wrongAttempt) "Incorrect PIN — try again" else "Enter 4-digit PIN",
+                    text = when {
+                        wrongAttempt -> "Incorrect PIN — try again"
+                        showBiometricButton -> "Face, fingerprint, or 4-digit PIN"
+                        else -> "Enter 4-digit PIN"
+                    },
                     fontSize = 13.sp,
                     color = if (wrongAttempt) TijoriColors.Due else TijoriColors.TextDim
                 )
@@ -123,10 +134,19 @@ fun AppLockOverlay(
                                                 .size(72.dp)
                                                 .clip(CircleShape)
                                                 .background(TijoriColors.AccentSoft)
-                                                .clickable(onClick = onBiometricClick),
+                                                .clickable {
+                                                    TijoriHaptics.tick(view)
+                                                    onBiometricClick()
+                                                },
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Icon(Icons.Rounded.Fingerprint, contentDescription = "Fingerprint", tint = TijoriColors.Accent, modifier = Modifier.size(30.dp))
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(Icons.Rounded.Face, contentDescription = "Face unlock", tint = TijoriColors.Accent, modifier = Modifier.size(20.dp))
+                                                Icon(Icons.Rounded.Fingerprint, contentDescription = "Fingerprint unlock", tint = TijoriColors.Accent, modifier = Modifier.size(22.dp))
+                                            }
                                         }
                                     } else {
                                         Spacer(Modifier.size(72.dp))
@@ -137,7 +157,12 @@ fun AppLockOverlay(
                                         modifier = Modifier
                                             .size(72.dp)
                                             .clip(CircleShape)
-                                            .clickable { if (digits.isNotEmpty()) digits = digits.dropLast(1) },
+                                            .clickable {
+                                                if (digits.isNotEmpty()) {
+                                                    TijoriHaptics.tick(view)
+                                                    digits = digits.dropLast(1)
+                                                }
+                                            },
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(Icons.AutoMirrored.Rounded.Backspace, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(24.dp))

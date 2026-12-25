@@ -25,8 +25,13 @@ jobs:
           if [ -n "$KEYSTORE_B64" ]; then
             mkdir -p ~/.android
             printf '%s' "$KEYSTORE_B64" | tr -d '\n\r ' | base64 --decode > ~/.android/debug.keystore
-            keytool -list -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android
-            echo "Restored persistent debug keystore from DEBUG_KEYSTORE_BASE64 secret."
+            EXPECTED_SHA256=$(keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android | awk -F'SHA256: ' '/SHA256:/{gsub(/[[:space:]]/,"",$2); print $2; exit}')
+            if [ -z "$EXPECTED_SHA256" ]; then
+              echo "ERROR: Could not read SHA-256 fingerprint from restored debug keystore."
+              exit 1
+            fi
+            echo "EXPECTED_KEYSTORE_SHA256=$EXPECTED_SHA256" >> "$GITHUB_ENV"
+            echo "Restored persistent debug keystore (SHA-256: $EXPECTED_SHA256)."
           else
             echo "WARNING: DEBUG_KEYSTORE_BASE64 secret not set yet — Gradle will use a temporary debug keystore."
           fi
@@ -36,14 +41,38 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Compute monotonic versionCode
+        run: |
+          CI_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          echo "CI_VERSION_CODE=$CI_VERSION_CODE" >> "$GITHUB_ENV"
+          echo "Using versionCode=$CI_VERSION_CODE"
+
       - name: Compile & Run Unit Tests
-        run: gradle :app:compileDebugKotlin :app:testDebugUnitTest --no-daemon
+        run: gradle :app:compileDebugKotlin :app:testDebugUnitTest -PversionCode="$CI_VERSION_CODE" --no-daemon
 
       - name: Build Tijori APK
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug -PversionCode="$CI_VERSION_CODE" --no-daemon
 
-      - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk Tijori-S24Ultra.apk
+      - name: Rename & Verify APK Signature
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Tijori-S24Ultra.apk
+          if [ -n "$EXPECTED_KEYSTORE_SHA256" ]; then
+            APKSIGNER_BIN=$(command -v apksigner || find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+            if [ -n "$APKSIGNER_BIN" ]; then
+              APK_SHA256=$("$APKSIGNER_BIN" verify --print-certs Tijori-S24Ultra.apk 2>/dev/null | awk -F'SHA-256 digest: ' '/SHA-256 digest:/{gsub(/[[:space:]:]/,"",$2); print toupper($2); exit}')
+            fi
+            if [ -z "$APK_SHA256" ]; then
+              APK_SHA256=$(keytool -printcert -jarfile Tijori-S24Ultra.apk 2>/dev/null | awk -F'SHA256: ' '/SHA256:/{gsub(/[[:space:]:]/,"",$2); print toupper($2); exit}')
+            fi
+            EXPECTED_CLEAN=$(printf '%s' "$EXPECTED_KEYSTORE_SHA256" | tr -d ':' | tr '[:lower:]' '[:upper:]')
+            echo "APK SHA-256:      $APK_SHA256"
+            echo "Expected SHA-256: $EXPECTED_CLEAN"
+            if [ -z "$APK_SHA256" ] || [ "$APK_SHA256" != "$EXPECTED_CLEAN" ]; then
+              echo "ERROR: Built APK signature does not match persistent keystore!"
+              exit 1
+            fi
+            echo "Signature verified — APK will install cleanly over previous persistent builds."
+          fi
 
       - name: Upload Tijori-S24Ultra.apk
         uses: actions/upload-artifact@v4

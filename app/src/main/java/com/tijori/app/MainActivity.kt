@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -230,18 +231,29 @@ class MainActivity : FragmentActivity() {
     private fun triggerBiometricPrompt() {
         try {
             val executor = ContextCompat.getMainExecutor(this)
+            val rootView = window.decorView
             val prompt = BiometricPrompt(
                 this,
                 executor,
                 object : BiometricPrompt.AuthenticationCallback() {
                     override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        TijoriHaptics.confirm(rootView)
                         isLockedState = false
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        TijoriHaptics.reject(rootView)
                     }
                 }
             )
             val info = BiometricPrompt.PromptInfo.Builder()
                 .setTitle("Unlock Tijori")
-                .setSubtitle("Use fingerprint or tap Use PIN")
+                .setSubtitle("Use face or fingerprint")
+                .setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK
+                )
+                .setConfirmationRequired(false)
                 .setNegativeButtonText("Use PIN")
                 .build()
             prompt.authenticate(info)
@@ -462,6 +474,7 @@ private fun TijoriRootScaffold(
         },
         bottomBar = {
             if (activeSpace == AppSpace.Finance || isKitchenReady) {
+                val navView = LocalView.current
                 Column(modifier = Modifier.background(TijoriColors.Bg)) {
                     HorizontalDivider(thickness = 1.dp, color = TijoriColors.Hairline)
                     NavigationBar(
@@ -479,7 +492,10 @@ private fun TijoriRootScaffold(
                                 val selected = tab == itemTab && !showSpendDetail
                                 NavigationBarItem(
                                     selected = selected,
-                                    onClick = { vm.selectTab(itemTab) },
+                                    onClick = {
+                                        TijoriHaptics.tick(navView)
+                                        vm.selectTab(itemTab)
+                                    },
                                     icon = { Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp)) },
                                     label = { Text(label, fontSize = 11.sp) },
                                     colors = NavigationBarItemDefaults.colors(
@@ -502,7 +518,10 @@ private fun TijoriRootScaffold(
                                 val selected = kitchenTab == kTab
                                 NavigationBarItem(
                                     selected = selected,
-                                    onClick = { vm.selectKitchenTab(kTab) },
+                                    onClick = {
+                                        TijoriHaptics.tick(navView)
+                                        vm.selectKitchenTab(kTab)
+                                    },
                                     icon = { Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp)) },
                                     label = { Text(label, fontSize = 11.sp) },
                                     colors = NavigationBarItemDefaults.colors(

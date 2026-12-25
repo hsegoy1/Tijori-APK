@@ -12,8 +12,9 @@ android {
         applicationId = "com.tijori.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "2.4.0"
+        val ciVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
+        versionCode = ciVersionCode ?: 12
+        versionName = "2.5.0"
     }
 
     buildTypes {

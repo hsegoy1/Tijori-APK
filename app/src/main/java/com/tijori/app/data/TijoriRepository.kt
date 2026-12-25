@@ -66,6 +66,9 @@ class TijoriRepository(private val appContext: Context) {
     private val _plateDrafts = MutableStateFlow<List<PlateDraft>>(emptyList())
     val plateDrafts: StateFlow<List<PlateDraft>> = _plateDrafts.asStateFlow()
 
+    private val _groceryDrafts = MutableStateFlow<List<GroceryRestockDraft>>(emptyList())
+    val groceryDrafts: StateFlow<List<GroceryRestockDraft>> = _groceryDrafts.asStateFlow()
+
     private val _caReports = MutableStateFlow<Map<String, CaReportDoc>>(emptyMap())
     val caReports: StateFlow<Map<String, CaReportDoc>> = _caReports.asStateFlow()
 
@@ -159,6 +162,7 @@ class TijoriRepository(private val appContext: Context) {
         _analystV2Docs.value = v2Map
         _smsAlerts.value = loadSmsAlertsLocal()
         _plateDrafts.value = loadPlateDraftsLocal()
+        _groceryDrafts.value = loadGroceryDraftsLocal()
         val caMap = mutableMapOf<String, CaReportDoc>()
         for (p in listOf("daily", "weekly", "monthly")) {
             loadCaReportLocal(p)?.let { caMap[p] = it }
@@ -267,6 +271,7 @@ class TijoriRepository(private val appContext: Context) {
         db.upsertEntry(pending)
         db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
         maybeCreatePlateDraftForEntry(pending)
+        maybeCreateGroceryDraftForEntry(pending)
         autoMatchSmsAlertsWithEntry(pending)
         reloadFromLocal()
         scheduleBackgroundSync()
@@ -283,6 +288,7 @@ class TijoriRepository(private val appContext: Context) {
         }
         for (p in FinanceEngine.dedupeSplitGroups(preparedList)) {
             maybeCreatePlateDraftForEntry(p)
+            maybeCreateGroceryDraftForEntry(p)
             autoMatchSmsAlertsWithEntry(p)
         }
         reloadFromLocal()
@@ -891,39 +897,110 @@ class TijoriRepository(private val appContext: Context) {
      * Finance -> Kitchen bridge: restocks grocery line items from a scanned receipt straight into Pantry.
      */
     fun restockFromGroceryNames(names: List<String>): Int {
-        val clean = names.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        return restockFromGroceryItems(
+            items = names.map { it to 0.0 },
+            source = "receipt"
+        )
+    }
+
+    /**
+     * Finance -> Kitchen bridge (v2.5): restocks grocery line items, infers Kitchen categories,
+     * clears matching Smart Shop entries, and records learned prices in priceHistory.
+     */
+    fun restockFromGroceryItems(
+        items: List<Pair<String, Double>>,
+        source: String = "receipt",
+        date: String = todayIso()
+    ): Int {
+        val clean = items
+            .map { (nm, px) -> nm.trim() to px }
+            .filter { it.first.isNotBlank() }
+            .distinctBy { it.first.lowercase() }
         if (clean.isEmpty()) return 0
-        val today = todayIso()
+
+        val newPriceRecords = mutableListOf<GroceryPriceRecord>()
         updateKitchenState { k ->
             val itemsMut = k.items.toMutableList()
             val shopMut = k.shopItems.toMutableList()
             val fallbackZone = k.zones.firstOrNull()?.id ?: "z_fridge"
-            for (nm in clean) {
-                val idx = itemsMut.indexOfFirst { it.name.equals(nm, ignoreCase = true) || nm.contains(it.name, ignoreCase = true) }
+            for ((idxCounter, pair) in clean.withIndex()) {
+                val (nm, px) = pair
+                val guessedCat = FoodEconomyEngine.guessKitchenCategory(nm)
+                val targetKey = FoodEconomyEngine.normalizeItemKey(nm)
+                val idx = itemsMut.indexOfFirst {
+                    it.name.equals(nm, ignoreCase = true) ||
+                        nm.contains(it.name, ignoreCase = true) ||
+                        (targetKey.length >= 3 && FoodEconomyEngine.normalizeItemKey(it.name) == targetKey)
+                }
                 if (idx >= 0) {
                     val ex = itemsMut[idx]
-                    itemsMut[idx] = ex.copy(fillLevel = "FULL", estimatedPortions = max(4, ex.estimatedPortions), addedDate = today)
+                    itemsMut[idx] = ex.copy(fillLevel = "FULL", estimatedPortions = max(4, ex.estimatedPortions), addedDate = date)
                 } else {
+                    val zoneForNew = if (guessedCat == "Produce" || guessedCat == "Meat & Eggs" || guessedCat == "Dairy & Other") {
+                        k.zones.find { it.kind == "FRIDGE" }?.id ?: fallbackZone
+                    } else {
+                        k.zones.find { it.kind == "DRY" || it.kind == "SPICE" }?.id ?: fallbackZone
+                    }
                     itemsMut.add(
                         0,
                         PantryItem(
-                            id = "pi_${System.currentTimeMillis()}_${nm.hashCode()}",
-                            zoneId = fallbackZone,
+                            id = "pi_${System.currentTimeMillis()}_${idxCounter}_${nm.hashCode()}",
+                            zoneId = zoneForNew,
                             name = nm,
-                            category = "Produce",
+                            category = guessedCat,
                             fillLevel = "FULL",
                             estimatedPortions = 4,
-                            isPerishable = true,
-                            addedDate = today,
-                            freshDays = 5
+                            isPerishable = guessedCat in listOf("Produce", "Meat & Eggs", "Dairy & Other"),
+                            addedDate = date,
+                            freshDays = if (guessedCat == "Meat & Eggs") 3 else if (guessedCat == "Produce") 5 else 30
                         )
                     )
                 }
-                shopMut.removeAll { it.name.equals(nm, ignoreCase = true) }
+                shopMut.removeAll {
+                    it.name.equals(nm, ignoreCase = true) ||
+                        (targetKey.length >= 3 && FoodEconomyEngine.normalizeItemKey(it.name) == targetKey)
+                }
+                if (px > 0.0) {
+                    newPriceRecords.add(
+                        GroceryPriceRecord(
+                            id = "gp_${System.currentTimeMillis()}_${idxCounter}_${nm.hashCode()}",
+                            itemName = nm,
+                            normalizedKey = targetKey,
+                            priceRs = px,
+                            source = source,
+                            date = date,
+                            category = guessedCat
+                        )
+                    )
+                }
             }
-            k.copy(items = itemsMut, shopItems = shopMut)
+            val nextHistory = FoodEconomyEngine.appendPriceRecords(k.priceHistory, newPriceRecords)
+            k.copy(items = itemsMut, shopItems = shopMut, priceHistory = nextHistory)
         }
         return clean.size
+    }
+
+    fun recordShopItemPrice(
+        itemName: String,
+        priceRs: Double,
+        category: String = FoodEconomyEngine.guessKitchenCategory(itemName),
+        source: String = "manual",
+        date: String = todayIso()
+    ) {
+        val clean = itemName.trim()
+        if (clean.isBlank() || priceRs <= 0.0) return
+        val rec = GroceryPriceRecord(
+            id = "gp_${System.currentTimeMillis()}_${clean.hashCode()}",
+            itemName = clean,
+            normalizedKey = FoodEconomyEngine.normalizeItemKey(clean),
+            priceRs = priceRs,
+            source = source,
+            date = date,
+            category = category
+        )
+        updateKitchenState { k ->
+            k.copy(priceHistory = FoodEconomyEngine.appendPriceRecords(k.priceHistory, listOf(rec)))
+        }
     }
 
     /**
@@ -1405,6 +1482,63 @@ class TijoriRepository(private val appContext: Context) {
     fun dismissPlateDraft(draftId: String) {
         val next = loadPlateDraftsLocal().filterNot { it.id == draftId }
         savePlateDraftsLocal(next)
+        reloadFromLocal()
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // STAGE 11: FINANCE -> KITCHEN GROCERY RESTOCK & PRICE BRIDGE
+    // ═══════════════════════════════════════════════════════════════
+
+    private fun loadGroceryDraftsLocal(): List<GroceryRestockDraft> {
+        val raw = db.getKv("kitchen_grocery_drafts") ?: return emptyList()
+        val t = object : com.google.gson.reflect.TypeToken<List<GroceryRestockDraft>>() {}.type
+        return try { gson.fromJson(raw, t) ?: emptyList() } catch (ignored: Exception) { emptyList() }
+    }
+
+    private fun saveGroceryDraftsLocal(list: List<GroceryRestockDraft>) {
+        db.putKv("kitchen_grocery_drafts", gson.toJson(list.take(12)))
+    }
+
+    private fun maybeCreateGroceryDraftForEntry(entry: Entry) {
+        if (entry.type != "expense" && entry.type != "split") return
+        if (!CategoryEngine.isHomeFood(entry)) return
+        if (entry.note.isBlank() || entry.amount <= 0.0) return
+        val cur = loadGroceryDraftsLocal()
+        if (cur.any { it.entryId == entry.id }) return
+        val k = loadKitchenBlobLocal()
+        val candidates = FoodEconomyEngine.extractCandidateGroceryItems(
+            note = entry.note,
+            knownPantryNames = k.items.map { it.name },
+            openShopNames = k.shopItems.filterNot { it.checked }.map { it.name }
+        )
+        if (candidates.isEmpty()) return
+        val draft = GroceryRestockDraft(
+            id = "gd_${entry.id}",
+            entryId = entry.id,
+            date = entry.date,
+            note = entry.note.trim(),
+            amountRs = entry.amount,
+            candidateItems = candidates
+        )
+        saveGroceryDraftsLocal(listOf(draft) + cur)
+    }
+
+    fun confirmGroceryDraft(draftId: String): Int {
+        val cur = loadGroceryDraftsLocal()
+        val draft = cur.find { it.id == draftId } ?: return 0
+        val next = cur.filterNot { it.id == draftId }
+        saveGroceryDraftsLocal(next)
+        val perItemPairs = if (draft.candidateItems.size == 1 && draft.amountRs > 0.0) {
+            listOf(draft.candidateItems.first() to draft.amountRs)
+        } else {
+            draft.candidateItems.map { it to 0.0 }
+        }
+        return restockFromGroceryItems(perItemPairs, source = "expense", date = draft.date)
+    }
+
+    fun dismissGroceryDraft(draftId: String) {
+        val next = loadGroceryDraftsLocal().filterNot { it.id == draftId }
+        saveGroceryDraftsLocal(next)
         reloadFromLocal()
     }
 

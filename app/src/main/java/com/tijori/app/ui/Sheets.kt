@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1066,9 +1067,13 @@ fun ReceiptReviewSheet(
                 }
             }
 
+            val receiptView = LocalView.current
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
-                    onClick = { vm.discardReceipt(receipt.id) },
+                    onClick = {
+                        TijoriHaptics.reject(receiptView)
+                        vm.discardReceipt(receipt.id)
+                    },
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.weight(0.7f).height(50.dp)
                 ) {
@@ -1076,7 +1081,11 @@ fun ReceiptReviewSheet(
                 }
                 Button(
                     onClick = {
-                        val groceryNames = items.filter { it.category == "Home food" || it.category == "Groceries" }.map { it.note }
+                        TijoriHaptics.confirm(receiptView)
+                        val groceryItems = items
+                            .filter { it.category == "Home food" || it.category == "Groceries" }
+                            .map { it.note to it.amount }
+                        val receiptDate = items.firstOrNull()?.date ?: todayIso()
                         vm.commitReceipt(
                             receiptId = receipt.id,
                             items = items.toList(),
@@ -1085,8 +1094,8 @@ fun ReceiptReviewSheet(
                             splitPerson = if (isSplit) splitPerson.trim() else null,
                             yourShare = if (isSplit) yourShareTxt.toDoubleOrNull() else null
                         )
-                        if (groceryNames.isNotEmpty()) {
-                            vm.restockFromReceiptItems(groceryNames)
+                        if (groceryItems.isNotEmpty()) {
+                            vm.restockFromReceiptItemsWithPrices(groceryItems, date = receiptDate)
                         }
                     },
                     shape = RoundedCornerShape(999.dp),

@@ -39,6 +39,7 @@ import com.tijori.app.data.FactKind
 import com.tijori.app.data.FactsBundle
 import com.tijori.app.data.ParsedSmsAlert
 import com.tijori.app.data.ParsedStatement
+import com.tijori.app.data.GroceryRestockDraft
 import com.tijori.app.data.PlateDraft
 import com.tijori.app.data.StatementRow
 import com.tijori.app.data.TallySessionResult
@@ -75,6 +76,7 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val smsAlerts: StateFlow<List<ParsedSmsAlert>> = repo.smsAlerts
     val smsAiProposals: StateFlow<List<AiDetectiveProposal>> = repo.smsAiProposals
     val plateDrafts: StateFlow<List<PlateDraft>> = repo.plateDrafts
+    val groceryDrafts: StateFlow<List<GroceryRestockDraft>> = repo.groceryDrafts
 
     private val _showTallyScreen = MutableStateFlow(false)
     val showTallyScreen: StateFlow<Boolean> = _showTallyScreen.asStateFlow()
@@ -784,18 +786,41 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         if (n > 0) showMessage("Restocked $n grocery item(s) in Kitchen ✓")
     }
 
-    fun openGroceryExpenseInFinance() {
+    fun restockFromReceiptItemsWithPrices(items: List<Pair<String, Double>>, date: String = todayIso()) {
+        val n = repo.restockFromGroceryItems(items, source = "receipt", date = date)
+        val priced = items.count { it.second > 0.0 }
+        if (n > 0) {
+            val extra = if (priced > 0) " · learned $priced price(s)" else ""
+            showMessage("Restocked $n grocery item(s) in Kitchen$extra ✓")
+        }
+    }
+
+    fun recordShopItemPrice(itemName: String, priceRs: Double, category: String) {
+        if (priceRs <= 0.0) return
+        repo.recordShopItemPrice(itemName, priceRs, category = category, source = "manual")
+        showMessage("Saved price memory for $itemName (Rs. ${priceRs.toInt()}) ✓")
+    }
+
+    fun confirmGroceryDraft(draftId: String): Int {
+        val n = repo.confirmGroceryDraft(draftId)
+        if (n > 0) showMessage("Restocked $n item(s) from Finance ✓")
+        return n
+    }
+
+    fun dismissGroceryDraft(draftId: String) = repo.dismissGroceryDraft(draftId)
+
+    fun openGroceryExpenseInFinance(prefillAmountRs: Double = 0.0, noteHint: String = "Kitchen grocery restock") {
         switchToSpace(AppSpace.Finance)
         selectTab(AppTab.Home)
         openQuickLogFromAi(
             AiParsedEntry(
                 type = "expense",
-                amount = 0.0,
+                amount = prefillAmountRs,
                 account = "Bank",
                 category = "Home food",
                 subcategory = "Vegetables and fruit",
                 date = todayIso(),
-                note = "Kitchen grocery restock"
+                note = noteHint
             )
         )
     }

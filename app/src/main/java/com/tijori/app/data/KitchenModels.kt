@@ -107,6 +107,25 @@ data class PlateDraft(
     val amountRs: Double = 0.0
 )
 
+data class GroceryRestockDraft(
+    val id: String = "",
+    val entryId: String = "",
+    val date: String = todayIso(),
+    val note: String = "",
+    val amountRs: Double = 0.0,
+    val candidateItems: List<String> = emptyList()
+)
+
+data class GroceryPriceRecord(
+    val id: String = "",
+    val itemName: String = "",
+    val normalizedKey: String = "",
+    val priceRs: Double = 0.0,
+    val source: String = "manual", // receipt | shop | expense | manual
+    val date: String = todayIso(),
+    val category: String = "Produce"
+)
+
 data class MealLog(
     val id: String = "",
     val date: String = todayIso(),
@@ -141,6 +160,7 @@ data class KitchenStateBlob(
     val mealPlan: MealPlanBundle? = null,
     val mealLogs: List<MealLog> = emptyList(),
     val shopItems: List<ShopItem> = emptyList(),
+    val priceHistory: List<GroceryPriceRecord> = emptyList(),
     val updatedAt: String = ""
 )
 
