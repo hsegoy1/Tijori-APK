@@ -304,12 +304,7 @@ fun KitchenMappingScreen(
                                         }
                                     }
                                     if (zone.photoPath.isNotBlank()) {
-                                        val bmp = remember(zone.photoPath) {
-                                            try {
-                                                val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                                                BitmapFactory.decodeFile(zone.photoPath, opts)?.asImageBitmap()
-                                            } catch (ignored: Exception) { null }
-                                        }
+                                        val bmp = rememberThumbnailBitmap(zone.photoPath)
                                         if (bmp != null) {
                                             Image(
                                                 bitmap = bmp,
@@ -464,8 +459,8 @@ fun KitchenMappingScreen(
                                         Text(item.name, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright)
                                         Text("${KitchenDefaults.fillLabel(item.fillLevel)} · ~${item.estimatedPortions} ${item.portionUnit} · ${item.category}", fontSize = 11.5.sp, color = TijoriColors.TextDim)
                                     }
-                                    IconButton(onClick = { vm.deletePantryItem(item.id) }, modifier = Modifier.size(28.dp)) {
-                                        Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                                    IconButton(onClick = { vm.deletePantryItem(item.id) }, modifier = Modifier.size(40.dp)) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
                                     }
                                 }
                             }
@@ -475,18 +470,20 @@ fun KitchenMappingScreen(
                             Text("Empty Dabbas in ${currentZone.name} (${zoneEmpty.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 zoneEmpty.forEach { d ->
-                                    Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.Bg) {
+                                    Surface(shape = RoundedCornerShape(TijoriDimens.FullPill), color = TijoriColors.Bg) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            modifier = Modifier
+                                                .clickable { vm.deleteEmptyDabba(d.id) }
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            Text("${d.size} dabba${if (d.label.isNotBlank()) " (${d.label})" else ""}", fontSize = 11.5.sp, color = TijoriColors.Text)
+                                            Text("${d.size} dabba${if (d.label.isNotBlank()) " (${d.label})" else ""}", fontSize = 12.sp, color = TijoriColors.Text)
                                             Icon(
                                                 Icons.Rounded.Close,
-                                                contentDescription = "Remove",
+                                                contentDescription = "Remove empty dabba",
                                                 tint = TijoriColors.TextDim,
-                                                modifier = Modifier.size(13.dp).clickable { vm.deleteEmptyDabba(d.id) }
+                                                modifier = Modifier.size(16.dp)
                                             )
                                         }
                                     }

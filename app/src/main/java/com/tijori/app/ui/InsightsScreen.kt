@@ -265,164 +265,207 @@ fun InsightsScreen(vm: TijoriViewModel) {
             )
         }
 
-        // 1. Needs Attention & Daily AI Cleanup Inbox (editable + undoable!)
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = TijoriColors.SurfaceV2,
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(1.dp, if (activeHygiene.isNotEmpty()) TijoriColors.Committed.copy(alpha = 0.45f) else TijoriColors.Hairline, RoundedCornerShape(18.dp))
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
+        var showBillsSheet by remember { mutableStateOf(false) }
+
+        if (showBillsSheet) {
+            ModalBottomSheet(
+                onDismissRequest = { showBillsSheet = false },
+                containerColor = TijoriColors.Surface
+            ) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable {
-                            TijoriHaptics.tick(insightsView)
-                            showNeedsAttention = !showNeedsAttention
-                        },
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .navigationBarsPadding()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            if (activeHygiene.isNotEmpty()) "Needs attention (${activeHygiene.size})" else "AI cleanup · All clear",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (activeHygiene.isNotEmpty()) TijoriColors.Committed else TijoriColors.Free
-                        )
-                        Text(
-                            "Daily edits, ATM cash check-ins & unlogged alerts",
-                            fontSize = 11.sp,
-                            color = TijoriColors.TextDim
-                        )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Recurring bills & reserve", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                        Surface(
+                            onClick = {
+                                TijoriHaptics.tick(insightsView)
+                                showAddBillDialog = true
+                            },
+                            shape = RoundedCornerShape(TijoriDimens.FullPill),
+                            color = TijoriColors.AccentSoft
+                        ) {
+                            Text("+ Bill", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Accent, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
+                        }
                     }
-                    Surface(
-                        onClick = {
-                            TijoriHaptics.tick(insightsView)
-                            vm.runDailyHygienePassNow()
-                            showNeedsAttention = true
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.SegActive
-                    ) {
-                        Text("Check", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
-                    }
-                }
-
-                AnimatedVisibility(visible = showNeedsAttention && activeHygiene.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        activeHygiene.take(6).forEach { item ->
-                            Surface(shape = RoundedCornerShape(12.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text(item.title, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
-                                    Text(item.detail, fontSize = 11.sp, color = TijoriColors.TextDim)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp)) {
-                                        if (item.entryId != null) {
-                                            Surface(
-                                                onClick = {
-                                                    TijoriHaptics.tick(insightsView)
-                                                    vm.openEntryForEditById(item.entryId)
-                                                },
-                                                shape = RoundedCornerShape(999.dp),
-                                                color = TijoriColors.SurfaceAlt
-                                            ) { Text("Edit", fontSize = 11.sp, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) }
-                                        }
-                                        if (item.kind == "AUTO_POLISH" && !item.undone) {
-                                            Surface(
-                                                onClick = {
-                                                    TijoriHaptics.reject(insightsView)
-                                                    vm.undoHygieneItem(item.id)
-                                                },
-                                                shape = RoundedCornerShape(999.dp),
-                                                color = TijoriColors.DueSoft
-                                            ) { Text("Undo", fontSize = 11.sp, color = TijoriColors.Due, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) }
-                                        }
-                                        if (item.kind == "ATM_SMS" && item.alertId != null) {
-                                            Surface(
-                                                onClick = {
-                                                    TijoriHaptics.confirm(insightsView)
-                                                    vm.logSmsAlert(item.alertId)
-                                                    vm.dismissHygieneItem(item.id)
-                                                },
-                                                shape = RoundedCornerShape(999.dp),
-                                                color = TijoriColors.AccentSoft
-                                            ) { Text("Add ATM pull", fontSize = 11.sp, color = TijoriColors.Accent, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) }
-                                        }
-                                        Surface(
-                                            onClick = {
-                                                TijoriHaptics.tick(insightsView)
-                                                vm.dismissHygieneItem(item.id)
-                                            },
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = TijoriColors.SurfaceAlt
-                                        ) { Text("Dismiss", fontSize = 11.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) }
+                    Text(
+                        "Bills ${fmtRs(forecast.fixedBillsTotal)} · Rent ${fmtRs(forecast.rentDue)} · CC ${fmtRs(forecast.ccDue)} · Shop ~${fmtRs(forecast.groceryReserve)}",
+                        fontSize = 12.sp,
+                        color = TijoriColors.TextDim
+                    )
+                    if (forecast.upcomingBills.isEmpty()) {
+                        Text("No recurring bills yet. Tap + Bill to add internet, NEA, or subscriptions.", fontSize = 13.sp, color = TijoriColors.TextDim)
+                    } else {
+                        forecast.upcomingBills.forEach { up ->
+                            Surface(shape = RoundedCornerShape(TijoriDimens.RowRadius), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(up.bill.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Ink)
+                                        Text("Due in ${up.daysAway}d · ${up.nextDueDate}", fontSize = 12.sp, color = TijoriColors.TextDim)
+                                    }
+                                    Text(fmtRs(up.bill.amountRs, masked = false), style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Ink)
+                                    IconButton(
+                                        onClick = {
+                                            TijoriHaptics.reject(insightsView)
+                                            vm.deleteRecurringBill(up.bill.id)
+                                        },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Remove bill", tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
                                     }
                                 }
                             }
                         }
                     }
+                    Spacer(Modifier.height(14.dp))
                 }
             }
         }
 
-        // 2. 30-Day Safe-to-Spend Forecast & Recurring Bills
-        Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("30-DAY SAFE TO SPEND", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Free)
-                        Text(
-                            if (hidden) "• • • • •" else "${fmtRs(forecast.safeToSpend30d, masked = false)} (${fmtRs(forecast.safeToSpendDaily, masked = false)}/day)",
-                            style = TabularNumStyle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold),
-                            color = if (forecast.safeToSpend30d >= 0) TijoriColors.Ink else TijoriColors.Due
-                        )
-                    }
-                    Surface(
-                        onClick = {
-                            TijoriHaptics.tick(insightsView)
-                            showAddBillDialog = true
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.SurfaceAlt
-                    ) {
-                        Text("+ Bill", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
-                    }
-                }
-                Text(
-                    "Reserved: ${fmtRs(forecast.fixedBillsTotal)} bills · ${fmtRs(forecast.rentDue)} rent · ${fmtRs(forecast.ccDue)} CC · ${fmtRs(forecast.groceryReserve)} next shop",
-                    fontSize = 11.sp,
-                    color = TijoriColors.TextDim
-                )
-                if (forecast.upcomingBills.isNotEmpty()) {
-                    forecast.upcomingBills.take(4).forEach { up ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+        if (showNeedsAttention) {
+            ModalBottomSheet(
+                onDismissRequest = { showNeedsAttention = false },
+                containerColor = TijoriColors.Surface
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Needs attention (${activeHygiene.size})", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                        Surface(
+                            onClick = {
+                                TijoriHaptics.tick(insightsView)
+                                vm.runDailyHygienePassNow()
+                            },
+                            shape = RoundedCornerShape(TijoriDimens.FullPill),
+                            color = TijoriColors.SegActive
                         ) {
-                            Text("${up.bill.name} · in ${up.daysAway}d", fontSize = 12.sp, color = TijoriColors.TextDim)
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(fmtRs(up.bill.amountRs, masked = false), style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Ink)
-                                Icon(
-                                    Icons.Rounded.Close,
-                                    contentDescription = "Remove bill",
-                                    tint = TijoriColors.TextDim,
-                                    modifier = Modifier
-                                        .size(14.dp)
-                                        .clickable {
-                                            TijoriHaptics.reject(insightsView)
-                                            vm.deleteRecurringBill(up.bill.id)
+                            Text("Re-check", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                        }
+                    }
+                    if (activeHygiene.isEmpty()) {
+                        Text("Everything looks clean right now.", fontSize = 13.5.sp, color = TijoriColors.Free)
+                    } else {
+                        activeHygiene.take(10).forEach { item ->
+                            Surface(shape = RoundedCornerShape(TijoriDimens.RowRadius), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(item.title, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
+                                    Text(item.detail, fontSize = 12.sp, color = TijoriColors.TextDim)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 2.dp)) {
+                                        when {
+                                            item.kind == "ATM_SMS" && item.alertId != null -> {
+                                                Button(
+                                                    onClick = {
+                                                        TijoriHaptics.confirm(insightsView)
+                                                        vm.logSmsAlert(item.alertId)
+                                                        vm.dismissHygieneItem(item.id)
+                                                    },
+                                                    shape = RoundedCornerShape(TijoriDimens.FullPill),
+                                                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
+                                                    modifier = Modifier.height(38.dp)
+                                                ) { Text("Add ATM pull", fontSize = 12.sp) }
+                                            }
+                                            item.entryId != null -> {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        TijoriHaptics.tick(insightsView)
+                                                        showNeedsAttention = false
+                                                        vm.openEntryForEditById(item.entryId)
+                                                    },
+                                                    shape = RoundedCornerShape(TijoriDimens.FullPill),
+                                                    modifier = Modifier.height(38.dp)
+                                                ) { Text("Edit", fontSize = 12.sp, color = TijoriColors.Ink) }
+                                            }
                                         }
-                                )
+                                        if (item.kind == "AUTO_POLISH" && !item.undone) {
+                                            TextButton(
+                                                onClick = {
+                                                    TijoriHaptics.reject(insightsView)
+                                                    vm.undoHygieneItem(item.id)
+                                                }
+                                            ) { Text("Undo", fontSize = 12.sp, color = TijoriColors.Due) }
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                TijoriHaptics.tick(insightsView)
+                                                vm.dismissHygieneItem(item.id)
+                                            }
+                                        ) { Text("Dismiss", fontSize = 12.sp, color = TijoriColors.TextDim) }
+                                    }
+                                }
                             }
                         }
                     }
+                    Spacer(Modifier.height(14.dp))
                 }
             }
         }
 
-        Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+        // Sleek 2-pill summary row (Safe to Spend + Needs Attention inbox)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                onClick = {
+                    TijoriHaptics.tick(insightsView)
+                    showBillsSheet = true
+                },
+                shape = RoundedCornerShape(TijoriDimens.CardRadius),
+                color = TijoriColors.Surface,
+                modifier = Modifier.weight(1.2f)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Safe 30d", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    Text(
+                        if (hidden) "• • • • •" else fmtRs(forecast.safeToSpend30d, masked = false),
+                        style = TabularNumStyle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold),
+                        color = if (forecast.safeToSpend30d >= 0) TijoriColors.Free else TijoriColors.Due,
+                        maxLines = 1
+                    )
+                    Text(
+                        if (hidden) "Hold or open bills" else "${fmtRs(forecast.safeToSpendDaily, false)}/day · Bills",
+                        fontSize = 11.5.sp,
+                        color = TijoriColors.TextDim,
+                        maxLines = 1
+                    )
+                }
+            }
+            Surface(
+                onClick = {
+                    TijoriHaptics.tick(insightsView)
+                    showNeedsAttention = true
+                },
+                shape = RoundedCornerShape(TijoriDimens.CardRadius),
+                color = TijoriColors.Surface,
+                modifier = Modifier.weight(0.95f)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Cleanup", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    Text(
+                        if (activeHygiene.isNotEmpty()) "${activeHygiene.size} to check" else "All clear",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (activeHygiene.isNotEmpty()) TijoriColors.Committed else TijoriColors.Free,
+                        maxLines = 1
+                    )
+                    Text("Review edits", fontSize = 11.5.sp, color = TijoriColors.TextDim, maxLines = 1)
+                }
+            }
+        }
+
+        Surface(shape = RoundedCornerShape(TijoriDimens.FullPill), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
             Row(modifier = Modifier.padding(3.dp)) {
                 listOf("daily" to "Daily", "weekly" to "Weekly", "monthly" to "Monthly").forEach { (key, lbl) ->
                     val active = period == key
@@ -506,7 +549,7 @@ fun InsightsScreen(vm: TijoriViewModel) {
             onResetHidden = { vm.resetDismissedInsights() }
         )
 
-        Spacer(Modifier.height(84.dp))
+        Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
     }
 
     if (showArchiveSheet) {
@@ -534,7 +577,7 @@ private fun CaExecutiveCard(report: CaReportDoc, isRegen: Boolean) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = if (report.isOfflineFallback) "OFFLINE SUMMARY · TAP RUN CA AI" else "CA ADVISOR BRIEF",
-                    fontSize = 10.5.sp,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (report.isOfflineFallback) TijoriColors.Committed else TijoriColors.Free
                 )
@@ -617,8 +660,8 @@ private fun DailyCaContent(
                                 Surface(onClick = { onLogSms(sms.id) }, shape = RoundedCornerShape(999.dp), color = TijoriColors.Free) {
                                     Text("+ Log", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Bg, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
                                 }
-                                IconButton(onClick = { onIgnoreSms(sms.id) }, modifier = Modifier.size(26.dp)) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Ignore", tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
+                                IconButton(onClick = { onIgnoreSms(sms.id) }, modifier = Modifier.size(40.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Ignore", tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -895,7 +938,7 @@ private fun Trailing7DayRepeatMatrix(habits: List<InsightFact>, hidden: Boolean)
             Text("Verified 3+ repeats (last 7d)", fontSize = 13.sp, color = TijoriColors.TextDim, modifier = Modifier.weight(1f))
             Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 letters.forEach { ch ->
-                    Text(ch, fontSize = 10.5.sp, color = TijoriColors.TextDim, modifier = Modifier.width(12.dp))
+                    Text(ch, fontSize = 11.5.sp, color = TijoriColors.TextDim, modifier = Modifier.width(12.dp))
                 }
             }
         }
@@ -1255,7 +1298,7 @@ private fun DebugDetailRow(
                 val slotStr = if (keySlot >= 0) " (Google Key #${keySlot + 1})" else ""
                 Text("Model: ${if (isOffline) "offline CA fallback" else "$model$slotStr"}", fontSize = 11.5.sp, color = TijoriColors.Ink)
                 if (diag.isNotBlank()) Text("Routing trace: $diag", fontSize = 11.sp, color = TijoriColors.TextDim)
-                if (generatedAt.isNotBlank()) Text("Updated: ${generatedAt.take(19).replace("T", " ")} UTC", fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                if (generatedAt.isNotBlank()) Text("Updated: ${generatedAt.take(19).replace("T", " ")} UTC", fontSize = 11.5.sp, color = TijoriColors.TextDim)
                 TextButton(onClick = onResetHidden, contentPadding = PaddingValues(0.dp)) {
                     Text("Restore hidden items", fontSize = 11.5.sp, color = TijoriColors.Free)
                 }
@@ -1288,7 +1331,7 @@ private fun CaArchiveSheet(
                     Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("${doc.periodType.replaceFirstChar { it.uppercase() }} · ${doc.asOfDate}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Free)
-                            Text(doc.model, fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                            Text(doc.model, fontSize = 11.5.sp, color = TijoriColors.TextDim)
                         }
                         Text(doc.headline, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
                         if (doc.executiveBrief.isNotBlank()) {

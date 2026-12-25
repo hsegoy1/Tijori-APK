@@ -942,12 +942,7 @@ fun ReceiptReviewSheet(
     var splitPerson by remember(receipt.id) { mutableStateOf("") }
     var yourShareTxt by remember(receipt.id) { mutableStateOf("") }
 
-    val thumbBmp = remember(receipt.imagePath) {
-        try {
-            val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-            BitmapFactory.decodeFile(receipt.imagePath, opts)?.asImageBitmap()
-        } catch (ignored: Exception) { null }
-    }
+    val thumbBmp = rememberThumbnailBitmap(receipt.imagePath)
     val liveTotal = items.sumOf { it.amount }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -1452,7 +1447,7 @@ fun AiChatSheet(vm: TijoriViewModel) {
                                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                         Text(r.message.ifBlank { "Ready to log" }, fontSize = 13.sp, color = TijoriColors.Text, modifier = Modifier.weight(1f))
-                                        if (r.model.isNotBlank()) Text(r.model, fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                                        if (r.model.isNotBlank()) Text(r.model, fontSize = 11.5.sp, color = TijoriColors.TextDim)
                                     }
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                         Column(modifier = Modifier.weight(1f)) {
@@ -1629,7 +1624,7 @@ fun AiChatSheet(vm: TijoriViewModel) {
                             Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(r.message.ifBlank { r.question }, fontSize = 13.5.sp, lineHeight = 20.sp, color = TijoriColors.Text)
-                                    if (r.model.isNotBlank()) Text("via ${r.model}", fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                                    if (r.model.isNotBlank()) Text("via ${r.model}", fontSize = 11.5.sp, color = TijoriColors.TextDim)
                                 }
                             }
                         }

@@ -184,6 +184,28 @@ class TijoriRepository(private val appContext: Context) {
         WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap, _kitchen.value)
     }
 
+    private fun reloadKitchenOnly(updateWidgets: Boolean = true) {
+        val k = loadKitchenBlobLocal()
+        _kitchen.value = k
+        _pendingSyncCount.value = db.getPendingSyncOps().size
+        if (updateWidgets) {
+            WidgetUpdater.updateAll(appContext, _entries.value, _rentLedger.value, _pendingSyncCount.value, _receipts.value, _insights.value, k)
+        }
+    }
+
+    private fun reloadHygieneOnly() {
+        _hygieneItems.value = loadHygieneItemsLocal()
+    }
+
+    private fun reloadBillsOnly() {
+        _recurringBills.value = loadRecurringBillsLocal()
+    }
+
+    private fun reloadDraftsOnly() {
+        _plateDrafts.value = loadPlateDraftsLocal()
+        _groceryDrafts.value = loadGroceryDraftsLocal()
+    }
+
     private fun seedLocalRentLedger(list: List<Entry>): RentLedger {
         val re = Regex("rent[^—\\n]*—\\s*([A-Za-z]+)\\s+(\\d{4})", RegexOption.IGNORE_CASE)
         val months = mutableMapOf<String, Double>()
@@ -797,7 +819,7 @@ class TijoriRepository(private val appContext: Context) {
         db.putKv("kitchen_state_blob", json)
         db.enqueueSyncOp("SAVE_KITCHEN", "current", json)
         _kitchen.value = updated
-        reloadFromLocal()
+        reloadKitchenOnly(updateWidgets = true)
         scheduleBackgroundSync()
     }
 
@@ -808,7 +830,7 @@ class TijoriRepository(private val appContext: Context) {
     fun bumpChefWidgetSwapOffset() {
         val next = (getChefWidgetSwapOffset() + 1) % 12
         db.putKv("chef_widget_swap", next.toString())
-        reloadFromLocal()
+        reloadKitchenOnly(updateWidgets = true)
     }
 
     fun toggleShopItemChecked(itemId: String) {
@@ -1490,7 +1512,7 @@ class TijoriRepository(private val appContext: Context) {
     fun dismissPlateDraft(draftId: String) {
         val next = loadPlateDraftsLocal().filterNot { it.id == draftId }
         savePlateDraftsLocal(next)
-        reloadFromLocal()
+        reloadDraftsOnly()
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -1536,6 +1558,7 @@ class TijoriRepository(private val appContext: Context) {
         val draft = cur.find { it.id == draftId } ?: return 0
         val next = cur.filterNot { it.id == draftId }
         saveGroceryDraftsLocal(next)
+        _groceryDrafts.value = next
         val perItemPairs = if (draft.candidateItems.size == 1 && draft.amountRs > 0.0) {
             listOf(draft.candidateItems.first() to draft.amountRs)
         } else {
@@ -1547,7 +1570,7 @@ class TijoriRepository(private val appContext: Context) {
     fun dismissGroceryDraft(draftId: String) {
         val next = loadGroceryDraftsLocal().filterNot { it.id == draftId }
         saveGroceryDraftsLocal(next)
-        reloadFromLocal()
+        reloadDraftsOnly()
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -2268,7 +2291,7 @@ class TijoriRepository(private val appContext: Context) {
     fun dismissHygieneItem(itemId: String) {
         val cur = loadHygieneItemsLocal()
         saveHygieneItemsLocal(cur.map { if (it.id == itemId) it.copy(dismissed = true) else it })
-        reloadFromLocal()
+        reloadHygieneOnly()
     }
 
     private fun loadRecurringBillsLocal(): List<RecurringBill> {
@@ -2287,13 +2310,13 @@ class TijoriRepository(private val appContext: Context) {
         val idx = cur.indexOfFirst { it.id == bill.id }
         if (idx >= 0) cur[idx] = bill else cur.add(bill)
         db.putKv("recurring_bills_list", gson.toJson(cur))
-        reloadFromLocal()
+        reloadBillsOnly()
     }
 
     fun deleteRecurringBill(billId: String) {
         val cur = loadRecurringBillsLocal().filterNot { it.id == billId }
         db.putKv("recurring_bills_list", gson.toJson(cur))
-        reloadFromLocal()
+        reloadBillsOnly()
     }
 
     companion object {

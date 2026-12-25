@@ -262,12 +262,7 @@ private fun FloatingMealSnapCard(
                         }
                     }
                 } else {
-                    val bmp = remember(photoPath) {
-                        try {
-                            val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                            BitmapFactory.decodeFile(photoPath, opts)?.asImageBitmap()
-                        } catch (ignored: Exception) { null }
-                    }
+                    val bmp = rememberThumbnailBitmap(photoPath)
                     Box(modifier = Modifier.fillMaxWidth()) {
                         if (bmp != null) {
                             Image(

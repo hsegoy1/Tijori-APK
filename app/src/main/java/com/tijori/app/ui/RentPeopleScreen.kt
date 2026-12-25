@@ -295,7 +295,7 @@ private fun RentLedgerContent(vm: TijoriViewModel) {
             color = TijoriColors.TextDim,
             modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
         )
-        Spacer(Modifier.height(84.dp))
+        Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
     }
 
     if (showRentSettings) {
@@ -661,37 +661,32 @@ private fun PeopleLedgerContent(vm: TijoriViewModel) {
 
                                 if (p.balance > 0.5) {
                                     Row(
-                                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Surface(
+                                        Button(
                                             onClick = {
                                                 TijoriHaptics.confirm(peopleView)
                                                 collectTarget = p
                                             },
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = TijoriColors.AccentSoft,
-                                            modifier = Modifier.weight(1f)
+                                            shape = RoundedCornerShape(TijoriDimens.FullPill),
+                                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSoft, contentColor = TijoriColors.Accent),
+                                            modifier = Modifier.weight(1f).height(44.dp)
                                         ) {
-                                            Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-                                                Text("Collect", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Accent)
-                                            }
+                                            Text("Collect payment", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                         }
                                         Surface(
                                             onClick = {
                                                 TijoriHaptics.tick(peopleView)
                                                 qrTarget = p
                                             },
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = TijoriColors.SurfaceAlt
+                                            shape = CircleShape,
+                                            color = TijoriColors.SurfaceAlt,
+                                            modifier = Modifier.size(44.dp)
                                         ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                Icon(Icons.Rounded.QrCode2, contentDescription = "Show eSewa QR", tint = TijoriColors.TextBright, modifier = Modifier.size(16.dp))
-                                                Text("QR", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(Icons.Rounded.QrCode2, contentDescription = "Show eSewa QR", tint = TijoriColors.TextBright, modifier = Modifier.size(20.dp))
                                             }
                                         }
                                         Surface(
@@ -710,12 +705,12 @@ private fun PeopleLedgerContent(vm: TijoriViewModel) {
                                                 cm.setPrimaryClip(ClipData.newPlainText("Tijori split", lines))
                                                 vm.showMessage("Copied ${p.name}'s breakdown")
                                             },
-                                            shape = RoundedCornerShape(999.dp),
+                                            shape = CircleShape,
                                             color = TijoriColors.SurfaceAlt,
-                                            modifier = Modifier.weight(0.9f)
+                                            modifier = Modifier.size(44.dp)
                                         ) {
-                                            Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-                                                Text("Copy", fontSize = 12.5.sp, color = TijoriColors.Text)
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy breakdown", tint = TijoriColors.Text, modifier = Modifier.size(18.dp))
                                             }
                                         }
                                     }
@@ -727,7 +722,7 @@ private fun PeopleLedgerContent(vm: TijoriViewModel) {
                 }
             }
         }
-        Spacer(Modifier.height(84.dp))
+        Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
     }
 
     collectTarget?.let { p ->

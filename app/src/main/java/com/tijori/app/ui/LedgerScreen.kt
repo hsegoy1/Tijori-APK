@@ -457,7 +457,7 @@ private fun EntryRowCard(
                     style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
                     color = amtColor
                 )
-                IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+                IconButton(onClick = onDelete, modifier = Modifier.size(40.dp)) {
                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
                 }
             }
@@ -508,7 +508,7 @@ private fun EntryRowCard(
                         ) {
                             Text(
                                 text = "Confirm ✓",
-                                fontSize = 10.5.sp,
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = TijoriColors.TextBright,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -525,7 +525,7 @@ private fun EntryRowCard(
                         ) {
                             Text(
                                 text = "Split?",
-                                fontSize = 10.5.sp,
+                                fontSize = 11.5.sp,
                                 color = TijoriColors.TextDim,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )

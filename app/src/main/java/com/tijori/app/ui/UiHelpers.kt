@@ -8,6 +8,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -93,4 +94,44 @@ fun QuickPeekAmount(
             } else Modifier
         )
     )
+}
+
+private val thumbnailCache = android.util.LruCache<String, androidx.compose.ui.graphics.ImageBitmap>(24)
+
+/**
+ * Decodes local image thumbnails off the main UI thread with a small in-memory LRU cache,
+ * eliminating micro-stutters when opening receipt, pantry, or meal photo sheets.
+ */
+@Composable
+fun rememberThumbnailBitmap(imagePath: String?, sampleSize: Int = 4): androidx.compose.ui.graphics.ImageBitmap? {
+    val cleanPath = imagePath.orEmpty()
+    val state = produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = if (cleanPath.isNotBlank()) thumbnailCache.get("$cleanPath#$sampleSize") else null,
+        key1 = cleanPath,
+        key2 = sampleSize
+    ) {
+        if (cleanPath.isBlank()) {
+            value = null
+            return@produceState
+        }
+        val key = "$cleanPath#$sampleSize"
+        thumbnailCache.get(key)?.let {
+            value = it
+            return@produceState
+        }
+        val decoded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                android.graphics.BitmapFactory.decodeFile(cleanPath, opts)?.let { bmp ->
+                    val img = bmp.asImageBitmap()
+                    thumbnailCache.put(key, img)
+                    img
+                }
+            } catch (ignored: Exception) {
+                null
+            }
+        }
+        value = decoded
+    }
+    return state.value
 }

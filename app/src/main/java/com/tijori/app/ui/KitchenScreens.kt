@@ -230,7 +230,7 @@ fun KitchenTodayScreen(
                                 Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(dotColor))
                                 Text(
                                     text = d.dayOfWeek.name.first().toString(),
-                                    fontSize = 10.sp,
+                                    fontSize = 11.5.sp,
                                     color = if (i == 0) TijoriColors.TextBright else TijoriColors.TextDim
                                 )
                             }
@@ -303,90 +303,110 @@ fun KitchenTodayScreen(
                 }
             }
 
-            // Finance <-> Kitchen 30-day Food ROI & Cost-per-Protein Card
+            // Finance <-> Kitchen 30-day Food ROI (collapsed to 1 sleek row by default!)
+            var expandFoodRoi by remember { mutableStateOf(false) }
             Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = TijoriColors.SurfaceV2,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, TijoriColors.Hairline, RoundedCornerShape(18.dp))
+                shape = RoundedCornerShape(TijoriDimens.CardRadius),
+                color = TijoriColors.Surface,
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                TijoriHaptics.tick(todayView)
+                                expandFoodRoi = !expandFoodRoi
+                            },
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            "FOOD ROI · 30 DAYS",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TijoriColors.KitchenAccent
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Food ROI · 30 days",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TijoriColors.KitchenAccent
+                            )
+                            Text(
+                                "Home ${fmtRs(foodRoi.grocerySpendRs)} · Outside ${fmtRs(foodRoi.outsideSpendRs)}",
+                                fontSize = 13.sp,
+                                color = TijoriColors.TextBright
+                            )
+                        }
                         if (foodRoi.upcomingGroceryReserveRs > 0.0) {
                             Surface(
                                 onClick = {
                                     TijoriHaptics.tick(todayView)
                                     vm.selectKitchenTab(KitchenTab.Shop)
                                 },
-                                shape = RoundedCornerShape(999.dp),
+                                shape = RoundedCornerShape(TijoriDimens.FullPill),
                                 color = TijoriColors.AccentSoft
                             ) {
                                 Text(
-                                    "Next shop ~${fmtRs(foodRoi.upcomingGroceryReserveRs)}",
-                                    fontSize = 10.5.sp,
+                                    "Shop ~${fmtRs(foodRoi.upcomingGroceryReserveRs)}",
+                                    fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = TijoriColors.Accent,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                 )
                             }
+                        } else {
+                            Icon(
+                                if (expandFoodRoi) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = "Toggle Food ROI details",
+                                tint = TijoriColors.TextDim
+                            )
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = TijoriColors.Bg,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("Home", fontSize = 10.5.sp, color = TijoriColors.TextDim)
-                                Text(fmtRs(foodRoi.grocerySpendRs), style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Accent)
-                                val sub = foodRoi.costPerHomeMealRs?.let { "~${fmtRs(it)}/meal" } ?: "${foodRoi.homeMealCount} meals"
-                                Text(sub, fontSize = 10.sp, color = TijoriColors.TextDim)
+                    AnimatedVisibility(visible = expandFoodRoi) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                Surface(
+                                    shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                                    color = TijoriColors.Bg,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("Home", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                                        Text(fmtRs(foodRoi.grocerySpendRs), style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Accent)
+                                        val sub = foodRoi.costPerHomeMealRs?.let { "~${fmtRs(it)}/meal" } ?: "${foodRoi.homeMealCount} meals"
+                                        Text(sub, fontSize = 11.sp, color = TijoriColors.TextDim)
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                                    color = TijoriColors.Bg,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("Outside", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                                        Text(fmtRs(foodRoi.outsideSpendRs), style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Due)
+                                        val sub = foodRoi.costPerOutsideMealRs?.let { "~${fmtRs(it)}/meal" } ?: "${foodRoi.outsideMealCount} meals"
+                                        Text(sub, fontSize = 11.sp, color = TijoriColors.TextDim)
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                                    color = TijoriColors.Bg,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("100g Prot.", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                                        val pText = foodRoi.costPer100gProteinRs?.let { "~${fmtRs(it)}" } ?: "—"
+                                        Text(pText, style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.KitchenAccent)
+                                        Text("${foodRoi.totalProteinG}g logged", fontSize = 11.sp, color = TijoriColors.TextDim)
+                                    }
+                                }
                             }
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = TijoriColors.Bg,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("Outside", fontSize = 10.5.sp, color = TijoriColors.TextDim)
-                                Text(fmtRs(foodRoi.outsideSpendRs), style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Due)
-                                val sub = foodRoi.costPerOutsideMealRs?.let { "~${fmtRs(it)}/meal" } ?: "${foodRoi.outsideMealCount} meals"
-                                Text(sub, fontSize = 10.sp, color = TijoriColors.TextDim)
-                            }
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = TijoriColors.Bg,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("100g Prot.", fontSize = 10.5.sp, color = TijoriColors.TextDim)
-                                val pText = foodRoi.costPer100gProteinRs?.let { "~${fmtRs(it)}" } ?: "—"
-                                Text(pText, style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.KitchenAccent)
-                                Text("${foodRoi.totalProteinG}g logged", fontSize = 10.sp, color = TijoriColors.TextDim)
-                            }
+                            Text(
+                                foodRoi.smartInsight,
+                                fontSize = 12.sp,
+                                color = TijoriColors.TextDim
+                            )
                         }
                     }
-
-                    Text(
-                        foodRoi.smartInsight,
-                        fontSize = 11.5.sp,
-                        color = TijoriColors.TextDim
-                    )
                 }
             }
 
@@ -463,7 +483,7 @@ fun KitchenTodayScreen(
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             Text(m.title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright)
                                             if (m.ateOutside) {
-                                                Text("Outside", fontSize = 10.sp, color = TijoriColors.Due)
+                                                Text("Outside", fontSize = 11.5.sp, color = TijoriColors.Due)
                                             }
                                         }
                                         Text("${m.slot} · ${m.kcal} kcal · ${m.proteinG}g P · ${m.fiberG}g fiber", fontSize = 11.5.sp, color = TijoriColors.TextDim)
@@ -507,7 +527,7 @@ fun KitchenTodayScreen(
                 }
             }
 
-            Spacer(Modifier.height(70.dp))
+            Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
         }
     }
 
@@ -546,7 +566,7 @@ fun KitchenTodayScreen(
 private fun MacroMiniStat(label: String, value: String, color: androidx.compose.ui.graphics.Color) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(value, style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold), color = color)
-        Text(label, fontSize = 10.5.sp, color = TijoriColors.TextDim)
+        Text(label, fontSize = 11.5.sp, color = TijoriColors.TextDim)
     }
 }
 
@@ -797,7 +817,7 @@ fun KitchenPantryScreen(
             }
         }
 
-        Spacer(Modifier.height(70.dp))
+        Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
     }
 }
 
@@ -1003,7 +1023,7 @@ fun KitchenChefScreen(
             }
         }
 
-        Spacer(Modifier.height(70.dp))
+        Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
     }
 }
 
@@ -1203,7 +1223,7 @@ fun KitchenShopScreen(vm: TijoriViewModel) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("ESTIMATED CART", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
+                            Text("ESTIMATED CART", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
                             Text(
                                 text = if (cartEstimate.estimatedTotalRs > 0.0) "~${fmtRs(cartEstimate.estimatedTotalRs)}" else "Tap 'Set Rs.' to learn prices",
                                 style = TabularNumStyle.copy(fontSize = if (cartEstimate.estimatedTotalRs > 0.0) 20.sp else 13.sp, fontWeight = FontWeight.Bold),
@@ -1504,7 +1524,7 @@ fun KitchenShopScreen(vm: TijoriViewModel) {
                                         ) {
                                             Text(
                                                 label,
-                                                fontSize = 10.5.sp,
+                                                fontSize = 11.5.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 color = pillTextCol,
                                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -1528,7 +1548,7 @@ fun KitchenShopScreen(vm: TijoriViewModel) {
             }
         }
 
-        Spacer(Modifier.height(70.dp))
+        Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
     }
 }
 
@@ -1654,12 +1674,7 @@ fun MealSnapReviewSheet(
             Text("Track Meal & Update Pantry", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
 
             if (!initialPhotoPath.isNullOrBlank()) {
-                val bmp = remember(initialPhotoPath) {
-                    try {
-                        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                        BitmapFactory.decodeFile(initialPhotoPath, opts)?.asImageBitmap()
-                    } catch (ignored: Exception) { null }
-                }
+                val bmp = rememberThumbnailBitmap(initialPhotoPath)
                 if (bmp != null) {
                     Image(
                         bitmap = bmp,

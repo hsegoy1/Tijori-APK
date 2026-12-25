@@ -56,6 +56,106 @@ fun TallyScreen(
     val atmStatus = remember(entries) { AtmCashEngine.computeEnvelopeStatus(entries) }
     var subTab by remember { mutableStateOf(0) } // 0 = Weekly & CC Statements, 1 = SMS Radar
     var aliasingTarget by remember { mutableStateOf<Pair<String, String>?>(null) } // Pair(rawDesc, phone)
+    var showTallySettings by remember { mutableStateOf(false) }
+
+    if (showTallySettings) {
+        val hasSmsPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+        var smsLiveEnabled by remember { mutableStateOf(vm.repo.isSmsRadarEnabled()) }
+        var ownPhoneTxt by remember { mutableStateOf(vm.repo.getOwnPhoneNumbersRaw()) }
+        ModalBottomSheet(
+            onDismissRequest = { showTallySettings = false },
+            containerColor = TijoriColors.Surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text("Tally & SMS Settings", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-delete originals after import", fontSize = 13.sp, color = TijoriColors.Ink)
+                        Text("Cleans Downloads once confirmed in Tijori", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    }
+                    Switch(checked = autoDelete, onCheckedChange = { vm.setAutoDeleteStatements(it) })
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Partial-upload safe mode", fontSize = 13.sp, color = TijoriColors.Ink)
+                        Text("Ignore entries from banks you skipped", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    }
+                    Switch(checked = partialMode, onCheckedChange = { vm.setTallyPartialMode(it) })
+                }
+
+                HorizontalDivider(color = TijoriColors.Hairline)
+
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Quiet SMS Watch (OTPs blocked)", fontSize = 13.sp, color = TijoriColors.Ink)
+                        Text("Silent all day · 8:30 PM check if unlogged", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    }
+                    Switch(checked = smsLiveEnabled, onCheckedChange = { smsLiveEnabled = it; vm.setSmsRadarEnabled(it) })
+                }
+
+                if (!hasSmsPerm) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                                } catch (ignored: Exception) {}
+                            },
+                            shape = RoundedCornerShape(TijoriDimens.FullPill),
+                            modifier = Modifier.weight(1f)
+                        ) { Text("App Info", fontSize = 12.sp, color = TijoriColors.Ink) }
+                        Button(
+                            onClick = onRequestSmsPermission,
+                            shape = RoundedCornerShape(TijoriDimens.FullPill),
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Grant SMS", fontSize = 12.sp) }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = ownPhoneTxt,
+                        onValueChange = { ownPhoneTxt = it },
+                        label = { Text("Your mobile no.", fontSize = 12.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = { vm.saveOwnPhoneNumbers(ownPhoneTxt) },
+                        shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.SegActive, contentColor = TijoriColors.Ink),
+                        modifier = Modifier.height(52.dp)
+                    ) { Text("Save", fontSize = 12.5.sp) }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        } catch (ignored: Exception) {}
+                    },
+                    shape = RoundedCornerShape(TijoriDimens.FullPill),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp), tint = TijoriColors.Free)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Notification Capture (eSewa / Khalti / Bank)", fontSize = 12.sp, color = TijoriColors.Ink)
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -63,24 +163,27 @@ fun TallyScreen(
             .background(TijoriColors.Bg)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = TijoriDimens.ScreenPad, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(TijoriDimens.CardGap)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            IconButton(onClick = { vm.closeTallyScreen() }, modifier = Modifier.size(36.dp)) {
+            IconButton(onClick = { vm.closeTallyScreen() }, modifier = Modifier.size(40.dp)) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = TijoriColors.Ink)
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text("Tally & SMS Radar", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
-                Text("NMB · Laxmi Sunrise · eSewa · Khalti · Nabil CC", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                Text("Tally", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Ink)
+                Text("Statements & SMS watch", fontSize = 12.sp, color = TijoriColors.TextDim)
+            }
+            IconButton(onClick = { showTallySettings = true }, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Rounded.Settings, contentDescription = "Tally settings", tint = TijoriColors.TextDim)
             }
         }
 
         // Sub-tab switcher
-        Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(TijoriDimens.FullPill), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
             Row(modifier = Modifier.padding(3.dp)) {
                 val unmatchedSmsCnt = smsAlerts.count { it.status == "UNMATCHED" }
                 listOf(0 to "Statements", 1 to "SMS Radar${if (unmatchedSmsCnt > 0) " ($unmatchedSmsCnt)" else ""}").forEach { (idx, lbl) ->
@@ -88,10 +191,10 @@ fun TallyScreen(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (active) TijoriColors.SegActive else TijoriColors.SurfaceV2)
+                            .clip(RoundedCornerShape(TijoriDimens.FullPill))
+                            .background(if (active) TijoriColors.SegActive else TijoriColors.Surface)
                             .clickable { subTab = idx }
-                            .padding(vertical = 8.dp),
+                            .padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(lbl, fontSize = 12.5.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) TijoriColors.Ink else TijoriColors.TextDim)
@@ -100,35 +203,9 @@ fun TallyScreen(
             }
         }
 
-        // Live ATM Cash Envelope Card (only shown when active!)
-        if (atmStatus.hasActiveEnvelope) {
-            Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("ATM Cash Envelope", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Free)
-                        Text(
-                            if (atmStatus.remainingCash >= 0) "${fmtRs(atmStatus.remainingCash)} left (excluded from Bank tally)"
-                            else "Overdrawn by ${fmtRs(abs(atmStatus.remainingCash))} — log ATM withdrawal",
-                            fontSize = 13.sp,
-                            color = TijoriColors.Ink
-                        )
-                    }
-                    if (atmStatus.remainingCash > 0.5) {
-                        OutlinedButton(onClick = { vm.closeAtmEnvelope() }, shape = RoundedCornerShape(999.dp)) {
-                            Text("Close", fontSize = 12.sp, color = TijoriColors.Ink)
-                        }
-                    }
-                }
-            }
-        }
-
         if (subTab == 0) {
             // ── WEEKLY & MONTHLY CC STATEMENT TALLY ──
-            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+            Surface(shape = RoundedCornerShape(TijoriDimens.CardRadius), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -167,22 +244,6 @@ fun TallyScreen(
                                 }
                             }
                         }
-                    }
-
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Auto-delete originals after import", fontSize = 12.5.sp, color = TijoriColors.Ink)
-                            Text("Cleans Downloads once confirmed in Tijori", fontSize = 11.sp, color = TijoriColors.TextDim)
-                        }
-                        Switch(checked = autoDelete, onCheckedChange = { vm.setAutoDeleteStatements(it) })
-                    }
-
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Partial-upload safe mode", fontSize = 12.5.sp, color = TijoriColors.Ink)
-                            Text("Ignore Tijori entries from banks you skipped", fontSize = 11.sp, color = TijoriColors.TextDim)
-                        }
-                        Switch(checked = partialMode, onCheckedChange = { vm.setTallyPartialMode(it) })
                     }
 
                     savedBatch?.let { b ->
@@ -384,7 +445,7 @@ fun TallyScreen(
                         }
                         Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(p.kind.replace("_", " "), fontSize = 10.5.sp, color = TijoriColors.Free, fontWeight = FontWeight.Bold)
+                                Text(p.kind.replace("_", " "), fontSize = 11.5.sp, color = TijoriColors.Free, fontWeight = FontWeight.Bold)
                                 Text(p.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
                                 if (p.detail.isNotBlank()) Text(p.detail, fontSize = 12.5.sp, color = TijoriColors.TextDim)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -507,88 +568,35 @@ fun TallyScreen(
         } else {
             // ── LIVE SMS RADAR ──
             val hasSmsPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
-            var smsLiveEnabled by remember { mutableStateOf(vm.repo.isSmsRadarEnabled()) }
-            var ownPhoneTxt by remember { mutableStateOf(vm.repo.getOwnPhoneNumbersRaw()) }
-
-            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Quiet SMS Watch (OTPs blocked)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
-                            Text("Silent all day · 8:30 PM lock-screen buttons only if you forgot to log", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                        }
-                        Switch(checked = smsLiveEnabled, onCheckedChange = { smsLiveEnabled = it; vm.setSmsRadarEnabled(it) })
-                    }
-
-                    if (!hasSmsPerm) {
-                        Surface(shape = RoundedCornerShape(12.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("Sideloaded APK SMS Setup (One UI):", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Committed)
-                                Text("1. Tap Open App Info → tap ⋮ (top right) → Allow restricted settings.\n2. Return here and tap Grant SMS.", fontSize = 11.5.sp, color = TijoriColors.TextDim, lineHeight = 16.sp)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            try {
-                                                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
-                                            } catch (ignored: Exception) {}
-                                        },
-                                        shape = RoundedCornerShape(999.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) { Text("Open App Info", fontSize = 12.sp, color = TijoriColors.Ink) }
-                                    Button(
-                                        onClick = onRequestSmsPermission,
-                                        shape = RoundedCornerShape(999.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
-                                        modifier = Modifier.weight(1f)
-                                    ) { Text("Grant SMS", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
-                                }
-                            }
-                        }
-                    } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { vm.runDailySmsAuditNow() },
-                                shape = RoundedCornerShape(999.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
-                                modifier = Modifier.weight(1.2f)
-                            ) { Text("Auto Scan + AI Check", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
-                            OutlinedButton(onClick = { vm.scanSmsInbox(30) }, shape = RoundedCornerShape(999.dp), modifier = Modifier.weight(0.8f)) {
-                                Text("Scan 30d", fontSize = 12.sp, color = TijoriColors.Ink)
-                            }
-                        }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = ownPhoneTxt,
-                            onValueChange = { ownPhoneTxt = it },
-                            label = { Text("Your mobile no. (for own eSewa loads)", fontSize = 11.sp) },
-                            placeholder = { Text("e.g. 9848032374", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = { vm.saveOwnPhoneNumbers(ownPhoneTxt) },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.SegActive, contentColor = TijoriColors.Ink),
-                            modifier = Modifier.height(52.dp)
-                        ) { Text("Save", fontSize = 12.5.sp) }
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            try {
-                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                            } catch (ignored: Exception) {}
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.fillMaxWidth()
+            if (!hasSmsPerm) {
+                Surface(
+                    onClick = { showTallySettings = true },
+                    shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                    color = TijoriColors.Surface,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp), tint = TijoriColors.Free)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Enable eSewa / Khalti / Bank Notification Capture", fontSize = 11.5.sp, color = TijoriColors.Ink)
+                        Text("SMS permission needed — tap to set up", fontSize = 13.sp, color = TijoriColors.Committed, modifier = Modifier.weight(1f))
+                        Icon(Icons.Rounded.Settings, contentDescription = "Open settings", tint = TijoriColors.Committed, modifier = Modifier.size(18.dp))
                     }
+                }
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { vm.runDailySmsAuditNow() },
+                        shape = RoundedCornerShape(TijoriDimens.FullPill),
+                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
+                        modifier = Modifier.weight(1.2f).height(46.dp)
+                    ) { Text("Auto Scan + AI Check", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold) }
+                    OutlinedButton(
+                        onClick = { vm.scanSmsInbox(30) },
+                        shape = RoundedCornerShape(TijoriDimens.FullPill),
+                        modifier = Modifier.weight(0.8f).height(46.dp)
+                    ) { Text("Scan 30d", fontSize = 12.5.sp, color = TijoriColors.Ink) }
                 }
             }
 
@@ -598,12 +606,12 @@ fun TallyScreen(
                     Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
                         Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(p.kind.replace("_", " "), fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Free)
+                                Text(p.kind.replace("_", " "), fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Free)
                                 Text(p.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
                                 if (p.detail.isNotBlank()) Text(p.detail, fontSize = 12.sp, color = TijoriColors.TextDim)
                             }
-                            IconButton(onClick = { vm.dismissSmsAiProposal(idx) }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                            IconButton(onClick = { vm.dismissSmsAiProposal(idx) }, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -651,7 +659,7 @@ fun TallyScreen(
             }
         }
 
-        Spacer(Modifier.height(76.dp))
+        Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
     }
 
     // Merchant / Phone Auto-Learning Alias Dialog

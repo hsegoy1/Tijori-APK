@@ -42,12 +42,15 @@ object QrCardHelper {
             EncodeHintType.MARGIN to 2
         )
         val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, qrSizePx, qrSizePx, hints)
-        val qrBitmap = Bitmap.createBitmap(qrSizePx, qrSizePx, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(qrSizePx * qrSizePx)
         for (y in 0 until qrSizePx) {
+            val offset = y * qrSizePx
             for (x in 0 until qrSizePx) {
-                qrBitmap.setPixel(x, y, if (matrix.get(x, y)) Color.BLACK else Color.WHITE)
+                pixels[offset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
             }
         }
+        val qrBitmap = Bitmap.createBitmap(qrSizePx, qrSizePx, Bitmap.Config.ARGB_8888)
+        qrBitmap.setPixels(pixels, 0, qrSizePx, 0, 0, qrSizePx, qrSizePx)
 
         val padX = 56
         val padTop = 64

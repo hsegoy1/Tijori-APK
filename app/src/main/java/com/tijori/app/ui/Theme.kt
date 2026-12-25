@@ -34,9 +34,9 @@ object TijoriColors {
     val KitchenBorder = Color(0xFFE5A14B)
     val ChartBarMuted = Color(0xFF343B45)
     val GridLine = Color(0x0FFFFFFF)
-    // Insights v2 tokens (Section 3)
-    val SurfaceV2 = Color(0xFF15181C)
-    val Ink = Color(0xFFE8E6E1)
+    // Unified v2.7 tokens (eliminate near-duplicate dark grays and text colors)
+    val SurfaceV2 = Surface
+    val Ink = TextBright
     val Free = Color(0xFF6FB98F)
     val Committed = Color(0xFFE0A84E)
     val Owed = Color(0xFF7EA6D9)
@@ -44,9 +44,12 @@ object TijoriColors {
 
 object TijoriDimens {
     val CardRadius = 24.dp
+    val RowRadius = 14.dp
     val PillRadius = 14.dp
+    val FullPill = 999.dp
     val ScreenPad = 16.dp
-    val CardGap = 12.dp
+    val CardGap = 14.dp
+    val BottomNavClearance = 92.dp
 }
 
 private val TijoriDarkScheme = darkColorScheme(
