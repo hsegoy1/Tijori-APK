@@ -17,6 +17,20 @@ android {
         versionName = "2.5.0"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val customKeystorePath = System.getenv("ANDROID_DEBUG_KEYSTORE")
+                ?: "${System.getProperty("user.home")}/.android/debug.keystore"
+            val customKeystore = file(customKeystorePath)
+            if (customKeystore.exists()) {
+                storeFile = customKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -24,6 +38,7 @@ android {
         }
         debug {
             isDebuggable = true
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
