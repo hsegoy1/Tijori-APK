@@ -45,6 +45,7 @@ import com.tijori.app.data.*
 import com.tijori.app.ui.TabularNumStyle
 import com.tijori.app.ui.TijoriColors
 import com.tijori.app.ui.TijoriTheme
+import com.tijori.app.ui.rememberThumbnailBitmap
 import kotlinx.coroutines.launch
 import java.io.File
 
