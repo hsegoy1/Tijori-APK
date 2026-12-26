@@ -609,12 +609,23 @@ object StatementParser {
             val amt = parseNum(m.groupValues[5])
             if (amt <= 0.0) continue
 
-            val isPaymentCredit = rawDesc.contains("Payment Credit", ignoreCase = true) || rawDesc.contains("Payment Received", ignoreCase = true)
+            val isPaymentCredit = rawDesc.contains("Payment Credit", ignoreCase = true) ||
+                rawDesc.contains("Payment Received", ignoreCase = true)
+            val isRefundOrCb = isCashbackOrRefundDesc(rawDesc) ||
+                rawDesc.contains("reversal", ignoreCase = true) ||
+                rawDesc.contains("credit adjustment", ignoreCase = true)
+            val isCreditRow = isPaymentCredit || isRefundOrCb
             val cleanDesc = rawDesc
-                .replace(Regex("^Card number:\\s*[0-9*xX]+,\\s*(?:Purchase|Payment),\\s*", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("^Card number:\\s*[0-9*xX]+,\\s*(?:Purchase|Payment|Refund|Credit),\\s*", RegexOption.IGNORE_CASE), "")
                 .replace(Regex(",\\s*\\d{6,}$"), "")
                 .trim()
-                .ifBlank { if (isPaymentCredit) "Card Payment Credit" else "Card Purchase" }
+                .ifBlank {
+                    when {
+                        isPaymentCredit -> "Card Payment Credit"
+                        isRefundOrCb -> "Card Refund / Cashback"
+                        else -> "Card Purchase"
+                    }
+                }
 
             rows.add(
                 StatementRow(
@@ -622,10 +633,11 @@ object StatementParser {
                     sourceName = "Nabil Credit Card",
                     date = txnDateIso,
                     description = cleanDesc,
-                    debit = if (!isPaymentCredit) amt else 0.0,
-                    credit = if (isPaymentCredit) amt else 0.0,
+                    debit = if (!isCreditRow) amt else 0.0,
+                    credit = if (isCreditRow) amt else 0.0,
                     referenceId = ref,
-                    isBankFee = isFeeDescription(cleanDesc)
+                    isBankFee = isFeeDescription(cleanDesc),
+                    isCashbackOrRefund = isRefundOrCb && !isPaymentCredit
                 )
             )
         }

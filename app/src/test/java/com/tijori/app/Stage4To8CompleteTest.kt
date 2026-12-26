@@ -254,7 +254,9 @@ class Stage4To8CompleteTest {
         assertEquals(2, session.unloggedBankFees.size)
         assertEquals(0, session.missingInTijori.size)
         assertTrue(session.missingOnStatement.isEmpty())
-        // Combined closing balance = 593,256.22 + 757.07 + 19.35 = 594,032.64
-        assertEquals(594032.64, session.combinedClosingBalance!!, 0.01)
+        // Date-aligned to asOf = 2026-12-15 (earliest statement max date):
+        // NMB 593,256.22 + Laxmi (757.07 + 250.00 debit on Dec 21) + eSewa 19.35 = 594,282.64
+        assertEquals("2026-12-15", session.balanceAsOfDate)
+        assertEquals(594282.64, session.combinedClosingBalance!!, 0.01)
     }
 }

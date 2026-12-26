@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 
 package com.tijori.app.ui
 
@@ -7,14 +7,17 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -29,6 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.tijori.app.data.AiDetectiveProposal
 import com.tijori.app.data.AtmCashEngine
 import com.tijori.app.data.fmtRs
 import kotlin.math.abs
@@ -44,7 +48,6 @@ fun TallyScreen(
     val entries by vm.entries.collectAsState()
     val uploaded by vm.uploadedStatements.collectAsState()
     val session by vm.tallySession.collectAsState()
-    val tallyDays by vm.tallyDays.collectAsState()
     val partialMode by vm.tallyPartialMode.collectAsState()
     val autoDelete by vm.autoDeleteStatements.collectAsState()
     val isRunningAi by vm.isRunningTallyAi.collectAsState()
@@ -53,10 +56,10 @@ fun TallyScreen(
     val savedBatch by vm.savedStatementBatch.collectAsState()
     val hidden by vm.privacyHidden.collectAsState()
 
-    val atmStatus = remember(entries) { AtmCashEngine.computeEnvelopeStatus(entries) }
     var subTab by remember { mutableStateOf(0) } // 0 = Weekly & CC Statements, 1 = SMS Radar
     var aliasingTarget by remember { mutableStateOf<Pair<String, String>?>(null) } // Pair(rawDesc, phone)
     var showTallySettings by remember { mutableStateOf(false) }
+    var showMatchedExpanded by remember { mutableStateOf(false) }
 
     if (showTallySettings) {
         val hasSmsPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
@@ -221,125 +224,273 @@ fun TallyScreen(
 
                     Button(
                         onClick = onPickStatementsClick,
-                        shape = RoundedCornerShape(999.dp),
+                        shape = RoundedCornerShape(TijoriDimens.FullPill),
                         colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
                         modifier = Modifier.fillMaxWidth().height(46.dp)
                     ) {
                         Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (uploaded.isEmpty()) "Select PDF / XLSX / CC Image" else "+ Add More Files (${uploaded.size} loaded)", fontWeight = FontWeight.SemiBold)
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(7 to "Last 7d", 14 to "14d", 30 to "30d").forEach { (d, lbl) ->
-                            val sel = tallyDays == d
-                            Surface(
-                                onClick = { vm.setTallyDays(d) },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (sel) TijoriColors.SegActive else TijoriColors.Bg,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                    Text(lbl, fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) TijoriColors.Ink else TijoriColors.TextDim)
-                                }
-                            }
-                        }
+                        Text(if (uploaded.isEmpty()) "Select PDF / XLSX / CC Image" else "+ Add More Files (${uploaded.size})", fontWeight = FontWeight.SemiBold)
                     }
 
                     savedBatch?.let { b ->
                         val statusTxt = when (b.aiStatus) {
-                            "DONE" -> "Saved locally · Audited by ${b.aiModelUsed.ifBlank { "Heavy AI" }} ✓"
-                            "PENDING_AI" -> "Saved locally · Queued for off-peak Helium / Hydrogen / Nemotron audit"
+                            "DONE" -> "Audited by ${b.aiModelUsed.ifBlank { "AI" }} ✓"
+                            "PENDING_AI" -> "Saved locally · queued for off-peak AI audit"
                             else -> "Saved locally"
                         }
-                        Text(statusTxt, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (b.aiStatus == "DONE") TijoriColors.Free else TijoriColors.Committed)
-                    }
-
-                    if (uploaded.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            uploaded.forEach { st ->
-                                val balStr = st.closingBalance?.let { if (hidden) " · Bal • • •" else " · Bal ${fmtRs(it)}" } ?: ""
-                                Text("• ${st.sourceName} (${st.rows.size} rows$balStr)", fontSize = 12.sp, color = TijoriColors.Free)
-                            }
-                        }
+                        Text(statusTxt, style = MaterialTheme.typography.bodySmall, color = if (b.aiStatus == "DONE") TijoriColors.Free else TijoriColors.Committed)
                     }
                 }
             }
 
             session?.let { s ->
-                // Continuity Watermark + First-Drift Breakpoint + Pooled Closing Balance Card
-                Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+                val unmatchedRowIds = (s.missingInTijori + s.unloggedBankFees).map { it.id }.toSet()
+                val shownAiIndices = HashSet<Int>()
+
+                fun aiForRow(rowId: String): Pair<Int, AiDetectiveProposal>? {
+                    val idx = s.aiProposals.indexOfFirst { it.statementRowId == rowId }
+                    return if (idx >= 0) { shownAiIndices.add(idx); idx to s.aiProposals[idx] } else null
+                }
+
+                fun aiForEntry(entryId: String): Pair<Int, AiDetectiveProposal>? {
+                    val idx = s.aiProposals.indexOfFirst { it.entryId == entryId && it.statementRowId !in unmatchedRowIds }
+                    return if (idx >= 0) { shownAiIndices.add(idx); idx to s.aiProposals[idx] } else null
+                }
+
+                Surface(shape = RoundedCornerShape(TijoriDimens.CardRadius), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Matched ${s.matched.size}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Free)
-                            Text("Internal ${s.selfTransfersCancelled.size}", fontSize = 12.sp, color = TijoriColors.TextDim)
-                            if (s.refundCashbackPaired.isNotEmpty()) {
-                                Text("Refund/CB ${s.refundCashbackPaired.size}", fontSize = 12.sp, color = TijoriColors.Owed)
-                            }
-                            val revCnt = s.missingInTijori.size + s.unloggedBankFees.size + s.amountMismatches.size + s.missingOnStatement.size
-                            Text("Review $revCnt", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = if (revCnt == 0) TijoriColors.Free else TijoriColors.Committed)
-                        }
+                        Text(
+                            text = "${s.sourceNames.joinToString(" · ")}  ·  ${s.windowStart} → ${s.windowEnd}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TijoriColors.TextDim
+                        )
 
-                        // Continuity Watermark Checks
-                        s.watermarkChecks.filter { it.status != "FIRST_RUN" }.forEach { wm ->
-                            Text(
-                                text = "${wm.sourceName}: ${wm.detail}",
-                                fontSize = 11.5.sp,
-                                color = if (wm.status == "CONTINUOUS") TijoriColors.Free else TijoriColors.Committed
-                            )
-                        }
-
-                        // First-Drift Breakpoint Pinpointing!
-                        if (s.firstDriftDetail.isNotBlank()) {
-                            Surface(shape = RoundedCornerShape(12.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
-                                Row(modifier = Modifier.padding(10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Flag, contentDescription = null, tint = TijoriColors.Committed, modifier = Modifier.size(16.dp))
-                                    Text(s.firstDriftDetail, fontSize = 12.sp, color = TijoriColors.Ink, lineHeight = 16.sp)
+                        s.closingBalanceGap?.let { gap ->
+                            val isBalanced = abs(gap) < 1.0
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = if (isBalanced) "Balanced" else "Unexplained",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    color = if (isBalanced) TijoriColors.Free else TijoriColors.Committed
+                                )
+                                if (isBalanced) {
+                                    Text("Rs 0 ✓", style = TabularNumStyle.copy(fontSize = TijoriTypeScale.Title, fontWeight = FontWeight.Bold), color = TijoriColors.Free)
+                                } else {
+                                    QuickPeekAmount(
+                                        amount = abs(gap),
+                                        masked = hidden,
+                                        style = TabularNumStyle.copy(fontSize = TijoriTypeScale.Title, fontWeight = FontWeight.Bold),
+                                        color = TijoriColors.Committed
+                                    )
                                 }
                             }
-                        }
-
-                        if (s.combinedClosingBalance != null) {
-                            HorizontalDivider(color = TijoriColors.Hairline)
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Combined statements", fontSize = 12.5.sp, color = TijoriColors.TextDim)
-                                QuickPeekAmount(s.combinedClosingBalance, masked = hidden, style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Ink)
-                            }
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Tijori Bank balance", fontSize = 12.5.sp, color = TijoriColors.TextDim)
-                                QuickPeekAmount(s.tijoriBankBalance, masked = hidden, style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Ink)
-                            }
-                            s.closingBalanceGap?.let { gap ->
-                                val gapCol = if (abs(gap) < 1.0) TijoriColors.Free else TijoriColors.Committed
+                            if (s.balanceAsOfDate.isNotBlank()) {
                                 Text(
-                                    text = if (abs(gap) < 1.0) "Pooled Bank balanced ✓" else "Pooled gap: ${fmtRs(gap, false)}",
-                                    style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold),
-                                    color = gapCol
+                                    text = "As of ${s.balanceAsOfDate} · Bank ${fmtRs(s.combinedClosingBalance ?: 0.0, masked = hidden)} vs Tijori ${fmtRs(s.tijoriBankBalance, masked = hidden)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TijoriColors.TextDim
                                 )
                             }
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            if (s.missingInTijori.isNotEmpty() || s.missingOnStatement.isNotEmpty()) {
-                                OutlinedButton(
-                                    onClick = { vm.runAiTallyDetective() },
-                                    enabled = !isRunningAi,
-                                    shape = RoundedCornerShape(999.dp),
-                                    modifier = Modifier.weight(1f).height(42.dp)
-                                ) {
-                                    Text(if (isRunningAi) "Auditing…" else "Heavy AI Audit", fontSize = 12.sp, color = TijoriColors.Ink)
+                        if (s.closingBalanceDivergenceWarning.isNotBlank()) {
+                            Text(s.closingBalanceDivergenceWarning, style = MaterialTheme.typography.bodySmall, color = TijoriColors.Committed)
+                        }
+
+                        s.watermarkChecks.filter { it.status == "GAP_DETECTED" }.forEach { wm ->
+                            Text("${wm.sourceName}: ${wm.detail}", style = MaterialTheme.typography.bodySmall, color = TijoriColors.Committed)
+                        }
+
+                        if (s.firstDriftDetail.isNotBlank()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.Flag, contentDescription = null, tint = TijoriColors.Committed, modifier = Modifier.size(15.dp))
+                                Text(s.firstDriftDetail, style = MaterialTheme.typography.bodySmall, color = TijoriColors.Text)
+                            }
+                        }
+
+                        // Unified exception list
+                        val hasAnyException = s.unloggedBankFees.isNotEmpty() || s.missingInTijori.isNotEmpty() ||
+                            s.subsetSuggestions.isNotEmpty() || s.amountMismatches.isNotEmpty() || s.missingOnStatement.isNotEmpty()
+
+                        if (hasAnyException) {
+                            HorizontalDivider(color = TijoriColors.Hairline)
+
+                            // Confirmable 2–3 entry subset-sum suggestions
+                            s.subsetSuggestions.forEach { sug ->
+                                val noteSummary = sug.entries.joinToString(" + ") { "${it.note.take(14).ifBlank { it.category }} (${fmtRs(it.totalAmount ?: it.amount, false)})" }
+                                TallyExceptionRow(
+                                    title = sug.statementRow.description,
+                                    amountLabel = "${if (sug.statementRow.direction == "CREDIT") "+" else "−"}${fmtRs(sug.statementRow.amount, false)}",
+                                    dateMeta = "${sug.statementRow.date} · Matches $noteSummary",
+                                    aiNote = aiForRow(sug.statementRow.id)?.second?.detail,
+                                    actionLabel = "Link ${sug.entries.size}",
+                                    onAction = { vm.confirmTallySubsetSuggestion(sug.statementRow, sug.entries.map { it.id }) },
+                                    onIgnore = { vm.ignoreTallyStatementRow(sug.statementRow) }
+                                )
+                                HorizontalDivider(color = TijoriColors.Hairline)
+                            }
+
+                            // Missing statement rows (on bank/wallet, not yet in Tijori)
+                            s.missingInTijori.forEach { row ->
+                                val aiPair = aiForRow(row.id)
+                                val timePart = if (row.timeLabel.isNotBlank()) " · ${row.timeLabel}" else ""
+                                TallyExceptionRow(
+                                    title = row.description,
+                                    amountLabel = "${if (row.direction == "CREDIT") "+" else "−"}${fmtRs(row.amount, false)}",
+                                    dateMeta = "${row.sourceName} · ${row.date}$timePart",
+                                    aiNote = aiPair?.second?.let { it.title + if (it.detail.isNotBlank()) " — ${it.detail}" else "" },
+                                    actionLabel = "Add",
+                                    onAction = { vm.logTallyStatementRow(row) },
+                                    onIgnore = { vm.ignoreTallyStatementRow(row) },
+                                    onRenameAlias = { aliasingTarget = row.description to row.counterpartyPhone }
+                                )
+                                HorizontalDivider(color = TijoriColors.Hairline)
+                            }
+
+                            // Micro bank fees (individual Ignore + bulk Add option)
+                            if (s.unloggedBankFees.isNotEmpty()) {
+                                val feeTotal = s.unloggedBankFees.sumOf { it.amount }
+                                TallyExceptionRow(
+                                    title = if (s.unloggedBankFees.size == 1) "Bank fee" else "${s.unloggedBankFees.size} bank fees",
+                                    amountLabel = "−${fmtRs(feeTotal, false)}",
+                                    dateMeta = s.unloggedBankFees.take(2).joinToString(" · ") { "${it.date} ${it.sourceName}" },
+                                    aiNote = null,
+                                    actionLabel = "Add",
+                                    onAction = { vm.logAllBankFees() },
+                                    onIgnore = { s.unloggedBankFees.forEach { vm.ignoreTallyStatementRow(it) } }
+                                )
+                                HorizontalDivider(color = TijoriColors.Hairline)
+                            }
+
+                            // Amount mismatches
+                            s.amountMismatches.forEach { mm ->
+                                val aiPair = aiForEntry(mm.entry.id)
+                                TallyExceptionRow(
+                                    title = mm.entry.note.ifBlank { mm.statementRow.description },
+                                    amountLabel = fmtRs(mm.statementRow.amount, false),
+                                    dateMeta = "${mm.statementRow.date} · Tijori ${fmtRs(mm.entry.totalAmount ?: mm.entry.amount, false)} (${mm.hint})",
+                                    aiNote = aiPair?.second?.detail,
+                                    actionLabel = "Adjust",
+                                    onAction = { vm.adjustEntryFromTally(mm.entry.id, mm.statementRow.amount) },
+                                    onIgnore = { vm.ignoreTallyStatementRow(mm.statementRow) }
+                                )
+                                HorizontalDivider(color = TijoriColors.Hairline)
+                            }
+
+                            // In Tijori only (Delete is behind long-press with Undo!)
+                            s.missingOnStatement.forEach { e ->
+                                val aiPair = aiForEntry(e.id)
+                                TallyExceptionRow(
+                                    title = e.note.ifBlank { e.category },
+                                    amountLabel = fmtRs(e.totalAmount ?: e.amount, false),
+                                    dateMeta = "${e.date} · In Tijori only · Hold to delete",
+                                    aiNote = aiPair?.second?.let { it.title + if (it.detail.isNotBlank()) " — ${it.detail}" else "" },
+                                    actionLabel = "Move CC",
+                                    onAction = { vm.moveEntryToCcFromTally(e.id) },
+                                    onLongPress = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        vm.deleteEntryFromTally(e.id)
+                                    }
+                                )
+                                HorizontalDivider(color = TijoriColors.Hairline)
+                            }
+                        }
+
+                        // Any unlinked AI notes
+                        val remainingAi = s.aiProposals.mapIndexedNotNull { idx, p -> if (idx !in shownAiIndices) idx to p else null }
+                        if (remainingAi.isNotEmpty()) {
+                            remainingAi.forEach { (idx, p) ->
+                                val cta = when (p.kind) {
+                                    "MISSING_IN_TIJORI" -> "Add"
+                                    "LINK_PAIR" -> "Apply"
+                                    "WRONG_ACCOUNT" -> "Move CC"
+                                    else -> ""
+                                }
+                                TallyExceptionRow(
+                                    title = p.title,
+                                    amountLabel = p.suggestedAmount?.let { fmtRs(it, false) }.orEmpty(),
+                                    dateMeta = p.kind.replace("_", " "),
+                                    aiNote = p.detail.takeIf { it.isNotBlank() },
+                                    actionLabel = cta.ifBlank { "Dismiss" },
+                                    onAction = {
+                                        if (cta.isNotBlank()) vm.applyStatementAiProposal(p, idx)
+                                        else vm.dismissStatementAiProposal(idx)
+                                    },
+                                    onIgnore = if (cta.isNotBlank()) ({ vm.dismissStatementAiProposal(idx) }) else null
+                                )
+                                HorizontalDivider(color = TijoriColors.Hairline)
+                            }
+                        }
+
+                        // Expandable matched summary row
+                        val extraSummary = buildList {
+                            if (s.selfTransfersCancelled.isNotEmpty()) add("${s.selfTransfersCancelled.size} internal")
+                            if (s.refundCashbackPaired.isNotEmpty()) add("${s.refundCashbackPaired.size} refund/CB")
+                            if (s.ignoredCount > 0) add("${s.ignoredCount} ignored")
+                        }.joinToString(" · ")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(TijoriDimens.RowRadius))
+                                .clickable { showMatchedExpanded = !showMatchedExpanded }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "✓ ${s.matched.size} matched" + if (extraSummary.isNotBlank()) " · $extraSummary" else "",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = TijoriColors.Free
+                            )
+                            Icon(
+                                if (showMatchedExpanded) Icons.Rounded.ExpandLess else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = TijoriColors.TextDim
+                            )
+                        }
+                        AnimatedVisibility(visible = showMatchedExpanded) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                s.matched.forEach { mp ->
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(
+                                            "${mp.statementRow.description.take(28)} · ${mp.matchReason}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = TijoriColors.TextDim,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            fmtRs(mp.statementRow.amount, false),
+                                            style = TabularNumStyle.copy(fontSize = TijoriTypeScale.Meta),
+                                            color = TijoriColors.TextDim
+                                        )
+                                    }
                                 }
                             }
-                            Button(
-                                onClick = {
-                                    val cleanZero = vm.finishWeeklyTally()
-                                    if (cleanZero) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
-                                modifier = Modifier.weight(1f).height(42.dp)
+                        }
+
+                        // Single primary action: Finish week
+                        Button(
+                            onClick = {
+                                val cleanZero = vm.finishWeeklyTally()
+                                if (cleanZero) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            },
+                            shape = RoundedCornerShape(TijoriDimens.FullPill),
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
+                            modifier = Modifier.fillMaxWidth().height(46.dp)
+                        ) {
+                            Text("Finish week", fontWeight = FontWeight.SemiBold)
+                        }
+
+                        if (s.missingInTijori.isNotEmpty() || s.missingOnStatement.isNotEmpty()) {
+                            TextButton(
+                                onClick = { vm.runAiTallyDetective() },
+                                enabled = !isRunningAi,
+                                modifier = Modifier.align(Alignment.CenterHorizontally)
                             ) {
-                                Text("Finish Week & Purge", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(if (isRunningAi) "Auditing…" else "Ask AI to investigate", style = MaterialTheme.typography.bodySmall, color = TijoriColors.TextDim)
                             }
                         }
                     }
@@ -347,219 +498,53 @@ fun TallyScreen(
 
                 // Monthly Nabil Credit Card Statement Reconciliation Card!
                 s.ccSummary?.let { cc ->
-                    Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+                    Surface(shape = RoundedCornerShape(TijoriDimens.CardRadius), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Nabil Credit Card Statement", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Committed)
-                                if (cc.dueDate.isNotBlank()) Text("Due ${cc.dueDate}", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Due)
+                                Text("Nabil Credit Card", style = MaterialTheme.typography.titleMedium, color = TijoriColors.Committed)
+                                if (cc.dueDate.isNotBlank()) Text("Due ${cc.dueDate}", style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold), color = TijoriColors.Due)
                             }
                             Text(
-                                "Statement ${fmtRs(cc.totalOutstanding)} · Min pay ${fmtRs(cc.minimumPayment)} · Tijori CC ${fmtRs(cc.tijoriCcDue)}",
-                                style = TabularNumStyle.copy(fontSize = 12.5.sp),
+                                "Statement ${fmtRs(cc.totalOutstanding)} · Min ${fmtRs(cc.minimumPayment)} · Tijori CC ${fmtRs(cc.tijoriCcDue)}",
+                                style = TabularNumStyle.copy(fontSize = TijoriTypeScale.Meta),
                                 color = TijoriColors.Ink
                             )
                             if (cc.interestCharges > 0.0 || cc.feesCharges > 0.0) {
                                 Text(
-                                    "Alert: Interest ${fmtRs(cc.interestCharges)} · Fees ${fmtRs(cc.feesCharges)} detected!",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
+                                    "Interest ${fmtRs(cc.interestCharges)} · Fees ${fmtRs(cc.feesCharges)}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
                                     color = TijoriColors.Due
                                 )
                             }
                             Text(
-                                "Matched ${cc.matchedCount} · Missing swipes ${cc.missingCardSwipes.size} · Missing payments ${cc.missingPayments.size}",
-                                fontSize = 12.sp,
+                                "✓ ${cc.matchedCount} matched · ${cc.missingCardSwipes.size} swipes · ${cc.missingPayments.size} credits",
+                                style = MaterialTheme.typography.bodySmall,
                                 color = TijoriColors.TextDim
                             )
                             cc.missingCardSwipes.forEach { row ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(TijoriColors.Bg).padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(row.description, fontSize = 13.sp, color = TijoriColors.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text("${row.date} · ${fmtRs(row.amount)}", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                                    }
-                                    Surface(onClick = { vm.logCcStatementSwipe(row) }, shape = RoundedCornerShape(999.dp), color = TijoriColors.Free) {
-                                        Text("+ Log CC", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Bg, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
-                                    }
-                                }
+                                HorizontalDivider(color = TijoriColors.Hairline)
+                                TallyExceptionRow(
+                                    title = row.description,
+                                    amountLabel = fmtRs(row.amount, false),
+                                    dateMeta = row.date,
+                                    aiNote = null,
+                                    actionLabel = "Add",
+                                    onAction = { vm.logCcStatementSwipe(row) },
+                                    onIgnore = { vm.ignoreTallyStatementRow(row) }
+                                )
                             }
                             cc.missingPayments.forEach { row ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(TijoriColors.Bg).padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("Payment Credit", fontSize = 13.sp, color = TijoriColors.Free)
-                                        Text("${row.date} · ${fmtRs(row.amount)}", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                                    }
-                                    Surface(onClick = { vm.logCcStatementSwipe(row) }, shape = RoundedCornerShape(999.dp), color = TijoriColors.SegActive) {
-                                        Text("+ Log CC Pay", fontSize = 11.5.sp, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // One-Tap Micro-Fee Bundle Card!
-                if (s.unloggedBankFees.isNotEmpty()) {
-                    val feeTotal = s.unloggedBankFees.sumOf { it.amount }
-                    Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("${s.unloggedBankFees.size} bank/transfer fee(s) detected", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
-                                    Text(
-                                        s.unloggedBankFees.take(3).joinToString(", ") { "${it.sourceName} ${fmtRs(it.amount)}" },
-                                        fontSize = 11.5.sp,
-                                        color = TijoriColors.TextDim
-                                    )
-                                }
-                                Button(
-                                    onClick = { vm.logAllBankFees() },
-                                    shape = RoundedCornerShape(999.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
-                                    contentPadding = PaddingValues(horizontal = 13.dp, vertical = 6.dp)
-                                ) {
-                                    Text("Log all (${fmtRs(feeTotal)})", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Actionable AI Detective Clues (1-tap Apply + Dismiss!)
-                if (s.aiProposals.isNotEmpty()) {
-                    Text("AI Detective Clues (${s.aiProposals.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Free)
-                    s.aiProposals.forEachIndexed { idx, p ->
-                        val cta = when (p.kind) {
-                            "MISSING_IN_TIJORI" -> "+ Log"
-                            "LINK_PAIR" -> p.suggestedAmount?.let { "Adjust ${fmtRs(it)}" } ?: "Apply"
-                            "LIKELY_DUPLICATE" -> "Delete duplicate"
-                            "WRONG_ACCOUNT" -> "Move to CC"
-                            else -> ""
-                        }
-                        Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(p.kind.replace("_", " "), fontSize = 11.5.sp, color = TijoriColors.Free, fontWeight = FontWeight.Bold)
-                                Text(p.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
-                                if (p.detail.isNotBlank()) Text(p.detail, fontSize = 12.5.sp, color = TijoriColors.TextDim)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (cta.isNotBlank()) {
-                                        Surface(
-                                            onClick = { vm.applyStatementAiProposal(p, idx) },
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = TijoriColors.Free
-                                        ) {
-                                            Text(cta, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Bg, modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
-                                        }
-                                    }
-                                    Surface(
-                                        onClick = { vm.dismissStatementAiProposal(idx) },
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = TijoriColors.Bg
-                                    ) {
-                                        Text("Dismiss", fontSize = 11.5.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Bucket 1: On Statement, Missing in Tijori (+ Quick Alias button!)
-                if (s.missingInTijori.isNotEmpty()) {
-                    Text("On statement, missing in Tijori (${s.missingInTijori.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Committed)
-                    s.missingInTijori.forEach { row ->
-                        Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(row.description, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    val timePart = if (row.timeLabel.isNotBlank()) " · ${row.timeLabel}" else ""
-                                    Text("${row.sourceName} · ${row.date}$timePart", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                                }
-                                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        "${if (row.direction == "CREDIT") "+" else "−"}${fmtRs(row.amount, false)}",
-                                        style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold),
-                                        color = if (row.direction == "CREDIT") TijoriColors.Free else TijoriColors.Ink
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                        Surface(
-                                            onClick = { aliasingTarget = row.description to row.counterpartyPhone },
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = TijoriColors.Bg
-                                        ) {
-                                            Text("Name", fontSize = 11.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
-                                        }
-                                        Surface(
-                                            onClick = { vm.logTallyStatementRow(row) },
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = TijoriColors.AccentSoft
-                                        ) {
-                                            Text("+ Log", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Bucket 2: Amount Mismatches
-                if (s.amountMismatches.isNotEmpty()) {
-                    Text("Amount mismatches (${s.amountMismatches.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Owed)
-                    s.amountMismatches.forEach { mm ->
-                        Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(mm.entry.note.ifBlank { mm.statementRow.description }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
-                                Text(
-                                    "Tijori ${fmtRs(mm.entry.totalAmount ?: mm.entry.amount, false)} vs ${mm.statementRow.sourceName} ${fmtRs(mm.statementRow.amount, false)} · ${mm.hint}",
-                                    fontSize = 12.sp,
-                                    color = TijoriColors.TextDim
+                                HorizontalDivider(color = TijoriColors.Hairline)
+                                val isRefund = row.isCashbackOrRefund
+                                TallyExceptionRow(
+                                    title = if (isRefund) row.description.ifBlank { "Card Refund" } else "Payment Credit",
+                                    amountLabel = "+${fmtRs(row.amount, false)}",
+                                    dateMeta = if (isRefund) "${row.date} · Refund (lowers CC due)" else row.date,
+                                    aiNote = null,
+                                    actionLabel = if (isRefund) "Add Refund" else "Add Pay",
+                                    onAction = { vm.logCcStatementSwipe(row) },
+                                    onIgnore = { vm.ignoreTallyStatementRow(row) }
                                 )
-                                Button(
-                                    onClick = { vm.adjustEntryFromTally(mm.entry.id, mm.statementRow.amount) },
-                                    shape = RoundedCornerShape(999.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.SegActive, contentColor = TijoriColors.Ink),
-                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                                ) {
-                                    Text("Adjust to ${fmtRs(mm.statementRow.amount)}", fontSize = 12.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Bucket 3: In Tijori, Missing on Statement
-                if (s.missingOnStatement.isNotEmpty()) {
-                    Text("In Tijori Bank, not on uploaded statements (${s.missingOnStatement.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Due)
-                    s.missingOnStatement.forEach { e ->
-                        Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(e.note.ifBlank { e.category }, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Ink)
-                                        Text("${e.date} · ${e.category}", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                                    }
-                                    Text(fmtRs(e.totalAmount ?: e.amount, false), style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Ink)
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Surface(onClick = { vm.moveEntryToCcFromTally(e.id) }, shape = RoundedCornerShape(999.dp), color = TijoriColors.SegActive) {
-                                        Text("Move to CC", fontSize = 11.5.sp, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
-                                    }
-                                    Surface(onClick = { vm.deleteEntryFromTally(e.id) }, shape = RoundedCornerShape(999.dp), color = TijoriColors.DueSoft) {
-                                        Text("Delete", fontSize = 11.5.sp, color = TijoriColors.Due, modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp))
-                                    }
-                                }
                             }
                         }
                     }
@@ -693,3 +678,104 @@ fun TallyScreen(
         )
     }
 }
+
+@Composable
+private fun TallyExceptionRow(
+    title: String,
+    amountLabel: String,
+    dateMeta: String,
+    aiNote: String?,
+    actionLabel: String,
+    onAction: () -> Unit,
+    onIgnore: (() -> Unit)? = null,
+    onRenameAlias: (() -> Unit)? = null,
+    onLongPress: (() -> Unit)? = null
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (onLongPress != null) {
+                    Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)
+                } else Modifier
+            )
+            .padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = TijoriColors.Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 10.dp)
+            )
+            if (amountLabel.isNotBlank()) {
+                Text(
+                    text = amountLabel,
+                    style = TabularNumStyle.copy(fontSize = TijoriTypeScale.Body, fontWeight = FontWeight.SemiBold),
+                    color = if (amountLabel.startsWith("+")) TijoriColors.Free else TijoriColors.Ink
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = dateMeta,
+                style = MaterialTheme.typography.bodySmall,
+                color = TijoriColors.TextDim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (onRenameAlias != null) {
+                    Text(
+                        text = "Name",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TijoriColors.TextDim,
+                        modifier = Modifier.clickable { onRenameAlias() }.padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
+                }
+                Surface(
+                    onClick = onAction,
+                    shape = RoundedCornerShape(TijoriDimens.FullPill),
+                    color = TijoriColors.AccentSoft
+                ) {
+                    Text(
+                        text = actionLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = TijoriColors.Accent,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+                if (onIgnore != null) {
+                    Text(
+                        text = "Ignore",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TijoriColors.TextDim,
+                        modifier = Modifier.clickable { onIgnore() }.padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+        if (!aiNote.isNullOrBlank()) {
+            Text(
+                text = "AI: $aiNote",
+                style = MaterialTheme.typography.bodySmall,
+                color = TijoriColors.Free,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+

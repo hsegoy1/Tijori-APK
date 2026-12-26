@@ -31,6 +31,11 @@ data class TallyAmountMismatch(
     val hint: String
 )
 
+data class TallySubsetSuggestion(
+    val statementRow: StatementRow,
+    val entries: List<Entry>
+)
+
 data class TallySelfTransfer(
     val outRow: StatementRow,
     val inRow: StatementRow?,
@@ -90,7 +95,11 @@ data class TallySessionResult(
     val missingInTijori: List<StatementRow>,
     val missingOnStatement: List<Entry>,
     val amountMismatches: List<TallyAmountMismatch>,
+    val subsetSuggestions: List<TallySubsetSuggestion> = emptyList(),
+    val ignoredCount: Int = 0,
     val combinedClosingBalance: Double?,
+    val balanceAsOfDate: String = "",
+    val closingBalanceDivergenceWarning: String = "",
     val tijoriBankBalance: Double,
     val closingBalanceGap: Double?,
     val perSourceClosings: Map<String, Double>,
@@ -113,6 +122,65 @@ data class TallySessionResult(
  */
 object TallyEngine {
 
+    const val IGNORED_ENTRY_ID = "IGNORED"
+
+    private val MATCH_STOPWORDS = setOf(
+        "paid", "bank", "from", "with", "that", "this", "bill", "card",
+        "load", "food", "sent", "cash", "shop", "into", "your", "have",
+        "fonepay", "payment", "transfer", "esewa", "khalti", "nmb", "laxmi"
+    )
+
+    private val NON_ALNUM = Regex("[^a-z0-9]+")
+
+    /**
+     * Stable row fingerprint that intentionally omits description (merchant aliases change it).
+     */
+    fun fingerprint(row: StatementRow): String {
+        val dr = String.format(Locale.US, "%.2f", row.debit)
+        val cr = String.format(Locale.US, "%.2f", row.credit)
+        val bal = row.balance?.let { String.format(Locale.US, "%.2f", it) }.orEmpty()
+        return listOf(row.sourceName.trim(), row.date.trim(), dr, cr, row.referenceId.trim(), bal)
+            .joinToString("|")
+    }
+
+    /**
+     * Safe closing balance fallback that picks the latest row by date + parsed time rather than assuming sort order.
+     */
+    fun latestRowBalance(st: ParsedStatement): Double? {
+        if (st.closingBalance != null) return st.closingBalance
+        return st.rows.filter { it.balance != null }
+            .maxByOrNull { row ->
+                val mins = parseTimeMinutes(row.timeLabel)
+                String.format(Locale.US, "%s|%04d", row.date, mins)
+            }?.balance
+    }
+
+    private fun parseTimeMinutes(label: String): Int {
+        val m = Regex("(\\d{1,2}):(\\d{2})\\s*(AM|PM)?", RegexOption.IGNORE_CASE).find(label.trim()) ?: return 0
+        var hr = m.groupValues[1].toIntOrNull() ?: return 0
+        val mn = m.groupValues[2].toIntOrNull() ?: return 0
+        val ampm = m.groupValues[3].uppercase(Locale.US)
+        if (ampm == "PM" && hr < 12) hr += 12
+        if (ampm == "AM" && hr == 12) hr = 0
+        return hr * 60 + mn
+    }
+
+    private fun shiftIsoDate(iso: String, deltaDays: Long): String {
+        return try {
+            LocalDate.parse(iso).plusDays(deltaDays).toString()
+        } catch (ignored: Exception) {
+            iso
+        }
+    }
+
+    private fun matchScore(sr: StatementRow, e: Entry): Long {
+        val descLow = sr.description.lowercase(Locale.US)
+        val nameHit = e.note.lowercase(Locale.US)
+            .split(NON_ALNUM)
+            .any { it.length > 3 && it !in MATCH_STOPWORDS && it in descLow }
+        return daysBetween(sr.date, e.date) * 10L - if (nameHit) 15L else 0L
+    }
+
     fun reconcileWeekly(
         statements: List<ParsedStatement>,
         tijoriEntries: List<Entry>,
@@ -122,7 +190,8 @@ object TallyEngine {
         watermarks: Map<String, AccountWatermark> = emptyMap(),
         windowStart: String,
         windowEnd: String,
-        partialMode: Boolean = false
+        partialMode: Boolean = false,
+        savedLinks: Map<String, List<String>> = emptyMap()
     ): TallySessionResult {
         val bankWalletStmts = statements.filter { !it.isCreditCardStatement }
         val ccStmt = statements.lastOrNull { it.isCreditCardStatement }
@@ -222,13 +291,16 @@ object TallyEngine {
 
         val activeStmtRows = allStmtRows.filter { it.id !in cancelledIds }
 
-        // 3. Prepare Tijori Bank entries in window (EXCLUDES ATM Cash & Credit Card; INCLUDES atm_withdrawal 1-to-1!)
+        // 3. Prepare Tijori Bank candidate entries in [start - 2 .. end + 2] (report missing only inside start..end!)
+        val candidateStart = shiftIsoDate(windowStart, -2L)
+        val candidateEnd = shiftIsoDate(windowEnd, 2L)
         val dedupedBank = FinanceEngine.dedupeSplitGroups(tijoriEntries)
             .filter {
                 it.account == "Bank" &&
                     it.type != "adjustment" &&
-                    it.date in windowStart..windowEnd
+                    it.date in candidateStart..candidateEnd
             }
+        val entryIdsInBank = dedupedBank.map { it.id }.toSet()
 
         fun entryDirection(e: Entry): String = when (e.type) {
             "income", "collect" -> "CREDIT"
@@ -244,32 +316,91 @@ object TallyEngine {
         val matchedEntryIds = HashSet<String>()
         val matchedPairs = mutableListOf<TallyMatchedPair>()
         val mismatches = mutableListOf<TallyAmountMismatch>()
+        val subsetSuggestions = mutableListOf<TallySubsetSuggestion>()
+        var ignoredCount = 0
 
-        // 4. Pass 1 — Exact Match (±2 days)
-        for (sr in activeStmtRows) {
-            if (sr.id in matchedStmtIds) continue
-            val cand = dedupedBank.firstOrNull { e ->
-                e.id !in matchedEntryIds &&
-                    entryDirection(e) == sr.direction &&
-                    abs(entryBankAmount(e) - sr.amount) < 0.01 &&
-                    daysBetween(sr.date, e.date) <= 2L
-            }
-            if (cand != null) {
-                matchedStmtIds.add(sr.id)
-                matchedEntryIds.add(cand.id)
-                val reason = when (cand.type) {
-                    "split" -> "Split total"
-                    "cc_payment" -> "CC settlement"
-                    AtmCashEngine.TYPE_ATM_WITHDRAWAL -> "ATM cash envelope"
-                    "lending" -> "Lending transfer"
-                    "collect" -> "Collection"
-                    else -> "Exact"
+        // 3b. Pass 0 — Apply remembered tally_link decisions (including IGNORED rows)
+        if (savedLinks.isNotEmpty()) {
+            for (sr in activeStmtRows) {
+                val linked = savedLinks[fingerprint(sr)] ?: continue
+                if (IGNORED_ENTRY_ID in linked) {
+                    matchedStmtIds.add(sr.id)
+                    ignoredCount++
+                    continue
                 }
-                matchedPairs.add(TallyMatchedPair(sr, listOf(cand.id), reason))
+                val validIds = linked.filter { it in entryIdsInBank && it !in matchedEntryIds }
+                if (validIds.isNotEmpty()) {
+                    matchedStmtIds.add(sr.id)
+                    matchedEntryIds.addAll(validIds)
+                    matchedPairs.add(TallyMatchedPair(sr, validIds, "Remembered link"))
+                }
             }
         }
 
-        // 5. Pass 2a — Same-day 2..3 Tijori entry subset sum == 1 statement row
+        // 4. Pass 1 — Ranked Exact Match (±2 days): score every valid pair and assign best first
+        val exactPairs = activeStmtRows
+            .filter { it.id !in matchedStmtIds }
+            .flatMap { sr ->
+                dedupedBank.filter { e ->
+                    e.id !in matchedEntryIds &&
+                        entryDirection(e) == sr.direction &&
+                        abs(entryBankAmount(e) - sr.amount) < 0.01 &&
+                        daysBetween(sr.date, e.date) <= 2L
+                }.map { sr to it }
+            }
+            .sortedWith(
+                compareBy<Pair<StatementRow, Entry>>(
+                    { (sr, e) -> matchScore(sr, e) },
+                    { (sr, e) -> daysBetween(sr.date, e.date) },
+                    { (sr, _) -> sr.id },
+                    { (_, e) -> e.id }
+                )
+            )
+
+        for ((sr, cand) in exactPairs) {
+            if (sr.id in matchedStmtIds || cand.id in matchedEntryIds) continue
+            matchedStmtIds.add(sr.id)
+            matchedEntryIds.add(cand.id)
+            val reason = when (cand.type) {
+                "split" -> "Split total"
+                "cc_payment" -> "CC settlement"
+                AtmCashEngine.TYPE_ATM_WITHDRAWAL -> "ATM cash envelope"
+                "lending" -> "Lending transfer"
+                "collect" -> "Collection"
+                else -> "Exact"
+            }
+            matchedPairs.add(TallyMatchedPair(sr, listOf(cand.id), reason))
+        }
+
+        // 5. Pass 2a — Small fee / rounding mismatch (max 3% clamped to [1.0, 25.0], ±1 day)
+        val mismatchPairs = activeStmtRows
+            .filter { it.id !in matchedStmtIds }
+            .flatMap { sr ->
+                val maxDelta = (sr.amount * 0.03).coerceIn(1.0, 25.0)
+                dedupedBank.filter { e ->
+                    e.id !in matchedEntryIds &&
+                        entryDirection(e) == sr.direction &&
+                        daysBetween(sr.date, e.date) <= 1L &&
+                        abs(sr.amount - entryBankAmount(e)) in 0.5..maxDelta
+                }.map { sr to it }
+            }
+            .sortedWith(
+                compareBy<Pair<StatementRow, Entry>>(
+                    { (sr, e) -> daysBetween(sr.date, e.date) },
+                    { (sr, e) -> abs(sr.amount - entryBankAmount(e)) }
+                )
+            )
+
+        for ((sr, cand) in mismatchPairs) {
+            if (sr.id in matchedStmtIds || cand.id in matchedEntryIds) continue
+            matchedStmtIds.add(sr.id)
+            matchedEntryIds.add(cand.id)
+            val diff = round((sr.amount - entryBankAmount(cand)) * 100.0) / 100.0
+            val hint = if (diff > 0) "+${fmtRs(diff)} on statement (possible fee/rounding)" else "${fmtRs(diff)} less on statement"
+            mismatches.add(TallyAmountMismatch(sr, cand, diff, hint))
+        }
+
+        // 6. Pass 2b — Suggest (do NOT auto-match) 2–3 entries summing to 1 statement row (±1 day)
         for (sr in activeStmtRows) {
             if (sr.id in matchedStmtIds) continue
             val sameDayUnmatched = dedupedBank.filter { e ->
@@ -279,27 +410,7 @@ object TallyEngine {
             }
             val subset = findSmallSubsetSum(sameDayUnmatched, sr.amount, ::entryBankAmount)
             if (subset != null && subset.size >= 2) {
-                matchedStmtIds.add(sr.id)
-                subset.forEach { matchedEntryIds.add(it.id) }
-                matchedPairs.add(TallyMatchedPair(sr, subset.map { it.id }, "Combined ${subset.size} entries"))
-            }
-        }
-
-        // 6. Pass 2b — Small fee / rounding mismatch (±Rs. 25, ±1 day)
-        for (sr in activeStmtRows) {
-            if (sr.id in matchedStmtIds) continue
-            val cand = dedupedBank.firstOrNull { e ->
-                e.id !in matchedEntryIds &&
-                    entryDirection(e) == sr.direction &&
-                    daysBetween(sr.date, e.date) <= 1L &&
-                    abs(sr.amount - entryBankAmount(e)) in 0.5..25.0
-            }
-            if (cand != null) {
-                matchedStmtIds.add(sr.id)
-                matchedEntryIds.add(cand.id)
-                val diff = round((sr.amount - entryBankAmount(cand)) * 100.0) / 100.0
-                val hint = if (diff > 0) "+${fmtRs(diff)} on statement (possible fee/rounding)" else "${fmtRs(diff)} less on statement"
-                mismatches.add(TallyAmountMismatch(sr, cand, diff, hint))
+                subsetSuggestions.add(TallySubsetSuggestion(sr, subset))
             }
         }
 
@@ -307,7 +418,9 @@ object TallyEngine {
         val unloggedFees = allMissingInTijori.filter { it.isBankFee && it.direction == "DEBIT" }
         val feeIds = unloggedFees.map { it.id }.toSet()
         val missingInTijori = allMissingInTijori.filter { it.id !in feeIds }
-        val missingOnStatement = if (partialMode) emptyList() else dedupedBank.filter { it.id !in matchedEntryIds }
+        val missingOnStatement = if (partialMode) emptyList() else dedupedBank.filter {
+            it.id !in matchedEntryIds && it.date in windowStart..windowEnd
+        }
 
         // 7. First-Drift Breakpoint Pinpointing (earliest date with an unresolved discrepancy!)
         val driftEvents = mutableListOf<Triple<String, Double, String>>()
@@ -329,18 +442,26 @@ object TallyEngine {
             "First drift on $firstDriftDate ($sameDayCount item${if (sameDayCount == 1) "" else "s"}): ${earliestDrift.third}"
         } else ""
 
-        // 8. Pooled Closing Balance check across all uploaded bank/wallet statements
+        // 8. Date-aligned Pooled Closing Balance check (compare both sides on the SAME asOf date)
+        val stmtMaxDates = bankWalletStmts.mapNotNull { st -> st.rows.maxOfOrNull { it.date } }
+        val asOf = stmtMaxDates.minOrNull() ?: windowEnd
+        val maxStmtDate = stmtMaxDates.maxOrNull() ?: windowEnd
+        val divergenceWarning = if (stmtMaxDates.size >= 2 && daysBetween(asOf, maxStmtDate) > 7L) {
+            "Statements end on different dates ($asOf vs $maxStmtDate) — balance rolled back to $asOf."
+        } else ""
+
         val perSourceClosings = LinkedHashMap<String, Double>()
         for (st in bankWalletStmts) {
-            val cBal = st.closingBalance ?: st.rows.firstOrNull()?.balance
-            if (cBal != null) perSourceClosings[st.sourceName] = round(cBal * 100.0) / 100.0
+            val close = latestRowBalance(st) ?: continue
+            val later = st.rows.filter { it.date > asOf }.sumOf { it.credit - it.debit }
+            perSourceClosings[st.sourceName] = round((close - later) * 100.0) / 100.0
         }
         val combinedClosing = if (perSourceClosings.isNotEmpty()) round(perSourceClosings.values.sum() * 100.0) / 100.0 else null
-        val tijoriBank = round((FinanceEngine.computeAccountBalances(tijoriEntries)["Bank"] ?: 0.0) * 100.0) / 100.0
+        val tijoriBank = round((FinanceEngine.computeAccountBalances(tijoriEntries.filter { it.date <= asOf })["Bank"] ?: 0.0) * 100.0) / 100.0
         val closingGap = if (combinedClosing != null && !partialMode) round((combinedClosing - tijoriBank) * 100.0) / 100.0 else null
 
         // 9. Optional Monthly Nabil Credit Card Reconciliation
-        val ccSummary = ccStmt?.let { reconcileCreditCardStatement(it, tijoriEntries, learnedAliases) }
+        val ccSummary = ccStmt?.let { reconcileCreditCardStatement(it, tijoriEntries, learnedAliases, savedLinks) }
 
         return TallySessionResult(
             windowStart = windowStart,
@@ -354,7 +475,11 @@ object TallyEngine {
             missingInTijori = missingInTijori,
             missingOnStatement = missingOnStatement,
             amountMismatches = mismatches,
+            subsetSuggestions = subsetSuggestions,
+            ignoredCount = ignoredCount,
             combinedClosingBalance = combinedClosing,
+            balanceAsOfDate = asOf,
+            closingBalanceDivergenceWarning = divergenceWarning,
             tijoriBankBalance = tijoriBank,
             closingBalanceGap = closingGap,
             perSourceClosings = perSourceClosings,
@@ -368,7 +493,8 @@ object TallyEngine {
     fun reconcileCreditCardStatement(
         ccStmt: ParsedStatement,
         tijoriEntries: List<Entry>,
-        learnedAliases: Map<String, MerchantAlias> = emptyMap()
+        learnedAliases: Map<String, MerchantAlias> = emptyMap(),
+        savedLinks: Map<String, List<String>> = emptyMap()
     ): CcTallySummary {
         val decodedRows = ccStmt.rows.map { r ->
             r.copy(description = MerchantAliasEngine.decodeDescription(r.description, "", learnedAliases))
@@ -381,7 +507,10 @@ object TallyEngine {
             it.account == "Credit Card" && (it.type == "expense" || it.type == "split") &&
                 daysBetween(it.date, minDate) <= 35L && it.date <= maxDate
         }
-        val ccPaymentsInTijori = deduped.filter { it.type == "cc_payment" }
+        val ccCreditsInTijori = deduped.filter {
+            it.type == "cc_payment" || (it.account == "Credit Card" && it.type == "income")
+        }
+        val allEntryIds = deduped.map { it.id }.toSet()
 
         val matchedEntryIds = HashSet<String>()
         val missingSwipes = mutableListOf<StatementRow>()
@@ -389,8 +518,21 @@ object TallyEngine {
         var matchedCnt = 0
 
         for (r in decodedRows) {
+            val linked = savedLinks[fingerprint(r)]
+            if (linked != null) {
+                if (IGNORED_ENTRY_ID in linked) {
+                    matchedCnt++
+                    continue
+                }
+                val valid = linked.filter { it in allEntryIds && it !in matchedEntryIds }
+                if (valid.isNotEmpty()) {
+                    matchedEntryIds.addAll(valid)
+                    matchedCnt++
+                    continue
+                }
+            }
             if (r.direction == "CREDIT") {
-                val payHit = ccPaymentsInTijori.firstOrNull { p ->
+                val payHit = ccCreditsInTijori.firstOrNull { p ->
                     p.id !in matchedEntryIds && abs(p.amount - r.amount) < 0.5 && daysBetween(p.date, r.date) <= 4L
                 }
                 if (payHit != null) { matchedEntryIds.add(payHit.id); matchedCnt++ }

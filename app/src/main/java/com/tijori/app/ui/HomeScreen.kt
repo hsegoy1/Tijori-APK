@@ -59,9 +59,12 @@ fun HomeScreen(
     val rentLedger by vm.rentLedger.collectAsState()
     val receipts by vm.receipts.collectAsState()
     val smsAlerts by vm.smsAlerts.collectAsState()
+    val tallySession by vm.tallySession.collectAsState()
+    val hygieneItems by vm.hygieneItems.collectAsState()
     val pendingSync by vm.pendingSyncCount.collectAsState()
     val isSyncing by vm.isSyncing.collectAsState()
     val hidden by vm.privacyHidden.collectAsState()
+    var showReviewInbox by remember { mutableStateOf(false) }
 
     val summary = remember(entries, rentLedger) { FinanceEngine.computeSummary(entries, rentLedger) }
     val atmStatus = remember(entries) { com.tijori.app.data.AtmCashEngine.computeEnvelopeStatus(entries) }
@@ -70,6 +73,16 @@ fun HomeScreen(
     val readyReceipts = remember(receipts) { receipts.filter { it.status == "READY" } }
     val queuedReceipts = remember(receipts) { receipts.filter { it.status == "PENDING" || it.status == "SCANNING" } }
     val failedReceipts = remember(receipts) { receipts.filter { it.status == "FAILED" } }
+    val unmatchedSmsList = remember(smsAlerts) { smsAlerts.filter { it.status == "UNMATCHED" } }
+    val activeHygieneList = remember(hygieneItems) { hygieneItems.filter { it.status == "ACTIVE" } }
+    val tallyReviewCount = remember(tallySession) {
+        tallySession?.let { s ->
+            s.missingInTijori.size + s.unloggedBankFees.size + s.amountMismatches.size +
+                s.missingOnStatement.size + s.subsetSuggestions.size +
+                (s.ccSummary?.let { it.missingCardSwipes.size + it.missingPayments.size } ?: 0)
+        } ?: 0
+    }
+    val totalReviewCount = unmatchedSmsList.size + activeHygieneList.size + tallyReviewCount
 
     val now = LocalDate.now()
     val daysInMonth = now.lengthOfMonth()
@@ -659,7 +672,126 @@ fun HomeScreen(
             }
         }
 
-        // 5. People Owed Summary Row (clean, zero filler subtitle)
+        // 5. Unified Review (n) Inbox Row (Tally + SMS + Cleanup)
+        if (totalReviewCount > 0) {
+            if (showReviewInbox) {
+                ModalBottomSheet(
+                    onDismissRequest = { showReviewInbox = false },
+                    containerColor = TijoriColors.Surface
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text("Review ($totalReviewCount)", style = MaterialTheme.typography.headlineSmall, color = TijoriColors.TextBright)
+
+                        if (tallyReviewCount > 0) {
+                            Surface(
+                                onClick = {
+                                    showReviewInbox = false
+                                    vm.openTallyScreen()
+                                },
+                                shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                                color = TijoriColors.SurfaceAlt,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Statement Tally ($tallyReviewCount)", style = MaterialTheme.typography.titleMedium, color = TijoriColors.Committed)
+                                        Text("Open Tally to add, link, or ignore", style = MaterialTheme.typography.bodySmall, color = TijoriColors.TextDim)
+                                    }
+                                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = TijoriColors.TextDim)
+                                }
+                            }
+                        }
+
+                        if (unmatchedSmsList.isNotEmpty()) {
+                            Text("Unmatched SMS (${unmatchedSmsList.size})", style = MaterialTheme.typography.labelMedium, color = TijoriColors.Committed)
+                            unmatchedSmsList.take(8).forEach { a ->
+                                Surface(shape = RoundedCornerShape(TijoriDimens.RowRadius), color = TijoriColors.SurfaceAlt, modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(a.merchant, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium), color = TijoriColors.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("${a.date} · ${a.account} · ${fmtRs(a.amount, false)}", style = MaterialTheme.typography.bodySmall, color = TijoriColors.TextDim)
+                                        }
+                                        Surface(onClick = { vm.logSmsAlert(a.id) }, shape = RoundedCornerShape(TijoriDimens.FullPill), color = TijoriColors.AccentSoft) {
+                                            Text("Add", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), color = TijoriColors.Accent, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                                        }
+                                        Text("Ignore", style = MaterialTheme.typography.labelMedium, color = TijoriColors.TextDim, modifier = Modifier.clickable { vm.ignoreSmsAlert(a.id) }.padding(4.dp))
+                                    }
+                                }
+                            }
+                        }
+
+                        if (activeHygieneList.isNotEmpty()) {
+                            Text("Cleanup & Needs attention (${activeHygieneList.size})", style = MaterialTheme.typography.labelMedium, color = TijoriColors.Free)
+                            activeHygieneList.take(8).forEach { item ->
+                                Surface(shape = RoundedCornerShape(TijoriDimens.RowRadius), color = TijoriColors.SurfaceAlt, modifier = Modifier.fillMaxWidth()) {
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(item.title, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium), color = TijoriColors.Ink)
+                                        if (item.detail.isNotBlank()) Text(item.detail, style = MaterialTheme.typography.bodySmall, color = TijoriColors.TextDim)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            if (item.kind == "AUTO_POLISH" && !item.entryId.isNullOrBlank()) {
+                                                Surface(onClick = { vm.undoHygieneItem(item.id) }, shape = RoundedCornerShape(TijoriDimens.FullPill), color = TijoriColors.DueSoft) {
+                                                    Text("Undo", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), color = TijoriColors.Due, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                                                }
+                                            }
+                                            Text("Done", style = MaterialTheme.typography.labelMedium, color = TijoriColors.Free, modifier = Modifier.clickable { vm.dismissHygieneItem(item.id) }.padding(4.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(16.dp))
+                    }
+                }
+            }
+
+            Surface(
+                onClick = { showReviewInbox = true },
+                shape = RoundedCornerShape(TijoriDimens.CardRadius),
+                color = TijoriColors.Surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Rounded.Inbox, contentDescription = null, tint = TijoriColors.Committed, modifier = Modifier.size(19.dp))
+                        Text("Review ($totalReviewCount)", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold), color = TijoriColors.TextBright)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = buildList {
+                                if (tallyReviewCount > 0) add("Tally $tallyReviewCount")
+                                if (unmatchedSmsList.isNotEmpty()) add("SMS ${unmatchedSmsList.size}")
+                                if (activeHygieneList.isNotEmpty()) add("AI ${activeHygieneList.size}")
+                            }.joinToString(" · "),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TijoriColors.TextDim
+                        )
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = TijoriColors.TextDim)
+                    }
+                }
+            }
+        }
+
+        // 6. People Owed Summary Row (clean, zero filler subtitle)
         Surface(
             onClick = { vm.openPeopleTab() },
             shape = RoundedCornerShape(TijoriDimens.CardRadius),

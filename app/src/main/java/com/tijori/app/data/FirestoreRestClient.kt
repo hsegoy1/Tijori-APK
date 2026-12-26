@@ -161,6 +161,19 @@ object FirestoreRestClient {
             if (e.personShare != null) add("personShare", fsNum(e.personShare))
             if (!e.splitGroupId.isNullOrBlank()) add("splitGroupId", fsStr(e.splitGroupId))
             add("note", fsStr(e.note))
+            if (!e.categoryId.isNullOrBlank()) add("categoryId", fsStr(e.categoryId))
+            if (!e.catSource.isNullOrBlank()) add("catSource", fsStr(e.catSource))
+            add("catSure", fsBool(e.catSure))
+            if (e.tags.isNotEmpty()) {
+                val tVals = JsonArray()
+                for (t in e.tags) tVals.add(fsStr(t))
+                add("tags", JsonObject().apply {
+                    add("arrayValue", JsonObject().apply { add("values", tVals) })
+                })
+            }
+            if (!e.legacyCategory.isNullOrBlank()) add("legacyCategory", fsStr(e.legacyCategory))
+            add("taxonomyVer", fsInt(e.taxonomyVer))
+            add("isMixed", fsBool(e.isMixed))
             add("createdAt", JsonObject().apply { addProperty("timestampValue", Instant.now().toString()) })
             if (!e.rentAllocation.isNullOrEmpty()) {
                 val vals = JsonArray()

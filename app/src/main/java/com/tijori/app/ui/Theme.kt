@@ -71,44 +71,51 @@ val TabularNumStyle = TextStyle(
     fontFeatureSettings = "tnum"
 )
 
+object TijoriTypeScale {
+    val Hero = 32.sp
+    val Title = 20.sp
+    val Body = 14.sp
+    val Meta = 12.sp
+}
+
 private val TijoriTypography = Typography(
     displaySmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
-        fontSize = 38.sp,
-        letterSpacing = (-1).sp,
+        fontSize = TijoriTypeScale.Hero,
+        letterSpacing = (-0.8).sp,
         fontFeatureSettings = "tnum",
         color = TijoriColors.TextBright
     ),
     headlineSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 22.sp,
-        letterSpacing = (-0.4).sp,
+        fontSize = TijoriTypeScale.Title,
+        letterSpacing = (-0.3).sp,
         color = TijoriColors.TextBright
     ),
     titleMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 15.sp,
+        fontSize = TijoriTypeScale.Body,
         color = TijoriColors.Text
     ),
     bodyMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
+        fontSize = TijoriTypeScale.Body,
         color = TijoriColors.Text
     ),
     bodySmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
-        fontSize = 12.sp,
+        fontSize = TijoriTypeScale.Meta,
         color = TijoriColors.TextDim
     ),
     labelMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
+        fontSize = TijoriTypeScale.Meta,
         color = TijoriColors.TextDim
     )
 )

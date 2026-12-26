@@ -105,11 +105,30 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
                 v TEXT NOT NULL
             )
         """.trimIndent())
+
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS tally_link (
+                fingerprint TEXT NOT NULL,
+                entry_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (fingerprint, entry_id)
+            )
+        """.trimIndent())
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             migrateV1ToV2(db)
+        }
+        if (oldVersion < 3) {
+            db.execSQL("""
+                CREATE TABLE IF NOT EXISTS tally_link (
+                    fingerprint TEXT NOT NULL,
+                    entry_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (fingerprint, entry_id)
+                )
+            """.trimIndent())
         }
     }
 
@@ -309,6 +328,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun mergeRemoteEntries(remote: List<Entry>) {
+        if (remote.isEmpty()) return
         val pendingOps = getPendingSyncOps()
         val pendingIds = pendingOps.filter { it.opType == "UPSERT_ENTRY" || it.opType == "DELETE_ENTRY" }
             .map { it.docId }.toSet()
@@ -543,9 +563,53 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
         try { gson.fromJson(it, AiInsightDoc::class.java) } catch (ignored: Exception) { null }
     }
 
+    @Synchronized
+    fun getAllTallyLinks(): Map<String, List<String>> {
+        val out = LinkedHashMap<String, MutableList<String>>()
+        try {
+            readableDatabase.rawQuery(
+                "SELECT fingerprint, entry_id FROM tally_link ORDER BY created_at ASC",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val fp = c.getString(0)
+                    val eid = c.getString(1)
+                    out.getOrPut(fp) { mutableListOf() }.add(eid)
+                }
+            }
+        } catch (ignored: Exception) {}
+        return out
+    }
+
+    @Synchronized
+    fun replaceTallyLinks(fingerprint: String, entryIds: List<String>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("tally_link", "fingerprint = ?", arrayOf(fingerprint))
+            val now = System.currentTimeMillis()
+            for (eid in entryIds.distinct()) {
+                val cv = ContentValues().apply {
+                    put("fingerprint", fingerprint)
+                    put("entry_id", eid)
+                    put("created_at", now)
+                }
+                db.insertWithOnConflict("tally_link", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun deleteTallyLinks(fingerprint: String) {
+        writableDatabase.delete("tally_link", "fingerprint = ?", arrayOf(fingerprint))
+    }
+
     companion object {
         private const val DB_NAME = "tijori_local.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
 
         /**
          * Safely backs up tijori_local.db to filesDir/db_backups/ BEFORE any schema upgrade runs.

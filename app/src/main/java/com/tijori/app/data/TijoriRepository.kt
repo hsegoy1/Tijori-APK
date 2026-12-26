@@ -184,6 +184,20 @@ class TijoriRepository(private val appContext: Context) {
         WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap, _kitchen.value)
     }
 
+    private fun reloadEntriesAndAlertsOnly(updateWidgets: Boolean = true) {
+        val list = db.getAllEntries()
+        _entries.value = list
+        _rentLedger.value = db.loadRentLedger() ?: _rentLedger.value
+        _receipts.value = db.getAllReceipts()
+        _pendingSyncCount.value = db.getPendingSyncOps().size
+        _smsAlerts.value = loadSmsAlertsLocal()
+        _plateDrafts.value = loadPlateDraftsLocal()
+        _groceryDrafts.value = loadGroceryDraftsLocal()
+        if (updateWidgets) {
+            WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, _insights.value, _kitchen.value)
+        }
+    }
+
     private fun reloadKitchenOnly(updateWidgets: Boolean = true) {
         val k = loadKitchenBlobLocal()
         _kitchen.value = k
@@ -303,7 +317,7 @@ class TijoriRepository(private val appContext: Context) {
         maybeCreatePlateDraftForEntry(pending)
         maybeCreateGroceryDraftForEntry(pending)
         autoMatchSmsAlertsWithEntry(pending)
-        reloadFromLocal()
+        reloadEntriesAndAlertsOnly()
         scheduleBackgroundSync()
     }
 
@@ -321,7 +335,7 @@ class TijoriRepository(private val appContext: Context) {
             maybeCreateGroceryDraftForEntry(p)
             autoMatchSmsAlertsWithEntry(p)
         }
-        reloadFromLocal()
+        reloadEntriesAndAlertsOnly()
         scheduleBackgroundSync()
     }
 
@@ -329,7 +343,7 @@ class TijoriRepository(private val appContext: Context) {
         val pending = entry.copy(syncStatus = "PENDING")
         db.upsertEntry(pending)
         db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
-        reloadFromLocal()
+        reloadEntriesAndAlertsOnly()
         scheduleBackgroundSync()
     }
 
@@ -350,7 +364,7 @@ class TijoriRepository(private val appContext: Context) {
             db.saveRentLedger(updated)
             db.enqueueSyncOp("SAVE_RENT", "current", gson.toJson(updated))
         }
-        reloadFromLocal()
+        reloadEntriesAndAlertsOnly()
         scheduleBackgroundSync()
         return existing
     }
@@ -365,7 +379,7 @@ class TijoriRepository(private val appContext: Context) {
             db.saveRentLedger(next)
             db.enqueueSyncOp("SAVE_RENT", "current", gson.toJson(next))
         }
-        reloadFromLocal()
+        reloadEntriesAndAlertsOnly()
         scheduleBackgroundSync()
     }
 
@@ -522,42 +536,69 @@ class TijoriRepository(private val appContext: Context) {
         _isSyncing.value = true
         try {
             val ops = db.getPendingSyncOps()
+            val blockedKeys = HashSet<String>()
             for (op in ops) {
-                when (op.opType) {
-                    "UPSERT_ENTRY" -> {
-                        val e = gson.fromJson(op.payloadJson, Entry::class.java)
-                        FirestoreRestClient.upsertEntry(e)
-                        db.markEntrySynced(e.id)
-                    }
-                    "DELETE_ENTRY" -> {
-                        FirestoreRestClient.deleteEntry(op.docId)
-                    }
-                    "SAVE_RENT" -> {
-                        val l = gson.fromJson(op.payloadJson, RentLedger::class.java)
-                        FirestoreRestClient.saveRentLedger(l)
-                    }
-                    "SAVE_KITCHEN" -> {
-                        FirestoreRestClient.saveKitchenStateJson(op.payloadJson)
-                    }
-                    "UPSERT_PHRASE_RULE" -> {
-                        val pr = gson.fromJson(op.payloadJson, PhraseRule::class.java)
-                        FirestoreRestClient.upsertPhraseRule(pr)
-                    }
-                    "SAVE_AI_KEYS" -> {
-                        val v = gson.fromJson(op.payloadJson, FirestoreRestClient.RemoteAiKeyVault::class.java)
-                        FirestoreRestClient.saveAiKeyVault(v)
-                    }
-                    "SAVE_CA_ARCHIVE" -> {
-                        FirestoreRestClient.saveCaReportArchive(op.docId, op.payloadJson)
-                    }
-                    "SAVE_MERCHANT_ALIASES" -> {
-                        FirestoreRestClient.saveConfigBlob("merchant_aliases", op.payloadJson)
-                    }
-                    "SAVE_WATERMARKS" -> {
-                        FirestoreRestClient.saveConfigBlob("tally_watermarks", op.payloadJson)
-                    }
+                val recordKey = when (op.opType) {
+                    "UPSERT_ENTRY", "DELETE_ENTRY" -> "entry:${op.docId}"
+                    else -> "${op.opType}:${op.docId}"
                 }
-                db.deleteSyncOp(op.opId)
+                if (recordKey in blockedKeys) continue
+                try {
+                    when (op.opType) {
+                        "UPSERT_ENTRY" -> {
+                            val e = gson.fromJson(op.payloadJson, Entry::class.java)
+                            FirestoreRestClient.upsertEntry(e)
+                            db.markEntrySynced(e.id)
+                        }
+                        "DELETE_ENTRY" -> {
+                            FirestoreRestClient.deleteEntry(op.docId)
+                        }
+                        "SAVE_RENT" -> {
+                            val l = gson.fromJson(op.payloadJson, RentLedger::class.java)
+                            FirestoreRestClient.saveRentLedger(l)
+                        }
+                        "SAVE_KITCHEN" -> {
+                            FirestoreRestClient.saveKitchenStateJson(op.payloadJson)
+                        }
+                        "UPSERT_PHRASE_RULE" -> {
+                            val pr = gson.fromJson(op.payloadJson, PhraseRule::class.java)
+                            FirestoreRestClient.upsertPhraseRule(pr)
+                        }
+                        "SAVE_AI_KEYS" -> {
+                            val v = gson.fromJson(op.payloadJson, FirestoreRestClient.RemoteAiKeyVault::class.java)
+                            FirestoreRestClient.saveAiKeyVault(v)
+                        }
+                        "SAVE_CA_ARCHIVE" -> {
+                            FirestoreRestClient.saveCaReportArchive(op.docId, op.payloadJson)
+                        }
+                        "SAVE_MERCHANT_ALIASES" -> {
+                            FirestoreRestClient.saveConfigBlob("merchant_aliases", op.payloadJson)
+                        }
+                        "SAVE_WATERMARKS" -> {
+                            FirestoreRestClient.saveConfigBlob("tally_watermarks", op.payloadJson)
+                        }
+                    }
+                    db.deleteSyncOp(op.opId)
+                } catch (ignored: Exception) {
+                    blockedKeys.add(recordKey)
+                }
+            }
+
+            // One-time backfill: re-upload existing local entries so Firestore receives v2 category metadata
+            if (db.getKv("v2_8_meta_reuploaded") != "1" && blockedKeys.isEmpty()) {
+                try {
+                    val locals = db.getAllEntries()
+                    var allOk = true
+                    for (loc in locals) {
+                        try {
+                            FirestoreRestClient.upsertEntry(loc.copy(syncStatus = "SYNCED"))
+                        } catch (ignored: Exception) {
+                            allOk = false
+                            break
+                        }
+                    }
+                    if (allOk) db.putKv("v2_8_meta_reuploaded", "1")
+                } catch (ignored: Exception) {}
             }
 
             val remoteEntries = FirestoreRestClient.fetchEntries()
@@ -1781,12 +1822,13 @@ class TijoriRepository(private val appContext: Context) {
 
     fun runWeeklyTally(
         statements: List<ParsedStatement>,
-        days: Int,
-        partialMode: Boolean
+        days: Int = 7,
+        partialMode: Boolean = false
     ): TallySessionResult {
-        val today = LocalDate.now()
-        val start = today.minusDays((days - 1).coerceAtLeast(0).toLong()).toString()
-        val end = today.toString()
+        val rows = statements.filter { !it.isCreditCardStatement }.flatMap { it.rows }
+        val today = LocalDate.now().toString()
+        val start = rows.minOfOrNull { it.date } ?: today
+        val end = rows.maxOfOrNull { it.date } ?: today
         return TallyEngine.reconcileWeekly(
             statements = statements,
             tijoriEntries = _entries.value,
@@ -1796,7 +1838,8 @@ class TijoriRepository(private val appContext: Context) {
             watermarks = _watermarks.value,
             windowStart = start,
             windowEnd = end,
-            partialMode = partialMode
+            partialMode = partialMode,
+            savedLinks = db.getAllTallyLinks()
         )
     }
 
@@ -1821,6 +1864,16 @@ class TijoriRepository(private val appContext: Context) {
             syncStatus = "PENDING"
         )
         addEntryOfflineFirst(entry)
+        db.replaceTallyLinks(TallyEngine.fingerprint(row), listOf(entry.id))
+    }
+
+    fun ignoreStatementRow(row: StatementRow) {
+        db.replaceTallyLinks(TallyEngine.fingerprint(row), listOf(TallyEngine.IGNORED_ENTRY_ID))
+    }
+
+    fun confirmSubsetSuggestion(row: StatementRow, entryIds: List<String>) {
+        if (entryIds.isEmpty()) return
+        db.replaceTallyLinks(TallyEngine.fingerprint(row), entryIds)
     }
 
     fun adjustEntryAmount(entryId: String, newAmount: Double) {
@@ -2081,7 +2134,7 @@ class TijoriRepository(private val appContext: Context) {
         var updated = 0
         for (st in batch.statements) {
             if (st.isCreditCardStatement) continue
-            val closeBal = st.closingBalance ?: st.rows.firstOrNull()?.balance ?: continue
+            val closeBal = TallyEngine.latestRowBalance(st) ?: continue
             val lastDate = st.rows.maxOfOrNull { it.date } ?: todayIso()
             curWm[st.sourceName] = AccountWatermark(st.sourceName, lastDate, closeBal)
             updated++
@@ -2117,21 +2170,29 @@ class TijoriRepository(private val appContext: Context) {
             )
         }
         addEntriesOfflineFirst(entriesToAdd)
+        fees.zip(entriesToAdd).forEach { (row, entry) ->
+            db.replaceTallyLinks(TallyEngine.fingerprint(row), listOf(entry.id))
+        }
         return entriesToAdd.size
     }
 
     fun logCcStatementSwipe(row: StatementRow) {
-        addEntryOfflineFirst(
-            Entry(
-                id = System.currentTimeMillis().toString(),
-                date = row.date,
-                type = if (row.direction == "CREDIT") "cc_payment" else "expense",
-                amount = row.amount,
-                account = if (row.direction == "CREDIT") "Bank" else "Credit Card",
-                note = row.description,
-                syncStatus = "PENDING"
-            )
+        val refund = row.direction == "CREDIT" && row.isCashbackOrRefund
+        val entry = Entry(
+            id = System.currentTimeMillis().toString(),
+            date = row.date,
+            type = when {
+                row.direction == "DEBIT" -> "expense"
+                refund -> "income"
+                else -> "cc_payment"
+            },
+            amount = row.amount,
+            account = if (row.direction == "CREDIT" && !refund) "Bank" else "Credit Card",
+            note = row.description,
+            syncStatus = "PENDING"
         )
+        addEntryOfflineFirst(entry)
+        db.replaceTallyLinks(TallyEngine.fingerprint(row), listOf(entry.id))
     }
 
     fun closeAtmCashEnvelope(): Double {

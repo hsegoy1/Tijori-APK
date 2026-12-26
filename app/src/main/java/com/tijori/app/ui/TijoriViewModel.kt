@@ -46,10 +46,12 @@ import com.tijori.app.data.RecurringBill
 import com.tijori.app.data.StatementRow
 import com.tijori.app.data.TallySessionResult
 import com.tijori.app.data.todayIso
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class AppSpace { Finance, Kitchen }
 enum class AppTab { Home, Ledger, RentPeople, Insights }
@@ -57,6 +59,7 @@ enum class KitchenTab { Today, Pantry, Chef, Shop }
 
 class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val repo = TijoriRepository.get(app)
+    private val writes = Dispatchers.IO.limitedParallelism(1)
 
     val entries: StateFlow<List<Entry>> = repo.entries
     val rentLedger: StateFlow<RentLedger> = repo.rentLedger
@@ -304,28 +307,40 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun saveEntry(entry: Entry, isEdit: Boolean) {
-        if (isEdit) repo.updateEntryOfflineFirst(entry) else repo.addEntryOfflineFirst(entry)
         closeQuickLog()
-        showMessage(if (isEdit) "Updated" else "Saved")
+        viewModelScope.launch {
+            withContext(writes) {
+                if (isEdit) repo.updateEntryOfflineFirst(entry) else repo.addEntryOfflineFirst(entry)
+            }
+            showMessage(if (isEdit) "Updated" else "Saved")
+        }
     }
 
     fun saveSplitEntries(entriesList: List<Entry>) {
-        repo.addEntriesOfflineFirst(entriesList)
         closeQuickLog()
-        showMessage("Split saved (${entriesList.size} ${if (entriesList.size == 1) "person" else "people"})")
+        viewModelScope.launch {
+            withContext(writes) {
+                repo.addEntriesOfflineFirst(entriesList)
+            }
+            showMessage("Split saved (${entriesList.size} ${if (entriesList.size == 1) "person" else "people"})")
+        }
     }
 
     fun deleteEntry(id: String) {
-        val deleted = repo.deleteEntryOfflineFirst(id)
-        _lastDeletedEntry.value = deleted
-        _toastMessage.value = "Entry deleted"
+        viewModelScope.launch {
+            val deleted = withContext(writes) { repo.deleteEntryOfflineFirst(id) }
+            _lastDeletedEntry.value = deleted
+            _toastMessage.value = "Entry deleted"
+        }
     }
 
     fun undoDelete() {
         val item = _lastDeletedEntry.value ?: return
         _lastDeletedEntry.value = null
-        repo.restoreEntryOfflineFirst(item)
-        showMessage("Restored entry")
+        viewModelScope.launch {
+            withContext(writes) { repo.restoreEntryOfflineFirst(item) }
+            showMessage("Restored entry")
+        }
     }
 
     fun payCreditCard(amount: Double, note: String) {
@@ -340,9 +355,11 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             note = note.ifBlank { "Credit card bill payment" },
             syncStatus = "PENDING"
         )
-        repo.addEntryOfflineFirst(entry)
         closePayCc()
-        showMessage("CC bill settled from Bank")
+        viewModelScope.launch {
+            withContext(writes) { repo.addEntryOfflineFirst(entry) }
+            showMessage("CC bill settled from Bank")
+        }
     }
 
     fun reconcileBalance(account: String, diff: Double, note: String) {
@@ -357,9 +374,11 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             note = note,
             syncStatus = "PENDING"
         )
-        repo.addEntryOfflineFirst(entry)
-        closeReconcile()
-        showMessage("$account reconciled")
+        viewModelScope.launch {
+            withContext(writes) { repo.addEntryOfflineFirst(entry) }
+            closeReconcile()
+            showMessage("$account reconciled")
+        }
     }
 
     fun collectFromPerson(person: String, amount: Double, note: String) {
@@ -1045,21 +1064,27 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun logAllBankFees() {
         val fees = _tallySession.value?.unloggedBankFees.orEmpty()
         if (fees.isEmpty()) return
-        val n = repo.logAllUnloggedBankFees(fees)
-        recomputeTally()
-        showMessage("Logged $n bank fee(s) under Admin & learning ✓")
+        viewModelScope.launch {
+            val n = withContext(writes) { repo.logAllUnloggedBankFees(fees) }
+            recomputeTallyAsync()
+            showMessage("Logged $n bank fee(s) under Admin & learning ✓")
+        }
     }
 
     fun logCcStatementSwipe(row: StatementRow) {
-        repo.logCcStatementSwipe(row)
-        recomputeTally()
-        showMessage("Logged ${row.description.take(24)}")
+        viewModelScope.launch {
+            withContext(writes) { repo.logCcStatementSwipe(row) }
+            recomputeTallyAsync()
+            showMessage("Logged ${row.description.take(24)}")
+        }
     }
 
     fun learnMerchantAlias(rawDesc: String, cleanLabel: String, phone: String = "") {
-        repo.learnMerchantAlias(rawDesc, cleanLabel, phone)
-        recomputeTally()
-        showMessage("Saved alias: $cleanLabel")
+        viewModelScope.launch {
+            withContext(writes) { repo.learnMerchantAlias(rawDesc, cleanLabel, phone) }
+            recomputeTallyAsync()
+            showMessage("Saved alias: $cleanLabel")
+        }
     }
 
     fun applyStatementAiProposal(p: AiDetectiveProposal, index: Int) {
@@ -1087,19 +1112,25 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissStatementAiProposal(index: Int) {
-        val b = repo.loadSavedStatementBatchLocal() ?: return
-        val next = b.aiProposals.toMutableList()
-        if (index in next.indices) {
-            next.removeAt(index)
-            repo.saveStatementBatchLocal(b.copy(aiProposals = next))
-            recomputeTally()
+        viewModelScope.launch {
+            withContext(writes) {
+                val b = repo.loadSavedStatementBatchLocal() ?: return@withContext
+                val next = b.aiProposals.toMutableList()
+                if (index in next.indices) {
+                    next.removeAt(index)
+                    repo.saveStatementBatchLocal(b.copy(aiProposals = next))
+                }
+            }
+            recomputeTallyAsync()
         }
     }
 
     fun closeAtmEnvelope() {
-        val swept = repo.closeAtmCashEnvelope()
-        if (swept > 0.5) showMessage("Closed ATM envelope (${com.tijori.app.data.fmtRs(swept)} pocket remainder)")
-        else showMessage("ATM cash envelope is already clear")
+        viewModelScope.launch {
+            val swept = withContext(writes) { repo.closeAtmCashEnvelope() }
+            if (swept > 0.5) showMessage("Closed ATM envelope (${com.tijori.app.data.fmtRs(swept)} pocket remainder)")
+            else showMessage("ATM cash envelope is already clear")
+        }
     }
 
     fun getUpcoming14DayRadar() = repo.getUpcoming14DayRadar()
@@ -1107,29 +1138,48 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun clearUploadedStatements() {
         _uploadedStatements.value = emptyList()
         _tallySession.value = null
-        repo.saveStatementBatchLocal(null)
+        viewModelScope.launch {
+            withContext(writes) { repo.saveStatementBatchLocal(null) }
+        }
     }
 
     fun setTallyDays(days: Int) {
         _tallyDays.value = days
-        repo.savedStatementBatch.value?.let { b -> repo.saveStatementBatchLocal(b.copy(days = days)) }
-        recomputeTally()
+        viewModelScope.launch {
+            withContext(writes) {
+                repo.savedStatementBatch.value?.let { b -> repo.saveStatementBatchLocal(b.copy(days = days)) }
+            }
+            recomputeTallyAsync()
+        }
     }
 
     fun setTallyPartialMode(partial: Boolean) {
         _tallyPartialMode.value = partial
-        repo.savedStatementBatch.value?.let { b -> repo.saveStatementBatchLocal(b.copy(partialMode = partial)) }
-        recomputeTally()
+        viewModelScope.launch {
+            withContext(writes) {
+                repo.savedStatementBatch.value?.let { b -> repo.saveStatementBatchLocal(b.copy(partialMode = partial)) }
+            }
+            recomputeTallyAsync()
+        }
     }
 
-    fun recomputeTally() {
+    private suspend fun recomputeTallyAsync() {
         val stmts = _uploadedStatements.value
         if (stmts.isEmpty()) {
             _tallySession.value = null
             return
         }
         val persistedProps = repo.savedStatementBatch.value?.aiProposals.orEmpty()
-        _tallySession.value = repo.runWeeklyTally(stmts, _tallyDays.value, _tallyPartialMode.value).copy(aiProposals = persistedProps)
+        val result = withContext(writes) {
+            repo.runWeeklyTally(stmts, _tallyDays.value, _tallyPartialMode.value)
+        }
+        _tallySession.value = result.copy(aiProposals = persistedProps)
+    }
+
+    fun recomputeTally() {
+        viewModelScope.launch {
+            recomputeTallyAsync()
+        }
     }
 
     fun runAiTallyDetective() {
@@ -1138,7 +1188,7 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             _isRunningTallyAi.value = true
             val ok = repo.runPendingStatementBatchAuditNow()
             _isRunningTallyAi.value = false
-            recomputeTally()
+            recomputeTallyAsync()
             if (ok) {
                 val props = repo.savedStatementBatch.value?.aiProposals.orEmpty()
                 showMessage(if (props.isEmpty()) "All matched cleanly ✓" else "Heavy AI found ${props.size} item(s) to check")
@@ -1166,26 +1216,52 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun dismissSmsAiProposal(index: Int) = repo.dismissSmsAiProposal(index)
 
     fun logTallyStatementRow(row: StatementRow) {
-        repo.logStatementRowAsEntry(row)
-        recomputeTally()
-        showMessage("Logged ${row.description.take(22)}")
+        viewModelScope.launch {
+            withContext(writes) { repo.logStatementRowAsEntry(row) }
+            recomputeTallyAsync()
+            showMessage("Logged ${row.description.take(22)}")
+        }
+    }
+
+    fun ignoreTallyStatementRow(row: StatementRow) {
+        viewModelScope.launch {
+            withContext(writes) { repo.ignoreStatementRow(row) }
+            recomputeTallyAsync()
+            showMessage("Ignored row (remembered)")
+        }
+    }
+
+    fun confirmTallySubsetSuggestion(row: StatementRow, entryIds: List<String>) {
+        viewModelScope.launch {
+            withContext(writes) { repo.confirmSubsetSuggestion(row, entryIds) }
+            recomputeTallyAsync()
+            showMessage("Linked ${entryIds.size} entries")
+        }
     }
 
     fun adjustEntryFromTally(entryId: String, newAmount: Double) {
-        repo.adjustEntryAmount(entryId, newAmount)
-        recomputeTally()
-        showMessage("Adjusted to ${com.tijori.app.data.fmtRs(newAmount)}")
+        viewModelScope.launch {
+            withContext(writes) { repo.adjustEntryAmount(entryId, newAmount) }
+            recomputeTallyAsync()
+            showMessage("Adjusted to ${com.tijori.app.data.fmtRs(newAmount)}")
+        }
     }
 
     fun moveEntryToCcFromTally(entryId: String) {
-        repo.moveEntryToAccount(entryId, "Credit Card")
-        recomputeTally()
-        showMessage("Moved entry to Credit Card")
+        viewModelScope.launch {
+            withContext(writes) { repo.moveEntryToAccount(entryId, "Credit Card") }
+            recomputeTallyAsync()
+            showMessage("Moved entry to Credit Card")
+        }
     }
 
     fun deleteEntryFromTally(entryId: String) {
-        deleteEntry(entryId)
-        recomputeTally()
+        viewModelScope.launch {
+            val deleted = withContext(writes) { repo.deleteEntryOfflineFirst(entryId) }
+            _lastDeletedEntry.value = deleted
+            _toastMessage.value = "Entry deleted"
+            recomputeTallyAsync()
+        }
     }
 
 }
