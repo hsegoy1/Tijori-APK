@@ -25,6 +25,7 @@ data class BatchClassifyOutcome(
 object CategoryBatchClassifier {
     const val MAX_BATCH_SIZE = 40
     const val AUTO_TRIGGER_QUEUE_SIZE = 10
+    const val DEFAULT_LOOKBACK_DAYS = 14
 
     val SYSTEM_PROMPT = """
         Classify personal expense descriptions from Kathmandu.
@@ -35,21 +36,47 @@ object CategoryBatchClassifier {
         If ambiguous, set sure=false. Do not guess quantities.
     """.trimIndent()
 
+    fun isUnsortedEntry(e: Entry): Boolean {
+        return e.category.equals("Unsorted", ignoreCase = true) || e.categoryId == "unsorted"
+    }
+
+    fun isEntryEligibleForAi(
+        e: Entry,
+        finalizedByEntry: Map<String, String> = emptyMap(),
+        cutoffDateIso: String? = null
+    ): Boolean {
+        if (e.type != "expense" && e.type != "split") return false
+        if (e.note.isBlank()) return false
+        if (cutoffDateIso != null && e.date < cutoffDateIso) return false
+        val normKey = CategoryEngine.normalizePhrase(e.note).key
+        if (normKey.isBlank()) return false
+        // Already finalized by AI or user for this exact note -> skip to avoid repetition!
+        if (finalizedByEntry[e.id] == normKey) return false
+        val src = CatSource.fromString(e.catSource)
+        return isUnsortedEntry(e) || src == CatSource.PENDING_LLM || !e.catSure
+    }
+
     fun collectPendingBatch(
         entries: List<Entry>,
         existingRules: Map<String, PhraseRule>,
-        maxItems: Int = MAX_BATCH_SIZE
+        maxItems: Int = MAX_BATCH_SIZE,
+        finalizedByEntry: Map<String, String> = emptyMap(),
+        asOfDate: String? = null,
+        lookbackDays: Int = DEFAULT_LOOKBACK_DAYS
     ): List<BatchClassifyItem> {
+        val cutoffIso = asOfDate?.let {
+            try {
+                java.time.LocalDate.parse(it).minusDays(lookbackDays.toLong()).toString()
+            } catch (ignored: Exception) { null }
+        }
         val seenKeys = LinkedHashMap<String, String>()
         for (e in entries) {
-            if (e.type != "expense" && e.type != "split") continue
-            if (e.note.isBlank()) continue
-            val src = CatSource.fromString(e.catSource)
-            if (src != CatSource.PENDING_LLM && !(e.categoryId == "unsorted" && !e.catSure)) continue
+            if (!isEntryEligibleForAi(e, finalizedByEntry, cutoffIso)) continue
             val norm = CategoryEngine.normalizePhrase(e.note)
             if (norm.key.isBlank()) continue
-            // Skip phrases that already have a cached rule
-            if (existingRules.containsKey(norm.key)) continue
+            // Skip phrases that already have a cached non-unsorted rule
+            val cachedRule = existingRules[norm.key]
+            if (cachedRule != null && cachedRule.categoryId != "unsorted") continue
             if (norm.key !in seenKeys) {
                 seenKeys[norm.key] = e.note.trim().take(80)
                 if (seenKeys.size >= maxItems) break

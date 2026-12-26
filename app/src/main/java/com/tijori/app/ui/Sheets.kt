@@ -106,7 +106,13 @@ fun QuickEntrySheet(
     var subcategory by remember(seed) {
         mutableStateOf(seed?.subcategory?.takeIf { it.isNotBlank() } ?: "Unsorted")
     }
-    var manualCategoryOverride by remember(seed) { mutableStateOf(editing != null) }
+    var manualCategoryOverride by remember(seed) {
+        mutableStateOf(
+            editing != null &&
+                !editing.category.equals("Unsorted", ignoreCase = true) &&
+                editing.categoryId != "unsorted"
+        )
+    }
     var showSubPicker by remember { mutableStateOf(false) }
     var dateTxt by remember(seed) { mutableStateOf(seed?.date?.takeIf { it.length == 10 } ?: todayIso()) }
     var showDatePicker by remember { mutableStateOf(false) }

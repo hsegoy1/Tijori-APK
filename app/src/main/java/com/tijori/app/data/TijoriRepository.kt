@@ -268,7 +268,7 @@ class TijoriRepository(private val appContext: Context) {
             val cid = entryWithAcc.categoryId ?: CategoryEngine.findIdByDisplay(entryWithAcc.category, entryWithAcc.subcategory)
             val def = CategoryEngine.defById(cid)
             val norm = CategoryEngine.normalizePhrase(noteForCat)
-            if (norm.key.isNotBlank()) {
+            if (norm.key.isNotBlank() && def.id != "unsorted") {
                 val rule = PhraseRule(
                     phraseKey = norm.key,
                     categoryId = def.id,
@@ -284,8 +284,8 @@ class TijoriRepository(private val appContext: Context) {
                 category = def.group,
                 subcategory = def.sub,
                 categoryId = def.id,
-                catSource = CatSource.USER.name,
-                catSure = true,
+                catSource = if (def.id == "unsorted") CatSource.PENDING_LLM.name else CatSource.USER.name,
+                catSure = def.id != "unsorted",
                 taxonomyVer = CategoryEngine.TAXONOMY_VERSION
             )
         }
@@ -314,6 +314,9 @@ class TijoriRepository(private val appContext: Context) {
         val pending = prepared.copy(syncStatus = "PENDING")
         db.upsertEntry(pending)
         db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
+        if (CatSource.fromString(pending.catSource) == CatSource.USER && !CategoryBatchClassifier.isUnsortedEntry(pending)) {
+            markEntryAiFinalized(pending.id, pending.note)
+        }
         maybeCreatePlateDraftForEntry(pending)
         maybeCreateGroceryDraftForEntry(pending)
         autoMatchSmsAlertsWithEntry(pending)
@@ -328,6 +331,9 @@ class TijoriRepository(private val appContext: Context) {
             val pending = prepared.copy(syncStatus = "PENDING")
             db.upsertEntry(pending)
             db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
+            if (CatSource.fromString(pending.catSource) == CatSource.USER && !CategoryBatchClassifier.isUnsortedEntry(pending)) {
+                markEntryAiFinalized(pending.id, pending.note)
+            }
             preparedList.add(pending)
         }
         for (p in FinanceEngine.dedupeSplitGroups(preparedList)) {
@@ -340,9 +346,23 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     fun updateEntryOfflineFirst(entry: Entry) {
-        val pending = entry.copy(syncStatus = "PENDING")
+        val prev = _entries.value.find { it.id == entry.id }
+        val isExp = entry.type == "expense" || entry.type == "split"
+        val noteChanged = prev != null && prev.note.trim() != entry.note.trim()
+        val isUnsorted = CategoryBatchClassifier.isUnsortedEntry(entry)
+        val prepared = when {
+            isExp && noteChanged && (isUnsorted || CatSource.fromString(entry.catSource) != CatSource.USER) ->
+                classifyEntryOffline(entry.copy(catSource = null, catSure = false))
+            isExp && isUnsorted ->
+                classifyEntryOffline(entry.copy(catSource = null, catSure = false))
+            else -> entry
+        }
+        val pending = prepared.copy(syncStatus = "PENDING")
         db.upsertEntry(pending)
         db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
+        if (isExp && CatSource.fromString(pending.catSource) == CatSource.USER && !CategoryBatchClassifier.isUnsortedEntry(pending)) {
+            markEntryAiFinalized(pending.id, pending.note)
+        }
         reloadEntriesAndAlertsOnly()
         scheduleBackgroundSync()
     }
@@ -1467,55 +1487,174 @@ class TijoriRepository(private val appContext: Context) {
      * Stage 4: Batched gemini-3.5-flash-lite classifier for unknown PENDING_LLM descriptions.
      * Caches each result as an LLM PhraseRule (never overwrites USER / USER_RULE).
      */
+    private fun loadAiFinalizedMap(): MutableMap<String, String> {
+        val raw = db.getKv("ai_finalized_map") ?: return LinkedHashMap()
+        val t = object : com.google.gson.reflect.TypeToken<MutableMap<String, String>>() {}.type
+        return try { gson.fromJson(raw, t) ?: LinkedHashMap() } catch (ignored: Exception) { LinkedHashMap() }
+    }
+
+    private fun saveAiFinalizedMap(map: Map<String, String>) {
+        // Keep bounded to the most recent 600 finalized markers
+        val trimmed = if (map.size > 600) {
+            map.entries.toList().takeLast(600).associate { it.key to it.value }
+        } else map
+        db.putKv("ai_finalized_map", gson.toJson(trimmed))
+    }
+
+    private fun markEntryAiFinalized(entryId: String, note: String) {
+        val normKey = CategoryEngine.normalizePhrase(note).key
+        if (normKey.isBlank()) return
+        val map = loadAiFinalizedMap()
+        map[entryId] = normKey
+        saveAiFinalizedMap(map)
+    }
+
+    /**
+     * Daily batched AI categorizer (past 14 days only, skips already-finalized entry+note pairs):
+     * 1. Applies cached non-unsorted PhraseRules locally with zero API calls.
+     * 2. Calls Gemini/OpenRouter only for unfinalized unknown phrases in the last 2 weeks.
+     * 3. Stamps every checked entry in ai_finalized_map so it is never re-analyzed unless edited.
+     * 4. Logs reversible AUTO_POLISH / UNSORTED items in Needs Attention.
+     */
     suspend fun runPendingCategoryBatchNow(): Int = withContext(Dispatchers.IO) {
+        val today = todayIso()
+        val cutoffIso = LocalDate.parse(today).minusDays(CategoryBatchClassifier.DEFAULT_LOOKBACK_DAYS.toLong()).toString()
         val entriesNow = db.getAllEntries()
         val rules = db.getAllPhraseRules()
-        val batch = CategoryBatchClassifier.collectPendingBatch(entriesNow, rules)
-        if (batch.isEmpty()) return@withContext 0
+        val finalized = loadAiFinalizedMap()
+        val curHygiene = loadHygieneItemsLocal().toMutableList()
+        val existingHygIds = curHygiene.map { it.id }.toMutableSet()
 
-        val outcomes = AiClient.classifyPendingPhrasesBatch(batch)
-        if (outcomes.isEmpty()) return@withContext 0
+        var updatedCount = 0
+        var newHygieneCount = 0
 
-        val byKey = outcomes.associateBy { it.phraseKey }
-        for (o in outcomes) {
-            if (o.categoryId != "unsorted") {
-                val rule = PhraseRule(
-                    phraseKey = o.phraseKey,
-                    categoryId = o.categoryId,
-                    tags = o.tags,
-                    source = CatSource.LLM.name,
-                    hits = 1,
-                    updatedAt = System.currentTimeMillis()
+        // Pass 1: apply already-cached non-unsorted rules locally (zero LLM call!)
+        val remainingEntries = mutableListOf<Entry>()
+        for (e in entriesNow) {
+            if (!CategoryBatchClassifier.isEntryEligibleForAi(e, finalized, cutoffIso)) continue
+            val normKey = CategoryEngine.normalizePhrase(e.note).key
+            val cachedRule = rules[normKey]
+            if (cachedRule != null && cachedRule.categoryId != "unsorted") {
+                val def = CategoryEngine.defById(cachedRule.categoryId)
+                val upd = e.copy(
+                    category = def.group,
+                    subcategory = def.sub,
+                    categoryId = def.id,
+                    catSource = cachedRule.source,
+                    catSure = true,
+                    tags = (e.tags + cachedRule.tags).filter { it in CategoryEngine.ALLOWED_CLASSIFIER_TAGS }.distinct(),
+                    taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                    syncStatus = "PENDING"
                 )
-                db.upsertPhraseRule(rule)
-                db.enqueueSyncOp("UPSERT_PHRASE_RULE", rule.phraseKey, gson.toJson(rule))
+                db.upsertEntry(upd)
+                db.enqueueSyncOp("UPSERT_ENTRY", upd.id, gson.toJson(upd))
+                finalized[e.id] = normKey
+                updatedCount++
+                val pid = "hyg_pol_${e.id}"
+                if (pid !in existingHygIds) {
+                    existingHygIds.add(pid)
+                    curHygiene.add(0, AiCleanupItem(
+                        id = pid, kind = "AUTO_POLISH", entryId = e.id,
+                        title = "Sorted '${e.note.take(28)}'",
+                        detail = "${e.category} → ${def.group} · ${def.sub} (${fmtRs(e.amount)})",
+                        originalNote = e.note, newNote = e.note,
+                        originalCategory = e.category, originalSubcategory = e.subcategory, originalCategoryId = e.categoryId,
+                        newCategory = def.group, newSubcategory = def.sub, newCategoryId = def.id,
+                        date = e.date
+                    ))
+                    newHygieneCount++
+                }
+            } else {
+                remainingEntries.add(e)
             }
         }
 
-        var updatedCount = 0
-        for (e in entriesNow) {
-            if (e.type != "expense" && e.type != "split") continue
-            if (CatSource.fromString(e.catSource) != CatSource.PENDING_LLM) continue
-            val normKey = CategoryEngine.normalizePhrase(e.note).key
-            val out = byKey[normKey] ?: continue
-            val def = CategoryEngine.defById(out.categoryId)
-            val upd = e.copy(
-                category = def.group,
-                subcategory = def.sub,
-                categoryId = def.id,
-                catSource = CatSource.LLM.name,
-                catSure = out.sure,
-                tags = (e.tags + out.tags).filter { it in CategoryEngine.ALLOWED_CLASSIFIER_TAGS }.distinct(),
-                taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
-                syncStatus = "PENDING"
-            )
-            db.upsertEntry(upd)
-            db.enqueueSyncOp("UPSERT_ENTRY", upd.id, gson.toJson(upd))
-            updatedCount++
+        // Pass 2: call LLM only for truly unknown, unfinalized entries from the last 14 days
+        val batch = CategoryBatchClassifier.collectPendingBatch(
+            entries = remainingEntries,
+            existingRules = rules,
+            finalizedByEntry = finalized,
+            asOfDate = today,
+            lookbackDays = CategoryBatchClassifier.DEFAULT_LOOKBACK_DAYS
+        )
+        if (batch.isNotEmpty()) {
+            val outcomes = AiClient.classifyPendingPhrasesBatch(batch)
+            val byKey = outcomes.associateBy { it.phraseKey }
+            for (o in outcomes) {
+                if (o.categoryId != "unsorted") {
+                    val rule = PhraseRule(
+                        phraseKey = o.phraseKey,
+                        categoryId = o.categoryId,
+                        tags = o.tags,
+                        source = CatSource.LLM.name,
+                        hits = 1,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    db.upsertPhraseRule(rule)
+                    db.enqueueSyncOp("UPSERT_PHRASE_RULE", rule.phraseKey, gson.toJson(rule))
+                }
+            }
+            for (e in remainingEntries) {
+                if (!CategoryBatchClassifier.isEntryEligibleForAi(e, finalized, cutoffIso)) continue
+                val normKey = CategoryEngine.normalizePhrase(e.note).key
+                val out = byKey[normKey] ?: continue
+                val def = CategoryEngine.defById(out.categoryId)
+                val confident = out.categoryId != "unsorted" && out.sure
+                val upd = e.copy(
+                    category = def.group,
+                    subcategory = def.sub,
+                    categoryId = def.id,
+                    catSource = CatSource.LLM.name,
+                    catSure = confident,
+                    tags = (e.tags + out.tags).filter { it in CategoryEngine.ALLOWED_CLASSIFIER_TAGS }.distinct(),
+                    taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                    syncStatus = "PENDING"
+                )
+                db.upsertEntry(upd)
+                db.enqueueSyncOp("UPSERT_ENTRY", upd.id, gson.toJson(upd))
+                // Stamp finalized for this exact note so daily AI never re-analyzes it unless edited
+                finalized[e.id] = normKey
+                if (confident) {
+                    updatedCount++
+                    val pid = "hyg_ai_${e.id}"
+                    if (pid !in existingHygIds) {
+                        existingHygIds.add(pid)
+                        curHygiene.add(0, AiCleanupItem(
+                            id = pid, kind = "AUTO_POLISH", entryId = e.id,
+                            title = "AI sorted '${e.note.take(28)}'",
+                            detail = "${e.category} → ${def.group} · ${def.sub} (${fmtRs(e.amount)})",
+                            originalNote = e.note, newNote = e.note,
+                            originalCategory = e.category, originalSubcategory = e.subcategory, originalCategoryId = e.categoryId,
+                            newCategory = def.group, newSubcategory = def.sub, newCategoryId = def.id,
+                            date = e.date
+                        ))
+                        newHygieneCount++
+                    }
+                } else {
+                    val cid = "hyg_chk_${e.id}"
+                    if (cid !in existingHygIds) {
+                        existingHygIds.add(cid)
+                        curHygiene.add(0, AiCleanupItem(
+                            id = cid, kind = "UNSORTED", entryId = e.id,
+                            title = "Needs attention: '${e.note.take(28)}'",
+                            detail = "${fmtRs(e.amount)} on ${e.date} — AI wasn't sure, tap to pick category",
+                            originalNote = e.note,
+                            originalCategory = e.category, originalSubcategory = e.subcategory, originalCategoryId = e.categoryId,
+                            date = e.date
+                        ))
+                        newHygieneCount++
+                    }
+                }
+            }
         }
-        if (updatedCount > 0) {
+
+        if (updatedCount > 0 || newHygieneCount > 0) {
+            saveAiFinalizedMap(finalized)
+            saveHygieneItemsLocal(curHygiene)
             reloadFromLocal()
             scheduleBackgroundSync()
+        } else {
+            saveAiFinalizedMap(finalized)
         }
         updatedCount
     }

@@ -41,8 +41,20 @@ class AutoInsightWorker(
         val repo = TijoriRepository.get(applicationContext)
         return try {
             try { repo.syncWithFirestoreNow() } catch (ignored: Exception) {}
-            try { repo.runPendingCategoryBatchNow() } catch (ignored: Exception) {}
-            try { repo.runDailyHygienePassNow() } catch (ignored: Exception) {}
+            val aiSortedCount = try { repo.runPendingCategoryBatchNow() } catch (ignored: Exception) { 0 }
+            val hygieneFlaggedCount = try { repo.runDailyHygienePassNow() } catch (ignored: Exception) { 0 }
+            if (aiSortedCount > 0 || hygieneFlaggedCount > 0) {
+                val msg = buildList {
+                    if (aiSortedCount > 0) add("Sorted $aiSortedCount recent item(s)")
+                    if (hygieneFlaggedCount > 0) add("$hygieneFlaggedCount need your attention")
+                }.joinToString(" · ")
+                postNotification(
+                    NOTIF_ID_HYGIENE,
+                    "Tijori · Daily AI Check",
+                    "$msg — tap to review.",
+                    MainActivity.ACTION_OPEN_INSIGHTS
+                )
+            }
 
             // 1. Evening-Only SMS Check -> Lock-Screen Action Buttons for 1..2 clean alerts, collapsed summary for 3+!
             val (unmatchedCount, smsDone) = try { repo.runAutonomousDailySmsAuditNow() } catch (ignored: Exception) { 0 to false }
@@ -170,6 +182,7 @@ class AutoInsightWorker(
         private const val NOTIF_ID_SMS_SUMMARY = 7903
         private const val NOTIF_ID_STATEMENT = 7904
         private const val NOTIF_ID_CC_DUE = 7905
+        private const val NOTIF_ID_HYGIENE = 7906
         private const val NOTIF_ID_SMS_BASE = 7920
     }
 }
