@@ -114,6 +114,26 @@ fun KitchenMappingScreen(
         when (step) {
             // ── STEP 1: BODY PROFILE, DIET & COOKING GEAR ──
             0 -> {
+                Surface(
+                    onClick = { vm.openKitchenImportExportSheet("") },
+                    shape = RoundedCornerShape(TijoriDimens.CardRadius),
+                    color = TijoriColors.KitchenSoft,
+                    modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(TijoriDimens.CardRadius))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = TijoriColors.KitchenAccent, modifier = Modifier.size(22.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Import JSON", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                            Text("Load zones, pantry, empty dabbas & vada in one tap", fontSize = 12.sp, color = TijoriColors.TextDim)
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = TijoriColors.KitchenAccent)
+                    }
+                }
+
                 Surface(shape = RoundedCornerShape(22.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Your Visceral-Fat Nutrition Profile", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)

@@ -53,6 +53,16 @@ data class EmptyDabba(
     val lastHeld: String = ""
 )
 
+data class KitchenUtensil(
+    val id: String = "",
+    val name: String = "",
+    val kind: String = "COOKWARE", // COOKWARE | APPLIANCE | PREP_TOOL | SERVING
+    val size: String = "Medium", // Small | Medium | Large | Standard
+    val count: Int = 1,
+    val zoneId: String = "",
+    val note: String = ""
+)
+
 data class MealSlotPlan(
     val slot: String = "Dinner", // Morning | Lunch / Khaja | Dinner
     val title: String = "",
@@ -157,6 +167,7 @@ data class KitchenStateBlob(
     val zones: List<KitchenZone> = emptyList(),
     val items: List<PantryItem> = emptyList(),
     val emptyDabbas: List<EmptyDabba> = emptyList(),
+    val utensils: List<KitchenUtensil> = emptyList(),
     val mealPlan: MealPlanBundle? = null,
     val mealLogs: List<MealLog> = emptyList(),
     val shopItems: List<ShopItem> = emptyList(),
@@ -238,6 +249,35 @@ object KitchenDefaults {
     )
 
     val ITEM_CATEGORIES = listOf("Produce", "Meat & Eggs", "Dry Dabba", "Spice", "Dairy & Other")
+
+    val UTENSIL_KINDS = listOf("COOKWARE", "APPLIANCE", "PREP_TOOL", "SERVING")
+
+    val UTENSIL_SIZES = listOf("Small", "Medium", "Large", "Standard")
+
+    val UTENSIL_STARTER_CATALOG = listOf(
+        "Karai",
+        "Frying Pan",
+        "Pressure Cooker",
+        "Dekchi / Saucepan",
+        "Tawa",
+        "Steamer",
+        "Rice Cooker",
+        "Air Fryer",
+        "Momo Maker",
+        "Kettle",
+        "Blender / Mixer",
+        "Knife & Board",
+        "Mixing Bowl",
+        "Strainer / Chalni"
+    )
+
+    fun utensilKindLabel(kind: String): String = when (kind) {
+        "COOKWARE" -> "Cookware"
+        "APPLIANCE" -> "Appliance"
+        "PREP_TOOL" -> "Prep tool"
+        "SERVING" -> "Serving"
+        else -> kind
+    }
 
     fun defaultZones(): List<KitchenZone> = listOf(
         KitchenZone(id = "z_fridge", name = "Fridge", kind = "FRIDGE"),

@@ -14,7 +14,7 @@ android {
         targetSdk = 35
         val ciVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
         versionCode = ciVersionCode ?: 12
-        versionName = "2.8.1"
+        versionName = "2.9.0"
     }
 
     signingConfigs {

@@ -108,7 +108,8 @@ object KitchenAiClient {
         zones: List<KitchenZone>,
         items: List<PantryItem>,
         emptyDabbas: List<EmptyDabba>,
-        recentMeals: List<MealLog>
+        recentMeals: List<MealLog>,
+        utensils: List<KitchenUtensil> = emptyList()
     ): MealPlanBundle {
         val today = LocalDate.now()
         val zoneNameById = zones.associate { it.id to it.name }
@@ -125,6 +126,19 @@ object KitchenAiClient {
 
         val emptyLines = emptyDabbas.groupBy { it.size }.entries.joinToString(", ") { (sz, l) -> "${l.size}x $sz" }.ifBlank { "none" }
         val recentLines = recentMeals.take(8).joinToString("; ") { "${it.date} ${it.slot}: ${it.title} (${it.kcal}kcal, ${it.proteinG}g P)" }.ifBlank { "none" }
+
+        val gearAndVadaLines = buildList {
+            if (profile.equipment.isNotEmpty()) {
+                add("Appliances / Equipment: ${profile.equipment.joinToString(", ")}")
+            }
+            if (utensils.isNotEmpty()) {
+                utensils.forEach { u ->
+                    val zoneTag = zoneNameById[u.zoneId]?.let { ", in $it" }.orEmpty()
+                    val noteTag = u.note.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty()
+                    add("${u.name} (${u.size} x${u.count}, ${u.kind}$zoneTag$noteTag)")
+                }
+            }
+        }.joinToString("\n").ifBlank { profile.equipment.joinToString(", ").ifBlank { "Standard stovetop pan" } }
 
         val next4Dates = (0..3).map { offset ->
             val d = today.plusDays(offset.toLong())
@@ -143,11 +157,14 @@ object KitchenAiClient {
             - Primary goal: ${profile.goal}.
             - Daily targets: ~${profile.dailyKcalTarget} kcal, ~${profile.dailyProteinTarget}g protein, ~${profile.dailyFiberTarget}g fiber.
             - STRICT DIETARY RULES: Allowed meats/proteins: ${profile.allowedProteins.joinToString(", ")}. NEVER include: ${profile.avoidedFoods.joinToString(", ")}.
-            - AVAILABLE GEAR ONLY: ${profile.equipment.joinToString(", ")}. Never require an oven or tools not listed!
+            - STRICT VADA & GEAR RULES:
+              1. ONLY use appliances and vada (cookware/utensils) listed in <available_vada_and_gear>. Never assume an oven, pressure cooker, blender, or extra pans if not listed.
+              2. Actively ADAPT recipe techniques to match available vada (e.g. no pressure cooker -> use soaked pan/rice-cooker method for dal/chana; no blender -> finely chopped/grated aromatics; limited pans -> pair Air Fryer + 1 pan/karai cleanly instead of 3 simultaneous vessels).
+              3. Mention the EXACT vessel(s) in both the "gear" field and "steps" so cooking after 7:30 PM is frictionless.
 
             COOKING PHILOSOPHY:
             1. NO KITCHEN SCALE — express ingredient quantities in Nepali solo visual terms (e.g. "1 fist chicken", "2 eggs", "1 katori dal", "2 tbsp sattu", "1 handful saag").
-            2. DO NOT make every dinner a boring 1-pot dish! Rotate techniques across your gear: crispy Air Fryer mains, pan-seared stir-fries, Steamer combos, separate protein + saag/curd side plates, quick 15–20 min post-7:30 PM dinners.
+            2. DO NOT make every dinner a boring 1-pot dish! Rotate techniques across your available gear & vada: crispy Air Fryer mains, pan-seared stir-fries, Steamer combos, separate protein + saag/curd side plates, quick 15–20 min post-7:30 PM dinners.
             3. PRIORITIZE PERISHABLES close to expiring first (mention them in expiryRescue).
             4. Keep every day's 3 slots realistic for his real schedule:
                - "Morning": quick 5–10 min high-protein fuel (or black coffee + protein add-on)
@@ -160,6 +177,9 @@ object KitchenAiClient {
             Build a 4-DAY ROLLING MEAL PLAN (serves as offline backup if AI doesn't run tomorrow!) for dates: $next4Dates.
             Also include 3 motivating "upgradeIdeas" (recipes where he already owns most items and only needs 1–2 small buys from Kathmandu bazaar/Bhatbhateni).
 
+            <available_vada_and_gear>
+            $gearAndVadaLines
+            </available_vada_and_gear>
             <pantry_inventory>
             $pantryLines
             </pantry_inventory>

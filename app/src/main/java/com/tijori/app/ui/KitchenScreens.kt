@@ -2,7 +2,10 @@
 
 package com.tijori.app.ui
 
+import android.content.Intent
 import android.graphics.BitmapFactory
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -39,6 +42,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -581,7 +586,8 @@ fun KitchenPantryScreen(
 ) {
     val kitchen by vm.kitchen.collectAsState()
     val isScanning by vm.isScanningPantry.collectAsState()
-    var filterKey by remember { mutableStateOf("ALL") } // ALL | EMPTY_DABBAS | GEAR | <zoneId>
+    var filterKey by remember { mutableStateOf("ALL") } // ALL | EMPTY_DABBAS | VADA | GEAR | <zoneId>
+    var showAddVadaDialog by remember { mutableStateOf(false) }
 
     val today = LocalDate.now()
     val expiringSoon = remember(kitchen.items) {
@@ -591,8 +597,120 @@ fun KitchenPantryScreen(
         }
     }
 
-    val activeZoneId = if (filterKey !in listOf("ALL", "EMPTY_DABBAS", "GEAR")) filterKey
+    val activeZoneId = if (filterKey !in listOf("ALL", "EMPTY_DABBAS", "VADA", "GEAR")) filterKey
     else (kitchen.zones.firstOrNull()?.id ?: "z_fridge")
+
+    if (showAddVadaDialog) {
+        var vName by remember { mutableStateOf("") }
+        var vKind by remember { mutableStateOf("COOKWARE") }
+        var vSize by remember { mutableStateOf("Medium") }
+        var vCount by remember { mutableStateOf(1) }
+        var vZoneId by remember { mutableStateOf(kitchen.zones.firstOrNull()?.id.orEmpty()) }
+        var vNote by remember { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { showAddVadaDialog = false },
+            containerColor = TijoriColors.Surface,
+            title = { Text("Add Vada / Cookware", color = TijoriColors.TextBright, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(KitchenDefaults.UTENSIL_STARTER_CATALOG) { preset ->
+                            Surface(
+                                onClick = { vName = preset },
+                                shape = RoundedCornerShape(TijoriDimens.FullPill),
+                                color = if (vName == preset) TijoriColors.KitchenSoft else TijoriColors.Bg
+                            ) {
+                                Text(preset, fontSize = 11.5.sp, color = if (vName == preset) TijoriColors.KitchenAccent else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = vName,
+                        onValueChange = { vName = it },
+                        label = { Text("Name (e.g. Karai, Tawa)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Type", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(KitchenDefaults.UTENSIL_KINDS) { k ->
+                            PantryFilterChip(KitchenDefaults.utensilKindLabel(k), vKind == k) { vKind = k }
+                        }
+                    }
+                    Text("Size", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        KitchenDefaults.UTENSIL_SIZES.forEach { sz ->
+                            val sel = vSize == sz
+                            Surface(
+                                onClick = { vSize = sz },
+                                shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                                color = if (sel) TijoriColors.KitchenSoft else TijoriColors.Bg,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(modifier = Modifier.padding(vertical = 7.dp), contentAlignment = Alignment.Center) {
+                                    Text(sz.take(3), fontSize = 11.5.sp, color = if (sel) TijoriColors.KitchenAccent else TijoriColors.TextDim)
+                                }
+                            }
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Count", fontSize = 12.5.sp, color = TijoriColors.TextDim)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { vCount = (vCount - 1).coerceAtLeast(1) }, modifier = Modifier.size(36.dp), contentPadding = PaddingValues(0.dp)) { Text("−") }
+                            Text("$vCount", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextBright)
+                            OutlinedButton(onClick = { vCount = (vCount + 1).coerceAtMost(20) }, modifier = Modifier.size(36.dp), contentPadding = PaddingValues(0.dp)) { Text("+") }
+                        }
+                    }
+                    if (kitchen.zones.isNotEmpty()) {
+                        Text("Stored in", fontSize = 12.sp, color = TijoriColors.TextDim)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(kitchen.zones) { z ->
+                                PantryFilterChip(z.name, vZoneId == z.id) { vZoneId = z.id }
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = vNote,
+                        onValueChange = { vNote = it },
+                        label = { Text("Note (optional, e.g. non-stick, 2L)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (vName.isNotBlank()) {
+                            vm.addOrUpdateUtensil(
+                                KitchenUtensil(
+                                    id = "ut_${System.currentTimeMillis()}",
+                                    name = vName.trim(),
+                                    kind = vKind,
+                                    size = vSize,
+                                    count = vCount,
+                                    zoneId = vZoneId,
+                                    note = vNote.trim()
+                                )
+                            )
+                            showAddVadaDialog = false
+                        }
+                    },
+                    enabled = vName.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg)
+                ) { Text("Save", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddVadaDialog = false }) { Text("Cancel", color = TijoriColors.TextDim) }
+            }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -603,16 +721,19 @@ fun KitchenPantryScreen(
     ) {
         KitchenTopHeader(
             title = "Pantry",
-            subtitle = "${kitchen.items.count { it.fillLevel != "EMPTY" }} stocked · ${kitchen.emptyDabbas.size} empty dabbas",
+            subtitle = buildString {
+                append("${kitchen.items.count { it.fillLevel != "EMPTY" }} stocked · ${kitchen.emptyDabbas.size} empty")
+                if (kitchen.utensils.isNotEmpty()) append(" · ${kitchen.utensils.size} vada")
+            },
             vm = vm
         )
 
-        // Action bar: Snap Item(s) | Gallery | Manual | Re-open Setup
+        // Action bar: Snap Item(s) | Gallery | Manual
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = { onSnapPantryCamera(activeZoneId) },
                 enabled = !isScanning,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(TijoriDimens.RowRadius),
                 colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
                 modifier = Modifier.weight(1.1f).height(44.dp)
             ) {
@@ -624,17 +745,35 @@ fun KitchenPantryScreen(
             OutlinedButton(
                 onClick = { onPickPantryGallery(activeZoneId) },
                 enabled = !isScanning,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(TijoriDimens.RowRadius),
                 modifier = Modifier.height(44.dp)
             ) {
                 Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Gallery", tint = TijoriColors.Text, modifier = Modifier.size(16.dp))
             }
             OutlinedButton(
                 onClick = { vm.openManualPantryItemSheet(activeZoneId) },
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(0.8f).height(44.dp)
+                shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                modifier = Modifier.weight(0.75f).height(44.dp)
             ) {
                 Text("+ Add", fontSize = 12.5.sp, color = TijoriColors.TextBright)
+            }
+        }
+
+        // Compact Import / Export JSON pill
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Surface(
+                onClick = { vm.openKitchenImportExportSheet("") },
+                shape = RoundedCornerShape(TijoriDimens.FullPill),
+                color = TijoriColors.Surface
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(Icons.Rounded.DataObject, contentDescription = null, tint = TijoriColors.KitchenAccent, modifier = Modifier.size(15.dp))
+                    Text("Import / Export JSON", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright)
+                }
             }
         }
 
@@ -670,11 +809,69 @@ fun KitchenPantryScreen(
                 PantryFilterChip("Empty Dabbas (${kitchen.emptyDabbas.size})", filterKey == "EMPTY_DABBAS") { filterKey = "EMPTY_DABBAS" }
             }
             item {
+                PantryFilterChip("Vada (${kitchen.utensils.size})", filterKey == "VADA") { filterKey = "VADA" }
+            }
+            item {
                 PantryFilterChip("Gear & Setup", filterKey == "GEAR") { filterKey = "GEAR" }
             }
         }
 
         when (filterKey) {
+            "VADA" -> {
+                val zoneNames = kitchen.zones.associate { it.id to it.name }
+                Button(
+                    onClick = { showAddVadaDialog = true },
+                    shape = RoundedCornerShape(TijoriDimens.FullPill),
+                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSoft, contentColor = TijoriColors.KitchenAccent),
+                    modifier = Modifier.fillMaxWidth().height(44.dp).border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(TijoriDimens.FullPill))
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Add Vada / Cookware", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+                if (kitchen.utensils.isEmpty()) {
+                    Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            "No vada tracked yet. Add cookware like Karai, Tawa, or Pressure Cooker (or import JSON) so Chef AI adapts recipes strictly to what you own.",
+                            fontSize = 13.sp,
+                            color = TijoriColors.TextDim,
+                            modifier = Modifier.padding(16.dp)
+                        )
+                    }
+                } else {
+                    kitchen.utensils.forEach { u ->
+                        Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = if (u.count > 1) "${u.name} ×${u.count}" else u.name,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TijoriColors.TextBright
+                                    )
+                                    val meta = buildList {
+                                        add(KitchenDefaults.utensilKindLabel(u.kind))
+                                        add(u.size)
+                                        zoneNames[u.zoneId]?.let { add(it) }
+                                    }.joinToString(" · ")
+                                    Text(meta, fontSize = 12.sp, color = TijoriColors.TextDim)
+                                    if (u.note.isNotBlank()) {
+                                        Text(u.note, fontSize = 11.5.sp, color = TijoriColors.KitchenAccent)
+                                    }
+                                }
+                                IconButton(onClick = { vm.removeUtensil(u.id) }, modifier = Modifier.size(40.dp)) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             "EMPTY_DABBAS" -> {
                 if (kitchen.emptyDabbas.isEmpty()) {
                     Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
@@ -711,7 +908,7 @@ fun KitchenPantryScreen(
                                     ) {
                                         Text("Fill Dabba", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
                                     }
-                                    IconButton(onClick = { vm.deleteEmptyDabba(d.id) }, modifier = Modifier.size(30.dp)) {
+                                    IconButton(onClick = { vm.deleteEmptyDabba(d.id) }, modifier = Modifier.size(40.dp)) {
                                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(17.dp))
                                     }
                                 }
@@ -1921,3 +2118,224 @@ fun ManualPantryItemSheet(
         }
     }
 }
+
+@Composable
+fun KitchenImportExportSheet(
+    vm: TijoriViewModel,
+    jsonText: String,
+    onPickJsonFile: () -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val kitchen by vm.kitchen.collectAsState()
+    var mode by remember { mutableStateOf(KitchenInventoryCodec.ImportMode.REPLACE_INVENTORY) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    val parsedResult = remember(jsonText, kitchen.zones) {
+        if (jsonText.isBlank()) null
+        else KitchenInventoryCodec.parse(jsonText, existingZones = kitchen.zones)
+    }
+    val parsedOk = parsedResult?.getOrNull()
+    val parseError = parsedResult?.exceptionOrNull()?.message
+
+    fun exportKitchenFile() {
+        try {
+            val content = vm.exportKitchenInventoryJson()
+            val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val file = File(dir, "tijori-kitchen-${todayIso()}.json")
+            file.writeText(content)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/json"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(shareIntent, "Export Kitchen Inventory JSON"))
+        } catch (e: Exception) {
+            vm.showMessage("Export failed: ${e.message}")
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { vm.closeKitchenImportExportSheet() },
+        sheetState = sheetState,
+        containerColor = TijoriColors.Surface,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = TijoriColors.Hairline) }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                "Import / Export Kitchen JSON",
+                style = MaterialTheme.typography.headlineSmall,
+                color = TijoriColors.TextBright
+            )
+            Text(
+                "Paste JSON from Gemini or pick a .json file. Supports zones, items, emptyDabbas, utensils (or vada), profile, shopItems & priceHistory.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TijoriColors.TextDim
+            )
+
+            // Action buttons row: Pick file | Paste | Export JSON
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = onPickJsonFile,
+                    shape = RoundedCornerShape(TijoriDimens.FullPill),
+                    modifier = Modifier.weight(1f).height(42.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp)
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = TijoriColors.KitchenAccent, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Pick .json", fontSize = 11.5.sp, color = TijoriColors.TextBright, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val pasted = clipboard.getText()?.text.orEmpty()
+                        if (pasted.isNotBlank()) vm.updateKitchenImportSheetText(pasted)
+                        else vm.showMessage("Clipboard is empty")
+                    },
+                    shape = RoundedCornerShape(TijoriDimens.FullPill),
+                    modifier = Modifier.weight(0.85f).height(42.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp)
+                ) {
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = TijoriColors.Text, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Paste", fontSize = 11.5.sp, color = TijoriColors.TextBright, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { exportKitchenFile() },
+                    shape = RoundedCornerShape(TijoriDimens.FullPill),
+                    modifier = Modifier.weight(0.95f).height(42.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp)
+                ) {
+                    Icon(Icons.Rounded.IosShare, contentDescription = null, tint = TijoriColors.Free, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Export", fontSize = 11.5.sp, color = TijoriColors.TextBright, maxLines = 1)
+                }
+            }
+
+            // Editable JSON box
+            OutlinedTextField(
+                value = jsonText,
+                onValueChange = { vm.updateKitchenImportSheetText(it) },
+                label = { Text("Kitchen JSON (markdown fences OK)") },
+                placeholder = { Text("{\"zones\": [...], \"items\": [...], \"vada\": [...]}") },
+                minLines = 6,
+                maxLines = 12,
+                shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            // Live validation & preview card
+            if (parseError != null) {
+                Surface(
+                    shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                    color = TijoriColors.DueSoft,
+                    modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.DueBorder, RoundedCornerShape(TijoriDimens.RowRadius))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = TijoriColors.Due, modifier = Modifier.size(18.dp))
+                        Text(parseError, style = MaterialTheme.typography.bodySmall, color = TijoriColors.TextBright)
+                    }
+                }
+            } else if (parsedOk != null) {
+                Surface(
+                    shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                    color = TijoriColors.KitchenSoft,
+                    modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(TijoriDimens.RowRadius))
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = buildString {
+                                append("${parsedOk.zones.size} zones · ${parsedOk.items.size} items · ${parsedOk.emptyDabbas.size} empty dabbas · ${parsedOk.utensils.size} vada")
+                                if (parsedOk.gearCount > 0) append(" · ${parsedOk.gearCount} gear")
+                            },
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TijoriColors.TextBright
+                        )
+                        val zoneNames = parsedOk.zones.associate { it.id to it.name }
+                        val grouped = parsedOk.items.groupBy { zoneNames[it.zoneId] ?: "Kitchen" }
+                        grouped.entries.take(5).forEach { (zName, zItems) ->
+                            val sample = zItems.take(4).joinToString(", ") { it.name }
+                            val more = if (zItems.size > 4) " +${zItems.size - 4}" else ""
+                            Text("$zName: $sample$more", style = MaterialTheme.typography.bodySmall, color = TijoriColors.TextDim)
+                        }
+                        if (parsedOk.utensils.isNotEmpty()) {
+                            val vadaPreview = parsedOk.utensils.take(5).joinToString(", ") {
+                                if (it.count > 1) "${it.name}×${it.count}" else it.name
+                            }
+                            val moreV = if (parsedOk.utensils.size > 5) " +${parsedOk.utensils.size - 5}" else ""
+                            Text("Vada: $vadaPreview$moreV", style = MaterialTheme.typography.bodySmall, color = TijoriColors.KitchenAccent)
+                        }
+                    }
+                }
+            }
+
+            // Mode toggle chips: Replace Inventory vs Merge / Update
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                val replaceSel = mode == KitchenInventoryCodec.ImportMode.REPLACE_INVENTORY
+                Surface(
+                    onClick = { mode = KitchenInventoryCodec.ImportMode.REPLACE_INVENTORY },
+                    shape = RoundedCornerShape(TijoriDimens.FullPill),
+                    color = if (replaceSel) TijoriColors.KitchenSoft else TijoriColors.Bg,
+                    modifier = Modifier
+                        .weight(1f)
+                        .then(if (replaceSel) Modifier.border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(TijoriDimens.FullPill)) else Modifier)
+                ) {
+                    Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            "Replace Inventory",
+                            fontSize = 12.5.sp,
+                            fontWeight = if (replaceSel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (replaceSel) TijoriColors.TextBright else TijoriColors.TextDim
+                        )
+                    }
+                }
+                val mergeSel = mode == KitchenInventoryCodec.ImportMode.MERGE
+                Surface(
+                    onClick = { mode = KitchenInventoryCodec.ImportMode.MERGE },
+                    shape = RoundedCornerShape(TijoriDimens.FullPill),
+                    color = if (mergeSel) TijoriColors.KitchenSoft else TijoriColors.Bg,
+                    modifier = Modifier
+                        .weight(1f)
+                        .then(if (mergeSel) Modifier.border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(TijoriDimens.FullPill)) else Modifier)
+                ) {
+                    Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            "Merge / Update",
+                            fontSize = 12.5.sp,
+                            fontWeight = if (mergeSel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (mergeSel) TijoriColors.TextBright else TijoriColors.TextDim
+                        )
+                    }
+                }
+            }
+
+            Button(
+                onClick = {
+                    val res = vm.importKitchenInventory(jsonText, mode)
+                    res.onFailure { err -> vm.showMessage(err.message ?: "Import failed") }
+                },
+                enabled = parsedOk != null,
+                shape = RoundedCornerShape(TijoriDimens.FullPill),
+                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                modifier = Modifier.fillMaxWidth().height(48.dp)
+            ) {
+                Text("Apply to Kitchen", fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
+

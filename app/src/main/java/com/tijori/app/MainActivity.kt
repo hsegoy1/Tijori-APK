@@ -104,6 +104,25 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private val pickKitchenJsonLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                val text = contentResolver.openInputStream(uri)?.use { stream ->
+                    stream.bufferedReader(Charsets.UTF_8).readText()
+                }.orEmpty()
+                if (text.isNotBlank()) {
+                    vm.openKitchenImportExportSheet(text)
+                } else {
+                    vm.showMessage("Selected file is empty")
+                }
+            } catch (e: Exception) {
+                vm.showMessage("Could not read JSON file: ${e.message}")
+            }
+        }
+    }
+
     private val requestSmsPermsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -167,6 +186,10 @@ class MainActivity : FragmentActivity() {
                                     "*/*"
                                 )
                             )
+                        },
+                        onPickKitchenJsonClick = {
+                            suppressNextRelock = true
+                            pickKitchenJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                         },
                         onRequestSmsPermission = {
                             suppressNextRelock = true
@@ -369,6 +392,7 @@ private fun TijoriRootScaffold(
     onSnapMealCamera: (String) -> Unit,
     onPickMealGallery: (String) -> Unit,
     onPickStatementsClick: () -> Unit,
+    onPickKitchenJsonClick: () -> Unit,
     onRequestSmsPermission: () -> Unit
 ) {
     val activeSpace by vm.activeSpace.collectAsState()
@@ -388,6 +412,7 @@ private fun TijoriRootScaffold(
     val pendingPantryScan by vm.pendingPantryScan.collectAsState()
     val manualPantrySheet by vm.manualPantrySheet.collectAsState()
     val mealSnapSheet by vm.mealSnapSheet.collectAsState()
+    val kitchenImportSheet by vm.kitchenImportSheet.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
     val lastDeleted by vm.lastDeletedEntry.collectAsState()
 
@@ -654,5 +679,8 @@ private fun TijoriRootScaffold(
     }
     mealSnapSheet?.let { (photoPath, hint) ->
         MealSnapReviewSheet(vm = vm, initialPhotoPath = photoPath, initialHint = hint)
+    }
+    kitchenImportSheet?.let { rawJson ->
+        KitchenImportExportSheet(vm = vm, jsonText = rawJson, onPickJsonFile = onPickKitchenJsonClick)
     }
 }

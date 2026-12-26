@@ -718,6 +718,55 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val _kitchenImportSheet = MutableStateFlow<String?>(null) // null = closed, "" or JSON = open
+    val kitchenImportSheet: StateFlow<String?> = _kitchenImportSheet.asStateFlow()
+
+    fun openKitchenImportExportSheet(prefillJson: String = "") {
+        _kitchenImportSheet.value = prefillJson
+    }
+
+    fun updateKitchenImportSheetText(text: String) {
+        if (_kitchenImportSheet.value != null) {
+            _kitchenImportSheet.value = text
+        }
+    }
+
+    fun closeKitchenImportExportSheet() {
+        _kitchenImportSheet.value = null
+    }
+
+    fun addOrUpdateUtensil(utensil: com.tijori.app.data.KitchenUtensil) {
+        repo.addOrUpdateUtensil(utensil)
+        showMessage("Saved ${utensil.name}")
+    }
+
+    fun removeUtensil(utensilId: String) {
+        repo.removeUtensil(utensilId)
+        showMessage("Removed cookware item")
+    }
+
+    fun exportKitchenInventoryJson(): String = repo.exportKitchenInventoryJson()
+
+    fun importKitchenInventory(
+        rawJson: String,
+        mode: com.tijori.app.data.KitchenInventoryCodec.ImportMode
+    ): Result<com.tijori.app.data.KitchenInventoryCodec.ParsedKitchenImport> {
+        val hadPlanBefore = kitchen.value.mealPlan != null
+        val res = repo.importKitchenInventory(rawJson, mode)
+        res.onSuccess { parsed ->
+            val zCount = parsed.zones.size.takeIf { it > 0 } ?: kitchen.value.zones.size
+            val iCount = parsed.items.size
+            val uCount = parsed.utensils.size
+            closeKitchenImportExportSheet()
+            _kitchenTab.value = KitchenTab.Pantry
+            showMessage("Imported $iCount items & $uCount vada across $zCount zones ✓")
+            if (!hadPlanBefore && kitchen.value.mealPlan == null) {
+                generateFourDayMealPlan()
+            }
+        }
+        return res
+    }
+
     fun generateFourDayMealPlan() {
         if (_isGeneratingMealPlan.value) return
         viewModelScope.launch {

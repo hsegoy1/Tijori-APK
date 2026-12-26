@@ -866,7 +866,17 @@ class TijoriRepository(private val appContext: Context) {
             try {
                 val parsed = gson.fromJson(raw, KitchenStateBlob::class.java)
                 if (parsed != null) {
-                    return if (parsed.zones.isEmpty()) parsed.copy(zones = KitchenDefaults.defaultZones()) else parsed
+                    @Suppress("USELESS_ELVIS")
+                    val safeUtensils = parsed.utensils ?: emptyList()
+                    @Suppress("USELESS_ELVIS")
+                    val safePrices = parsed.priceHistory ?: emptyList()
+                    @Suppress("USELESS_ELVIS")
+                    val safeZones = (parsed.zones ?: emptyList()).ifEmpty { KitchenDefaults.defaultZones() }
+                    return parsed.copy(
+                        zones = safeZones,
+                        utensils = safeUtensils,
+                        priceHistory = safePrices
+                    )
                 }
             } catch (ignored: Exception) {}
         }
@@ -1242,6 +1252,37 @@ class TijoriRepository(private val appContext: Context) {
         }
     }
 
+    fun addOrUpdateUtensil(utensil: KitchenUtensil) {
+        updateKitchenState { k ->
+            val id = utensil.id.ifBlank { "ut_${System.currentTimeMillis()}" }
+            val clean = utensil.copy(id = id, count = utensil.count.coerceAtLeast(1))
+            val idx = k.utensils.indexOfFirst { it.id == id }
+            val next = if (idx >= 0) {
+                k.utensils.toMutableList().apply { this[idx] = clean }
+            } else {
+                k.utensils + clean
+            }
+            k.copy(utensils = next)
+        }
+    }
+
+    fun removeUtensil(utensilId: String) {
+        updateKitchenState { k -> k.copy(utensils = k.utensils.filterNot { it.id == utensilId }) }
+    }
+
+    fun importKitchenInventory(
+        rawJson: String,
+        mode: KitchenInventoryCodec.ImportMode
+    ): Result<KitchenInventoryCodec.ParsedKitchenImport> {
+        val current = loadKitchenBlobLocal()
+        val parsedRes = KitchenInventoryCodec.parse(rawJson, existingZones = current.zones)
+        val parsed = parsedRes.getOrElse { return Result.failure(it) }
+        updateKitchenState { cur -> KitchenInventoryCodec.mergeInto(cur, parsed, mode) }
+        return Result.success(parsed)
+    }
+
+    fun exportKitchenInventoryJson(): String = KitchenInventoryCodec.exportPrettyJson(loadKitchenBlobLocal())
+
     suspend fun generateFourDayPlanNow(): Result<MealPlanBundle> = withContext(Dispatchers.IO) {
         try {
             val k = loadKitchenBlobLocal()
@@ -1250,7 +1291,8 @@ class TijoriRepository(private val appContext: Context) {
                 zones = k.zones,
                 items = k.items,
                 emptyDabbas = k.emptyDabbas,
-                recentMeals = k.mealLogs
+                recentMeals = k.mealLogs,
+                utensils = k.utensils
             )
             if (AiClient.lastKitchenDiagnostic.isNotBlank()) {
                 db.putKv("last_kitchen_diag", AiClient.lastKitchenDiagnostic)
