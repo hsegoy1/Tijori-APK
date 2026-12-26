@@ -74,7 +74,7 @@ fun HomeScreen(
     val queuedReceipts = remember(receipts) { receipts.filter { it.status == "PENDING" || it.status == "SCANNING" } }
     val failedReceipts = remember(receipts) { receipts.filter { it.status == "FAILED" } }
     val unmatchedSmsList = remember(smsAlerts) { smsAlerts.filter { it.status == "UNMATCHED" } }
-    val activeHygieneList = remember(hygieneItems) { hygieneItems.filter { it.status == "ACTIVE" } }
+    val activeHygieneList = remember(hygieneItems) { hygieneItems.filter { !it.dismissed && !it.undone } }
     val tallyReviewCount = remember(tallySession) {
         tallySession?.let { s ->
             s.missingInTijori.size + s.unloggedBankFees.size + s.amountMismatches.size +
