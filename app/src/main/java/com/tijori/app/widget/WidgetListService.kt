@@ -222,14 +222,12 @@ private class ChefListFactory(private val context: Context) : RemoteViewsService
         if (!k.profile.mappingCompleted || plan.days.isEmpty()) return
 
         val todayStr = todayIso()
-        val h = LocalTime.now().hour
-        val preferred = when {
-            h < 11 -> "Morning"
-            h < 16 -> "Lunch"
-            else -> "Dinner"
+        val now = LocalTime.now()
+        val preferred = com.tijori.app.data.KitchenEngine.timeWindowSlot(now.hour, now.minute)
+        val todayDay = com.tijori.app.data.KitchenEngine.selectDayPlan(plan, todayStr) ?: plan.days.first()
+        val orderedToday = todayDay.meals.sortedBy {
+            if (com.tijori.app.data.KitchenEngine.normalizeSlot(it.slot) == preferred) 0 else 1
         }
-        val todayDay = plan.days.find { it.date == todayStr } ?: plan.days.first()
-        val orderedToday = todayDay.meals.sortedBy { if (it.slot.contains(preferred, ignoreCase = true)) 0 else 1 }
         for (m in orderedToday) meals.add("${todayDay.dayLabel} · ${m.slot}" to m)
         for (d in plan.days) {
             if (d.date != todayDay.date) {
@@ -244,12 +242,16 @@ private class ChefListFactory(private val context: Context) : RemoteViewsService
     override fun getViewAt(position: Int): RemoteViews {
         val rv = RemoteViews(context.packageName, R.layout.widget_chef_item)
         val (slotLbl, m) = meals.getOrNull(position) ?: return rv
+        val badges = com.tijori.app.data.KitchenEngine.sanitizeGearBadge(m.gearBadge, m.gear).joinToString(" · ")
         rv.setTextViewText(R.id.tv_chef_row_slot, slotLbl)
         rv.setTextViewText(R.id.tv_chef_row_macro, "${m.proteinG}g P · ${m.kcal} kcal")
         rv.setTextViewText(R.id.tv_chef_row_title, m.title)
         val rescue = if (m.expiryRescue.isNotBlank()) " · Uses ${m.expiryRescue}" else ""
-        rv.setTextViewText(R.id.tv_chef_row_meta, "${m.cookMinutes}m · ${m.gear}$rescue")
-        val fillIn = Intent().apply { putExtra(MainActivity.EXTRA_ACTION, MainActivity.ACTION_OPEN_KITCHEN_CHEF) }
+        rv.setTextViewText(R.id.tv_chef_row_meta, "${m.cookMinutes}m · $badges$rescue")
+        val fillIn = Intent().apply {
+            putExtra(MainActivity.EXTRA_ACTION, MainActivity.ACTION_OPEN_KITCHEN_COOK)
+            putExtra(MainActivity.EXTRA_MEAL_SLOT, com.tijori.app.data.KitchenEngine.normalizeSlot(m.slot))
+        }
         rv.setOnClickFillInIntent(R.id.chef_item_root, fillIn)
         return rv
     }

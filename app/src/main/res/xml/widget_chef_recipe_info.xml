@@ -5,7 +5,7 @@
     android:targetCellWidth="4"
     android:targetCellHeight="2"
     android:minResizeWidth="220dp"
-    android:minResizeHeight="110dp"
+    android:minResizeHeight="84dp"
     android:updatePeriodMillis="1800000"
     android:initialLayout="@layout/widget_chef_recipe"
     android:resizeMode="horizontal|vertical"

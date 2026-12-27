@@ -45,10 +45,21 @@ class ScheduledInsightReceiver : BroadcastReceiver() {
                     repo.markMonthlyCcReminderSent()
                 }
             }
+            ACTION_REFRESH_KITCHEN_WIDGETS -> {
+                com.tijori.app.widget.WidgetUpdater.refreshKitchenWidgets(context)
+                InsightScheduler.scheduleNextKitchenWidgetRefresh(context)
+            }
             ACTION_OFFPEAK_RETRY -> InsightScheduler.enqueueOffPeakWorker(context)
-            ACTION_RUN_NIGHTLY,
+            ACTION_RUN_NIGHTLY -> InsightScheduler.enqueueImmediateAutoInsight(context)
             Intent.ACTION_BOOT_COMPLETED,
-            Intent.ACTION_MY_PACKAGE_REPLACED -> InsightScheduler.enqueueImmediateAutoInsight(context)
+            Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                com.tijori.app.widget.WidgetUpdater.refreshKitchenWidgets(context)
+                InsightScheduler.enqueueImmediateAutoInsight(context)
+            }
+            Intent.ACTION_TIMEZONE_CHANGED,
+            Intent.ACTION_TIME_CHANGED -> {
+                com.tijori.app.widget.WidgetUpdater.refreshKitchenWidgets(context)
+            }
         }
     }
 
@@ -79,5 +90,6 @@ class ScheduledInsightReceiver : BroadcastReceiver() {
         const val ACTION_SATURDAY_TALLY_REMINDER = "com.tijori.app.ACTION_SATURDAY_TALLY_REMINDER"
         const val ACTION_MONTHLY_CC_REMINDER = "com.tijori.app.ACTION_MONTHLY_CC_REMINDER"
         const val ACTION_OFFPEAK_RETRY = "com.tijori.app.ACTION_OFFPEAK_RETRY"
+        const val ACTION_REFRESH_KITCHEN_WIDGETS = "com.tijori.app.ACTION_REFRESH_KITCHEN_WIDGETS"
     }
 }

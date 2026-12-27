@@ -205,6 +205,7 @@ class TijoriRepository(private val appContext: Context) {
         _pendingSyncCount.value = db.getPendingSyncOps().size
         if (updateWidgets) {
             WidgetUpdater.updateAll(appContext, _entries.value, _rentLedger.value, _pendingSyncCount.value, _receipts.value, _insights.value, k)
+            com.tijori.app.worker.InsightScheduler.scheduleNextKitchenWidgetRefresh(appContext)
         }
     }
 
@@ -892,37 +893,7 @@ class TijoriRepository(private val appContext: Context) {
             try {
                 val parsed = gson.fromJson(raw, KitchenStateBlob::class.java)
                 if (parsed != null) {
-                    @Suppress("USELESS_ELVIS")
-                    val safeUtensils = parsed.utensils ?: emptyList()
-                    @Suppress("USELESS_ELVIS")
-                    val safePrices = parsed.priceHistory ?: emptyList()
-                    @Suppress("USELESS_ELVIS")
-                    val safeZones = (parsed.zones ?: emptyList()).ifEmpty { KitchenDefaults.defaultZones() }
-                    val rawProfile = parsed.profile
-                    @Suppress("USELESS_ELVIS")
-                    val safeAvoided = ((rawProfile.avoidedFoods ?: emptyList()).ifEmpty { listOf("Buff", "Pork", "Seafood / Fish") }).toMutableList().apply {
-                        for (b in KitchenDefaults.STRICT_BANNED_FOODS) {
-                            if (none { it.equals(b, ignoreCase = true) }) add(0, b)
-                        }
-                    }
-                    @Suppress("USELESS_ELVIS")
-                    val safeProfile = rawProfile.copy(
-                        householdSize = rawProfile.householdSize.coerceAtLeast(1),
-                        allowedProteins = (rawProfile.allowedProteins ?: emptyList()).ifEmpty { KitchenProfile().allowedProteins },
-                        favoriteProteins = (rawProfile.favoriteProteins ?: emptyList()).ifEmpty { KitchenProfile().favoriteProteins },
-                        avoidedFoods = safeAvoided,
-                        scheduleNote = (rawProfile.scheduleNote ?: "").ifBlank { KitchenDefaults.DEFAULT_SCHEDULE_NOTE },
-                        tasteProfile = (rawProfile.tasteProfile ?: "").ifBlank { KitchenDefaults.DEFAULT_TASTE_PROFILE },
-                        favoriteDishes = (rawProfile.favoriteDishes ?: emptyList()).ifEmpty { KitchenDefaults.DEFAULT_FAVORITE_DISHES },
-                        equipment = (rawProfile.equipment ?: emptyList()).ifEmpty { KitchenProfile().equipment },
-                        weightHistory = rawProfile.weightHistory ?: emptyList()
-                    )
-                    return parsed.copy(
-                        profile = safeProfile,
-                        zones = safeZones,
-                        utensils = safeUtensils,
-                        priceHistory = safePrices
-                    )
+                    return KitchenEngine.sanitizeLegacyBlob(parsed)
                 }
             } catch (ignored: Exception) {}
         }
@@ -1152,7 +1123,7 @@ class TijoriRepository(private val appContext: Context) {
 
     /**
      * Updates a PantryItem fill level; if moved to EMPTY, automatically registers an Empty Dabba (if container)
-     * and adds the item to the Shopping List!
+     * and pushes to Buy List ONLY for non-staple items without a stocked backup pair.
      */
     fun setPantryItemFill(itemId: String, nextFill: String) {
         updateKitchenState { k ->
@@ -1171,6 +1142,8 @@ class TijoriRepository(private val appContext: Context) {
             }
             val nextEmpty = k.emptyDabbas.toMutableList()
             val nextShop = k.shopItems.toMutableList()
+            val hasBackup = KitchenEngine.detectBackupMatch(target, nextItems, k.zones) != null
+            val isStaple = KitchenEngine.isStapleItem(target)
             if (nextFill == "EMPTY" && target.fillLevel != "EMPTY") {
                 if (target.dabbaSize != "Packet") {
                     nextEmpty.add(
@@ -1184,7 +1157,7 @@ class TijoriRepository(private val appContext: Context) {
                         )
                     )
                 }
-                if (nextShop.none { it.name.equals(target.name, ignoreCase = true) }) {
+                if (!hasBackup && !isStaple && nextShop.none { it.name.equals(target.name, ignoreCase = true) }) {
                     nextShop.add(
                         0,
                         ShopItem(
@@ -1197,7 +1170,7 @@ class TijoriRepository(private val appContext: Context) {
                         )
                     )
                 }
-            } else if (nextFill == "LOW" && nextShop.none { it.name.equals(target.name, ignoreCase = true) }) {
+            } else if (nextFill == "LOW" && !hasBackup && !isStaple && nextShop.none { it.name.equals(target.name, ignoreCase = true) }) {
                 nextShop.add(
                     0,
                     ShopItem(
@@ -1214,17 +1187,47 @@ class TijoriRepository(private val appContext: Context) {
         }
     }
 
+    fun refillFromBackup(primaryItemId: String, backupItemId: String) {
+        val today = todayIso()
+        updateKitchenState { k ->
+            val primary = k.items.find { it.id == primaryItemId } ?: return@updateKitchenState k
+            val backup = k.items.find { it.id == backupItemId } ?: return@updateKitchenState k
+            val nextBackupFill = if (backup.fillLevel == "FULL") "HALF" else "EMPTY"
+            val nextBackupPortions = if (nextBackupFill == "EMPTY") 0 else max(2, backup.estimatedPortions / 2)
+            val nextItems = k.items.map {
+                when (it.id) {
+                    primary.id -> it.copy(fillLevel = "FULL", estimatedPortions = max(5, it.estimatedPortions), addedDate = today)
+                    backup.id -> it.copy(fillLevel = nextBackupFill, estimatedPortions = nextBackupPortions)
+                    else -> it
+                }
+            }
+            val key = KitchenEngine.normalizeBaseItemKey(primary.name)
+            val nextShop = k.shopItems.filterNot { KitchenEngine.normalizeBaseItemKey(it.name) == key }
+            k.copy(items = nextItems, shopItems = nextShop)
+        }
+    }
+
+    fun updatePantryItem(updated: PantryItem) {
+        updateKitchenState { k ->
+            k.copy(items = k.items.map { if (it.id == updated.id) updated else it })
+        }
+    }
+
     fun logMealAndApplyDeductions(meal: MealLog, deductions: List<PantryDeductionProposal>) {
         updateKitchenState { k ->
             val selectedIds = deductions.filter { it.selected }.associateBy { it.pantryItemId }
             val nextEmpty = k.emptyDabbas.toMutableList()
             val nextShop = k.shopItems.toMutableList()
+            val appliedNames = mutableListOf<String>()
 
             val nextItems = k.items.map { item ->
                 val prop = selectedIds[item.id]
-                if (prop != null && !meal.ateOutside) {
+                // 2-tier anti-drift: never auto-deduct Staples (spices/oils/salt/sugar/tea)
+                if (prop != null && !meal.ateOutside && !KitchenEngine.isStapleItem(item)) {
+                    appliedNames.add(item.name)
                     val remPortions = max(0, item.estimatedPortions - prop.portionsUsed)
                     val nf = if (remPortions == 0) "EMPTY" else prop.nextFill
+                    val hasBackup = KitchenEngine.detectBackupMatch(item, k.items, k.zones) != null
                     if (nf == "EMPTY" && item.fillLevel != "EMPTY") {
                         if (item.dabbaSize != "Packet") {
                             nextEmpty.add(
@@ -1238,7 +1241,7 @@ class TijoriRepository(private val appContext: Context) {
                                 )
                             )
                         }
-                        if (nextShop.none { it.name.equals(item.name, ignoreCase = true) }) {
+                        if (!hasBackup && nextShop.none { it.name.equals(item.name, ignoreCase = true) }) {
                             nextShop.add(
                                 0,
                                 ShopItem(
@@ -1251,7 +1254,7 @@ class TijoriRepository(private val appContext: Context) {
                                 )
                             )
                         }
-                    } else if (nf == "LOW" && nextShop.none { it.name.equals(item.name, ignoreCase = true) }) {
+                    } else if (nf == "LOW" && !hasBackup && nextShop.none { it.name.equals(item.name, ignoreCase = true) }) {
                         nextShop.add(
                             0,
                             ShopItem(
@@ -1267,7 +1270,7 @@ class TijoriRepository(private val appContext: Context) {
                     item.copy(fillLevel = nf, estimatedPortions = remPortions)
                 } else item
             }
-            val finalMeal = meal.copy(deductedItems = selectedIds.values.map { it.pantryItemName })
+            val finalMeal = meal.copy(deductedItems = appliedNames)
             k.copy(
                 items = nextItems,
                 emptyDabbas = nextEmpty,
@@ -1279,6 +1282,187 @@ class TijoriRepository(private val appContext: Context) {
 
     fun deleteMealLog(mealId: String) {
         updateKitchenState { k -> k.copy(mealLogs = k.mealLogs.filterNot { it.id == mealId }) }
+    }
+
+    @Volatile private var lastKitchenUndoSnapshot: KitchenStateBlob? = null
+
+    fun snapshotKitchenForUndo() {
+        lastKitchenUndoSnapshot = loadKitchenBlobLocal()
+    }
+
+    fun undoLastKitchenChange(): Boolean {
+        val snap = lastKitchenUndoSnapshot ?: return false
+        lastKitchenUndoSnapshot = null
+        updateKitchenState { snap }
+        return true
+    }
+
+    fun quickLogUsualMeal(usual: UsualMeal) {
+        snapshotKitchenForUndo()
+        val meal = MealLog(
+            id = "meal_${System.currentTimeMillis()}",
+            date = todayIso(),
+            slot = KitchenEngine.normalizeSlot(usual.slot),
+            title = usual.label,
+            kcal = usual.kcal,
+            proteinG = usual.proteinG,
+            carbsG = usual.carbsG,
+            fatG = usual.fatG,
+            fiberG = usual.fiberG,
+            ateOutside = usual.ateOutside,
+            feedback = "Quick-logged from My Usuals"
+        )
+        updateKitchenState { k -> k.copy(mealLogs = listOf(meal) + k.mealLogs.take(120)) }
+    }
+
+    fun addUsualMeal(usual: UsualMeal) {
+        updateKitchenState { k ->
+            val id = usual.id.ifBlank { "u_${System.currentTimeMillis()}" }
+            k.copy(usualMeals = k.usualMeals + usual.copy(id = id))
+        }
+    }
+
+    fun removeUsualMeal(usualId: String) {
+        updateKitchenState { k -> k.copy(usualMeals = k.usualMeals.filterNot { it.id == usualId }) }
+    }
+
+    fun confirmQuickFridgeCheck(stillHaveIds: List<String>, goneIds: List<String>) {
+        val today = todayIso()
+        snapshotKitchenForUndo()
+        updateKitchenState { k ->
+            val goneSet = goneIds.toSet()
+            val stillSet = stillHaveIds.toSet()
+            val nextEmpty = k.emptyDabbas.toMutableList()
+            val nextShop = k.shopItems.toMutableList()
+            val nextItems = k.items.map { item ->
+                when (item.id) {
+                    in goneSet -> {
+                        if (item.dabbaSize != "Packet" && item.fillLevel != "EMPTY") {
+                            nextEmpty.add(0, EmptyDabba(id = "ed_${System.currentTimeMillis()}_${item.id.hashCode()}", zoneId = item.zoneId, size = item.dabbaSize.ifBlank { "Medium" }, label = "Was ${item.name}", lastHeld = item.name))
+                        }
+                        if (!KitchenEngine.isStapleItem(item) && KitchenEngine.detectBackupMatch(item, k.items, k.zones) == null && nextShop.none { it.name.equals(item.name, ignoreCase = true) }) {
+                            nextShop.add(0, ShopItem(id = "shop_${System.currentTimeMillis()}_${item.id.hashCode()}", name = item.name, category = item.category, quantityHint = "Refill", reason = "Empty", targetZoneId = item.zoneId))
+                        }
+                        item.copy(fillLevel = "EMPTY", estimatedPortions = 0)
+                    }
+                    in stillSet -> item.copy(addedDate = today)
+                    else -> item
+                }
+            }
+            k.copy(items = nextItems, emptyDabbas = nextEmpty, shopItems = nextShop, lastFridgeCheckDate = today, dismissedFridgeCheckDate = "")
+        }
+    }
+
+    fun dismissQuickFridgeCheck() {
+        val today = todayIso()
+        updateKitchenState { k -> k.copy(dismissedFridgeCheckDate = today) }
+    }
+
+    fun applyKitchenChatAction(messageId: String, action: KitchenChatAction) {
+        snapshotKitchenForUndo()
+        updateKitchenState { k ->
+            val reduced = KitchenEngine.applyChatAction(k, action, todayIso = todayIso())
+            val nextHistory = reduced.chatHistory.map { msg ->
+                if (msg.id == messageId && action.id !in msg.appliedActionIds) {
+                    msg.copy(appliedActionIds = msg.appliedActionIds + action.id)
+                } else msg
+            }
+            reduced.copy(chatHistory = nextHistory)
+        }
+    }
+
+    fun clearKitchenChat() {
+        updateKitchenState { k -> k.copy(chatHistory = emptyList()) }
+    }
+
+    suspend fun sendKitchenChatMessage(
+        userText: String,
+        audioB64: String? = null,
+        audioMimeType: String = "audio/mp4",
+        imagePath: String? = null
+    ): Result<KitchenChatMessage> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val displayLabel = when {
+            userText.isNotBlank() -> userText.trim()
+            audioB64 != null -> "Voice note"
+            !imagePath.isNullOrBlank() -> "Photo"
+            else -> ""
+        }
+        if (displayLabel.isBlank()) return@withContext Result.failure(IllegalArgumentException("Empty message"))
+        val userMsg = KitchenChatMessage(
+            id = "ku_$now",
+            role = "user",
+            text = displayLabel,
+            timestampMs = now,
+            hasAudio = audioB64 != null,
+            imagePath = imagePath.orEmpty()
+        )
+        val before = loadKitchenBlobLocal()
+        updateKitchenState { k -> k.copy(chatHistory = (k.chatHistory + userMsg).takeLast(40)) }
+        try {
+            val reply = KitchenAiClient.sendKitchenChat(
+                blob = before,
+                userText = userText.trim(),
+                audioB64 = audioB64,
+                audioMimeType = audioMimeType,
+                imagePath = imagePath,
+                recentTurns = before.chatHistory
+            )
+            updateKitchenState { k -> k.copy(chatHistory = (k.chatHistory + reply).takeLast(40)) }
+            Result.success(reply)
+        } catch (e: Exception) {
+            val errMsg = KitchenChatMessage(
+                id = "ke_${System.currentTimeMillis()}",
+                role = "assistant",
+                text = e.message ?: "Offline — check internet and retry.",
+                timestampMs = System.currentTimeMillis()
+            )
+            updateKitchenState { k -> k.copy(chatHistory = (k.chatHistory + errMsg).takeLast(40)) }
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adjustPlannedMealNow(
+        targetDate: String,
+        targetSlot: String,
+        reason: String,
+        targetKcal: Int,
+        targetProteinG: Int
+    ): Result<MealSlotPlan> = withContext(Dispatchers.IO) {
+        try {
+            val cur = loadKitchenBlobLocal()
+            val slotKey = KitchenEngine.normalizeSlot(targetSlot)
+            val replacement = KitchenAiClient.adjustSingleMeal(cur, slotKey, reason, targetKcal, targetProteinG)
+            snapshotKitchenForUndo()
+            updateKitchenState { k ->
+                val plan = k.mealPlan
+                if (plan == null || plan.days.isEmpty()) {
+                    val d = DayMealPlan(date = targetDate, dayLabel = "Today", meals = listOf(replacement))
+                    k.copy(mealPlan = MealPlanBundle(generatedAt = Instant.now().toString(), startDate = targetDate, model = "Priority AI", days = listOf(d)))
+                } else {
+                    val nextDays = plan.days.map { d ->
+                        if (d.date == targetDate) {
+                            val had = d.meals.any { KitchenEngine.normalizeSlot(it.slot) == slotKey }
+                            val nm = if (had) d.meals.map { if (KitchenEngine.normalizeSlot(it.slot) == slotKey) replacement else it } else d.meals + replacement
+                            d.copy(meals = nm)
+                        } else d
+                    }
+                    k.copy(mealPlan = plan.copy(days = nextDays))
+                }
+            }
+            Result.success(replacement)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun askCookModeChefNow(
+        meal: MealSlotPlan,
+        question: String,
+        audioB64: String? = null,
+        audioMimeType: String = "audio/mp4"
+    ): String = withContext(Dispatchers.IO) {
+        KitchenAiClient.askChefVoiceQuestion(meal, question, audioB64, audioMimeType)
     }
 
     suspend fun scanPantryPhotoNow(imagePath: String, zoneName: String): Result<List<ScannedPantryItem>> = withContext(Dispatchers.IO) {

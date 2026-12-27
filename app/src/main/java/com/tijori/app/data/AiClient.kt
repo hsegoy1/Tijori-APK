@@ -643,7 +643,9 @@ object AiClient {
         expectJson: Boolean = true,
         maxTokens: Int = 4096,
         thinkingLevel: String? = null,
-        responseSchema: JsonObject? = null
+        responseSchema: JsonObject? = null,
+        audioB64: String? = null,
+        audioMimeType: String = "audio/mp4"
     ): Pair<String?, String> {
         val endpoints = AiModelRouter.endpointsForGeminiKey(apiKey, model)
         var lastDiag = "Gemini error"
@@ -660,7 +662,9 @@ object AiClient {
                 maxTokens = maxTokens,
                 thinkingLevel = thinkingLevel,
                 includeTemperature = !AiModelRouter.supportsThinkingConfig(model),
-                responseSchema = responseSchema
+                responseSchema = responseSchema,
+                audioB64 = audioB64,
+                audioMimeType = audioMimeType
             )
             if (!firstTry.first.isNullOrBlank()) return firstTry.first to firstTry.second
 
@@ -680,7 +684,9 @@ object AiClient {
                     maxTokens = maxTokens,
                     thinkingLevel = null,
                     includeTemperature = false,
-                    responseSchema = null
+                    responseSchema = null,
+                    audioB64 = audioB64,
+                    audioMimeType = audioMimeType
                 )
                 if (!retry.first.isNullOrBlank()) return retry.first to "${retry.second} (compat retry)"
                 lastDiag = retry.second
@@ -703,7 +709,9 @@ object AiClient {
         maxTokens: Int,
         thinkingLevel: String?,
         includeTemperature: Boolean,
-        responseSchema: JsonObject? = null
+        responseSchema: JsonObject? = null,
+        audioB64: String? = null,
+        audioMimeType: String = "audio/mp4"
     ): Triple<String?, String, Int> {
         val parts = JsonArray().apply {
             add(JsonObject().apply { addProperty("text", userText) })
@@ -712,6 +720,14 @@ object AiClient {
                     add("inline_data", JsonObject().apply {
                         addProperty("mime_type", "image/jpeg")
                         addProperty("data", imageB64)
+                    })
+                })
+            }
+            if (!audioB64.isNullOrBlank()) {
+                add(JsonObject().apply {
+                    add("inline_data", JsonObject().apply {
+                        addProperty("mime_type", audioMimeType)
+                        addProperty("data", audioB64)
                     })
                 })
             }
@@ -865,7 +881,9 @@ object AiClient {
         imageB64: String?,
         expectJson: Boolean,
         maxTokens: Int,
-        thinkingLevel: String? = null
+        thinkingLevel: String? = null,
+        audioB64: String? = null,
+        audioMimeType: String = "audio/mp4"
     ): Pair<String?, String> {
         return if (cand.provider == "gemini") {
             val (text, diag) = callGemini(
@@ -876,7 +894,9 @@ object AiClient {
                 imageB64 = imageB64,
                 expectJson = expectJson,
                 maxTokens = maxTokens,
-                thinkingLevel = thinkingLevel
+                thinkingLevel = thinkingLevel,
+                audioB64 = audioB64,
+                audioMimeType = audioMimeType
             )
             if (!text.isNullOrBlank()) {
                 AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
@@ -887,6 +907,7 @@ object AiClient {
                 null to "uKey#${cand.keyIndex + 1}: $diag"
             }
         } else {
+            if (!audioB64.isNullOrBlank()) return null to "Audio skipped on non-Gemini provider"
             val (text, diag) = callOpenRouter(
                 apiKey = cand.apiKey,
                 model = cand.model,
@@ -914,19 +935,22 @@ object AiClient {
         expectJson: Boolean,
         maxTokens: Int,
         isVision: Boolean,
-        thinkingLevel: String? = null
+        thinkingLevel: String? = null,
+        audioB64: String? = null,
+        audioMimeType: String = "audio/mp4"
     ): KitchenAiCallResult {
-        val chain = if (isVision) AiModelRouter.KITCHEN_VISION_CHAIN else AiModelRouter.KITCHEN_FLAGSHIP_CHAIN
+        val baseChain = if (isVision) AiModelRouter.KITCHEN_VISION_CHAIN else AiModelRouter.KITCHEN_FLAGSHIP_CHAIN
+        val chain = if (!audioB64.isNullOrBlank()) baseChain.filter { it.first == "gemini" } else baseChain
         val candidates = AiModelRouter.buildKitchenPriorityPlan(
             geminiPool = getEffectiveKitchenGeminiKeys(),
-            openRouterPool = getEffectiveKitchenOpenRouterKeys(),
+            openRouterPool = if (!audioB64.isNullOrBlank()) emptyList() else getEffectiveKitchenOpenRouterKeys(),
             chain = chain
         )
         var lastDiag = "No API keys available"
         val trace = mutableListOf<String>()
         for (cand in candidates) {
             val effThinking = if (cand.provider == "gemini" && AiModelRouter.supportsThinkingConfig(cand.model)) thinkingLevel else null
-            val (text, diag) = callSingleCandidate(cand, systemText, userText, imageB64, expectJson, maxTokens, effThinking)
+            val (text, diag) = callSingleCandidate(cand, systemText, userText, imageB64, expectJson, maxTokens, effThinking, audioB64, audioMimeType)
             if (!text.isNullOrBlank()) {
                 val label = cand.model.substringAfterLast("/").removeSuffix(":free")
                 val fmt = AiModelRouter.formatDiagnostic(label, chain.first().second, effThinking, trace, cand.keyIndex)

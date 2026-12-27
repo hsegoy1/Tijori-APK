@@ -21,7 +21,7 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="Shop · 0 empty dabbas"
+            android:text="Buy List · 0 empty dabbas"
             android:textColor="#E0A84E"
             android:textSize="12.5sp"
             android:textStyle="bold" />
@@ -55,7 +55,7 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:gravity="center_vertical"
-        android:text="Shopping list clear — pantry stocked"
+        android:text="Buy List clear — pantry stocked"
         android:textColor="#B8C0CA"
         android:textSize="14.5sp" />
 </LinearLayout>

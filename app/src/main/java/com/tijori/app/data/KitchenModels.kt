@@ -73,6 +73,9 @@ data class MealSlotPlan(
     val title: String = "",
     val cookMinutes: Int = 15,
     val gear: String = "Air Fryer",
+    val gearBadge: List<String> = emptyList(),   // Max 2 short tags shown on cards & widgets
+    val vesselsUsed: List<String> = emptyList(), // Full vessel list shown ONLY inside Cook Mode
+    val prepAhead: String = "",                  // Optional soak/thaw nudge
     val kcal: Int = 450,
     val proteinG: Int = 35,
     val carbsG: Int = 35,
@@ -97,6 +100,7 @@ data class UpgradeRecipeIdea(
     val slot: String = "Dinner",
     val cookMinutes: Int = 20,
     val gear: String = "Air Fryer",
+    val gearBadge: List<String> = emptyList(),
     val kcal: Int = 480,
     val proteinG: Int = 40,
     val haveIngredients: List<String> = emptyList(),
@@ -112,6 +116,56 @@ data class MealPlanBundle(
     val coachNote: String = "",
     val days: List<DayMealPlan> = emptyList(),
     val upgradeIdeas: List<UpgradeRecipeIdea> = emptyList()
+)
+
+data class UsualMeal(
+    val id: String = "",
+    val label: String = "",
+    val slot: String = "Morning",
+    val kcal: Int = 100,
+    val proteinG: Int = 5,
+    val carbsG: Int = 10,
+    val fatG: Int = 3,
+    val fiberG: Int = 1,
+    val ateOutside: Boolean = false
+)
+
+data class KitchenPantryUpdate(
+    val name: String = "",
+    val action: String = "ADD_OR_RESTOCK", // ADD_OR_RESTOCK | SET_FILL | MARK_EMPTY
+    val fillLevel: String = "FULL",
+    val category: String = "",
+    val zoneHint: String = "",
+    val portions: Int = 4
+)
+
+data class KitchenChatAction(
+    val id: String = "",
+    val type: String = "", // LOG_MEAL | UPDATE_PANTRY | ADD_SHOP_ITEMS | SWAP_MEAL
+    val summary: String = "",
+    val mealTitle: String = "",
+    val mealSlot: String = "Dinner",
+    val kcal: Int = 0,
+    val proteinG: Int = 0,
+    val carbsG: Int = 0,
+    val fatG: Int = 0,
+    val fiberG: Int = 0,
+    val ateOutside: Boolean = false,
+    val pantryUpdates: List<KitchenPantryUpdate> = emptyList(),
+    val shopItems: List<ShopItem> = emptyList(),
+    val swapMeal: MealSlotPlan? = null
+)
+
+data class KitchenChatMessage(
+    val id: String = "",
+    val role: String = "user", // user | assistant
+    val text: String = "",
+    val timestampMs: Long = System.currentTimeMillis(),
+    val hasAudio: Boolean = false,
+    val imagePath: String = "",
+    val actions: List<KitchenChatAction> = emptyList(),
+    val appliedActionIds: List<String> = emptyList(),
+    val modelUsed: String = ""
 )
 
 data class PlateDraft(
@@ -177,6 +231,10 @@ data class KitchenStateBlob(
     val mealLogs: List<MealLog> = emptyList(),
     val shopItems: List<ShopItem> = emptyList(),
     val priceHistory: List<GroceryPriceRecord> = emptyList(),
+    val usualMeals: List<UsualMeal> = KitchenDefaults.DEFAULT_USUAL_MEALS,
+    val chatHistory: List<KitchenChatMessage> = emptyList(),
+    val lastFridgeCheckDate: String = "",
+    val dismissedFridgeCheckDate: String = "",
     val updatedAt: String = ""
 )
 
@@ -316,6 +374,14 @@ object KitchenDefaults {
         "Air Fryer Garlic Toast / Sattu Litti",
         "Light Veg Burger (Air-Fried Tikki)",
         "Occasional Light Suji Haluwa"
+    )
+
+    val DEFAULT_USUAL_MEALS = listOf(
+        UsualMeal(id = "u_black_coffee", label = "Black Coffee", slot = "Morning", kcal = 5, proteinG = 0, carbsG = 1, fatG = 0, fiberG = 0),
+        UsualMeal(id = "u_sattu_shake", label = "Mix Sattu Shake", slot = "Morning", kcal = 220, proteinG = 13, carbsG = 32, fatG = 4, fiberG = 5),
+        UsualMeal(id = "u_canteen_chana", label = "Canteen Chana Aalu + 2x Omelette", slot = "Lunch / Khaja", kcal = 520, proteinG = 24, carbsG = 46, fatG = 24, fiberG = 7, ateOutside = true),
+        UsualMeal(id = "u_boiled_eggs", label = "2 Boiled Eggs", slot = "Morning", kcal = 155, proteinG = 13, carbsG = 1, fatG = 11, fiberG = 0),
+        UsualMeal(id = "u_chiya", label = "Chiya", slot = "Lunch / Khaja", kcal = 90, proteinG = 2, carbsG = 14, fatG = 3, fiberG = 0, ateOutside = true)
     )
 
     fun defaultZones(): List<KitchenZone> = listOf(

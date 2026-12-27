@@ -21,11 +21,38 @@ object InsightScheduler {
     private const val ALARM_SAT_TALLY_REQ = 7846
     private const val ALARM_OFFPEAK_REQ = 7847
     private const val ALARM_MONTHLY_CC_REQ = 7848
+    private const val ALARM_KITCHEN_WIDGET_REQ = 7849
 
     fun scheduleNextEveningAlarm(context: Context) {
         scheduleDaily830Pm(context)
         scheduleSaturday730PmReminder(context)
         scheduleMonthly27thCcReminder(context)
+        scheduleNextKitchenWidgetRefresh(context)
+    }
+
+    /**
+     * Schedules an exact/inexact wakeup at the next Up Next meal-window boundary
+     * (00:01, 05:00, 10:30, or 16:30) so the Kitchen Glance Widget stays accurate.
+     */
+    fun scheduleNextKitchenWidgetRefresh(context: Context) {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val triggerMs = com.tijori.app.data.KitchenEngine.nextWidgetBoundaryMillis()
+        val intent = Intent(context, ScheduledInsightReceiver::class.java).apply {
+            action = ScheduledInsightReceiver.ACTION_REFRESH_KITCHEN_WIDGETS
+        }
+        val pi = PendingIntent.getBroadcast(
+            context,
+            ALARM_KITCHEN_WIDGET_REQ,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        try {
+            val canExact = if (Build.VERSION.SDK_INT >= 31) am.canScheduleExactAlarms() else true
+            if (canExact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+            else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+        } catch (ignored: SecurityException) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+        }
     }
 
     private fun scheduleDaily830Pm(context: Context) {

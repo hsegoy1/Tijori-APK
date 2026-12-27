@@ -17,6 +17,9 @@ import com.tijori.app.data.RentHistoryPoint
 import com.tijori.app.data.RentLedger
 import com.tijori.app.data.TijoriRepository
 import com.tijori.app.data.EmptyDabba
+import com.tijori.app.data.KitchenChatAction
+import com.tijori.app.data.KitchenChatMessage
+import com.tijori.app.data.KitchenEngine
 import com.tijori.app.data.KitchenStateBlob
 import com.tijori.app.data.KitchenZone
 import com.tijori.app.data.MealLog
@@ -25,6 +28,7 @@ import com.tijori.app.data.MealSlotPlan
 import com.tijori.app.data.PantryDeductionProposal
 import com.tijori.app.data.PantryItem
 import com.tijori.app.data.ScannedPantryItem
+import com.tijori.app.data.UsualMeal
 import com.tijori.app.data.WeightEntry
 import com.tijori.app.data.CategoryEngine
 import com.tijori.app.data.OfflineClassification
@@ -57,7 +61,7 @@ import kotlinx.coroutines.withContext
 
 enum class AppSpace { Finance, Kitchen }
 enum class AppTab { Home, Ledger, RentPeople, Insights }
-enum class KitchenTab { Today, Pantry, Chef, Shop }
+enum class KitchenTab { Today, Chat, Chef, Pantry }
 
 class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val repo = TijoriRepository.get(app)
@@ -120,6 +124,27 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _kitchenTab = MutableStateFlow(KitchenTab.Today)
     val kitchenTab: StateFlow<KitchenTab> = _kitchenTab.asStateFlow()
+
+    private val _pantrySubTab = MutableStateFlow(0) // 0=Stock, 1=Buy List, 2=Vada
+    val pantrySubTab: StateFlow<Int> = _pantrySubTab.asStateFlow()
+
+    private val _activeCookMeal = MutableStateFlow<MealSlotPlan?>(null)
+    val activeCookMeal: StateFlow<MealSlotPlan?> = _activeCookMeal.asStateFlow()
+
+    private val _isKitchenChatSending = MutableStateFlow(false)
+    val isKitchenChatSending: StateFlow<Boolean> = _isKitchenChatSending.asStateFlow()
+
+    private val _kitchenChatAutoVoice = MutableStateFlow(false)
+    val kitchenChatAutoVoice: StateFlow<Boolean> = _kitchenChatAutoVoice.asStateFlow()
+
+    private val _isAdjustingMeal = MutableStateFlow(false)
+    val isAdjustingMeal: StateFlow<Boolean> = _isAdjustingMeal.asStateFlow()
+
+    private val _showFridgeCheckSheet = MutableStateFlow(false)
+    val showFridgeCheckSheet: StateFlow<Boolean> = _showFridgeCheckSheet.asStateFlow()
+
+    private val _canUndoKitchen = MutableStateFlow(false)
+    val canUndoKitchen: StateFlow<Boolean> = _canUndoKitchen.asStateFlow()
 
     private val _isScanningPantry = MutableStateFlow(false)
     val isScanningPantry: StateFlow<Boolean> = _isScanningPantry.asStateFlow()
@@ -291,10 +316,20 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun closeReceiptReview() { _reviewingReceipt.value = null }
 
     fun clearToast() { _toastMessage.value = null }
-    fun clearUndoBuffer() { _lastDeletedEntry.value = null }
+    fun clearUndoBuffer() {
+        _lastDeletedEntry.value = null
+        _canUndoKitchen.value = false
+    }
 
     fun showMessage(msg: String) {
         _lastDeletedEntry.value = null
+        _canUndoKitchen.value = false
+        _toastMessage.value = msg
+    }
+
+    fun showKitchenUndoMessage(msg: String) {
+        _lastDeletedEntry.value = null
+        _canUndoKitchen.value = true
         _toastMessage.value = msg
     }
 
@@ -331,17 +366,25 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteEntry(id: String) {
         viewModelScope.launch {
             val deleted = withContext(writes) { repo.deleteEntryOfflineFirst(id) }
+            _canUndoKitchen.value = false
             _lastDeletedEntry.value = deleted
             _toastMessage.value = "Entry deleted"
         }
     }
 
     fun undoDelete() {
-        val item = _lastDeletedEntry.value ?: return
-        _lastDeletedEntry.value = null
-        viewModelScope.launch {
-            withContext(writes) { repo.restoreEntryOfflineFirst(item) }
-            showMessage("Restored entry")
+        val item = _lastDeletedEntry.value
+        if (item != null) {
+            _lastDeletedEntry.value = null
+            viewModelScope.launch {
+                withContext(writes) { repo.restoreEntryOfflineFirst(item) }
+                showMessage("Restored entry")
+            }
+            return
+        }
+        if (_canUndoKitchen.value) {
+            _canUndoKitchen.value = false
+            if (repo.undoLastKitchenChange()) showMessage("Undone")
         }
     }
 
@@ -880,6 +923,145 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteMealLog(mealId: String) = repo.deleteMealLog(mealId)
+
+    fun selectPantrySubTab(idx: Int) {
+        _pantrySubTab.value = idx.coerceIn(0, 2)
+    }
+
+    fun openKitchenChat(autoStartVoice: Boolean = false) {
+        _activeSpace.value = AppSpace.Kitchen
+        repo.setActiveSpace("KITCHEN")
+        _kitchenTab.value = KitchenTab.Chat
+        _kitchenChatAutoVoice.value = autoStartVoice
+    }
+
+    fun consumeKitchenChatAutoVoice() {
+        _kitchenChatAutoVoice.value = false
+    }
+
+    fun openCookMode(meal: MealSlotPlan) {
+        _activeCookMeal.value = meal
+    }
+
+    fun openCookModeForSlot(slotKey: String?) {
+        val k = kitchen.value
+        val now = java.time.LocalTime.now()
+        val day = KitchenEngine.selectDayPlan(k.mealPlan, todayIso())
+        val target = when {
+            day == null -> null
+            !slotKey.isNullOrBlank() -> day.meals.firstOrNull {
+                KitchenEngine.normalizeSlot(it.slot) == KitchenEngine.normalizeSlot(slotKey)
+            }
+            else -> KitchenEngine.selectUpNextMeal(k.mealPlan, todayIso(), now.hour, now.minute)?.second
+        }
+        if (target != null) {
+            _activeSpace.value = AppSpace.Kitchen
+            repo.setActiveSpace("KITCHEN")
+            _activeCookMeal.value = target
+        } else {
+            selectKitchenTab(KitchenTab.Chef)
+        }
+    }
+
+    fun closeCookMode() {
+        _activeCookMeal.value = null
+    }
+
+    fun openFridgeCheckSheet() { _showFridgeCheckSheet.value = true }
+    fun closeFridgeCheckSheet() { _showFridgeCheckSheet.value = false }
+
+    fun sendKitchenChat(
+        userText: String,
+        audioB64: String? = null,
+        audioMimeType: String = "audio/mp4",
+        imagePath: String? = null,
+        onReplyReady: ((String) -> Unit)? = null
+    ) {
+        if (_isKitchenChatSending.value) return
+        viewModelScope.launch {
+            _isKitchenChatSending.value = true
+            val res = repo.sendKitchenChatMessage(userText, audioB64, audioMimeType, imagePath)
+            _isKitchenChatSending.value = false
+            res.onSuccess { msg -> onReplyReady?.invoke(msg.text) }
+            res.onFailure { e -> showMessage(e.message ?: "Offline — Kitchen Chat needs internet") }
+        }
+    }
+
+    fun applyKitchenChatAction(messageId: String, action: KitchenChatAction) {
+        repo.applyKitchenChatAction(messageId, action)
+        showKitchenUndoMessage(
+            when (action.type) {
+                "LOG_MEAL" -> "Logged ${action.mealTitle} (${action.kcal} kcal)"
+                "UPDATE_PANTRY" -> "Pantry updated"
+                "ADD_SHOP_ITEMS" -> "Added to Buy List"
+                "SWAP_MEAL" -> "Updated meal plan"
+                else -> "Applied"
+            }
+        )
+    }
+
+    fun clearKitchenChat() {
+        repo.clearKitchenChat()
+        showMessage("Kitchen chat cleared")
+    }
+
+    fun adjustPlannedMeal(
+        targetDate: String,
+        targetSlot: String,
+        reason: String,
+        targetKcal: Int,
+        targetProteinG: Int
+    ) {
+        if (_isAdjustingMeal.value) return
+        viewModelScope.launch {
+            _isAdjustingMeal.value = true
+            val res = repo.adjustPlannedMealNow(targetDate, targetSlot, reason, targetKcal, targetProteinG)
+            _isAdjustingMeal.value = false
+            res.onSuccess { m -> showKitchenUndoMessage("Updated ${KitchenEngine.shortSlotLabel(m.slot)} → ${m.title}") }
+            res.onFailure { e -> showMessage(e.message ?: "Offline — couldn't swap meal") }
+        }
+    }
+
+    fun quickLogUsualMeal(usual: UsualMeal) {
+        repo.quickLogUsualMeal(usual)
+        showKitchenUndoMessage("Logged ${usual.label} (${usual.kcal} kcal)")
+    }
+
+    fun addUsualMeal(usual: UsualMeal) {
+        repo.addUsualMeal(usual)
+        showMessage("Added ${usual.label} to My Usuals")
+    }
+
+    fun removeUsualMeal(usualId: String) {
+        repo.removeUsualMeal(usualId)
+    }
+
+    fun confirmQuickFridgeCheck(stillHaveIds: List<String>, goneIds: List<String>) {
+        repo.confirmQuickFridgeCheck(stillHaveIds, goneIds)
+        _showFridgeCheckSheet.value = false
+        showKitchenUndoMessage("Fridge updated (${goneIds.size} marked empty)")
+    }
+
+    fun dismissQuickFridgeCheck() {
+        repo.dismissQuickFridgeCheck()
+    }
+
+    fun refillFromBackup(primaryItemId: String, backupItemId: String, itemName: String) {
+        repo.refillFromBackup(primaryItemId, backupItemId)
+        showMessage("Refilled $itemName from backup ✓")
+    }
+
+    fun updatePantryItem(updated: PantryItem) {
+        repo.updatePantryItem(updated)
+        showMessage("Updated ${updated.name}")
+    }
+
+    suspend fun askCookModeChef(
+        meal: MealSlotPlan,
+        question: String,
+        audioB64: String? = null,
+        audioMimeType: String = "audio/mp4"
+    ): String = repo.askCookModeChefNow(meal, question, audioB64, audioMimeType)
 
     fun toggleShopItemChecked(itemId: String) = repo.toggleShopItemChecked(itemId)
 

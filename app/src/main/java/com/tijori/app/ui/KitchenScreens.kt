@@ -3,9 +3,6 @@
 package com.tijori.app.ui
 
 import android.content.Intent
-import android.graphics.BitmapFactory
-import androidx.core.content.FileProvider
-import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -13,7 +10,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,11 +32,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -49,40 +40,68 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import com.tijori.app.data.*
+import java.io.File
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.temporal.ChronoUnit
 
 @Composable
 private fun KitchenTopHeader(
     title: String,
     subtitle: String,
-    vm: TijoriViewModel
+    vm: TijoriViewModel,
+    trailing: (@Composable RowScope.() -> Unit)? = null
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(title, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextBright)
                 Text(".", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
             }
             if (subtitle.isNotBlank()) {
-                Text(subtitle, fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                Text(subtitle, fontSize = 11.5.sp, color = TijoriColors.TextDim, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (trailing != null) trailing()
             TijoriSpaceHeaderActions(vm = vm, isKitchen = true)
         }
     }
 }
 
+@Composable
+private fun GearBadgeChips(badges: List<String>) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        badges.take(2).forEach { tag ->
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = TijoriColors.SurfaceAlt
+            ) {
+                Text(
+                    tag,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = TijoriColors.TextDim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
 /* ═══════════════════════════════════════════════════════════════════════
- * TAB 1: KITCHEN TODAY (Hero Calorie/Protein Ring + Snap Plate + Meals + Weight)
+ * TAB 1: KITCHEN TODAY (10-Second Daily Dashboard)
  * ═══════════════════════════════════════════════════════════════════════ */
 @Composable
 fun KitchenTodayScreen(
@@ -93,12 +112,19 @@ fun KitchenTodayScreen(
     val kitchen by vm.kitchen.collectAsState()
     val entries by vm.entries.collectAsState()
     val plateDrafts by vm.plateDrafts.collectAsState()
+    val groceryDrafts by vm.groceryDrafts.collectAsState()
     val isSyncing by vm.isSyncing.collectAsState()
-    val todayView = LocalView.current
+    val isAdjusting by vm.isAdjustingMeal.collectAsState()
+    val view = LocalView.current
+
     val todayStr = todayIso()
-    val foodRoi = remember(entries, kitchen, todayStr) {
-        FoodEconomyEngine.computeFoodRoi(entries, kitchen, windowDays = 30, asOfDate = todayStr)
+    val todayDate = LocalDate.now()
+    val nowTime = LocalTime.now()
+    val defaultSlot = remember(todayStr, nowTime.hour, nowTime.minute / 30) {
+        KitchenEngine.timeWindowSlot(nowTime.hour, nowTime.minute)
     }
+    var selectedSlot by remember(defaultSlot) { mutableStateOf(defaultSlot) }
+
     val todayLogs = remember(kitchen.mealLogs, todayStr) { kitchen.mealLogs.filter { it.date == todayStr } }
     val kcalEaten = todayLogs.sumOf { it.kcal }
     val protEaten = todayLogs.sumOf { it.proteinG }
@@ -108,10 +134,41 @@ fun KitchenTodayScreen(
 
     val kcalTarget = kitchen.profile.dailyKcalTarget.coerceAtLeast(1000)
     val protTarget = kitchen.profile.dailyProteinTarget.coerceAtLeast(50)
+    val fiberTarget = kitchen.profile.dailyFiberTarget.coerceAtLeast(10)
+    val kcalLeft = (kcalTarget - kcalEaten).coerceAtLeast(0)
+    val protLeft = (protTarget - protEaten).coerceAtLeast(0)
     val kcalFrac = (kcalEaten.toFloat() / kcalTarget.toFloat()).coerceIn(0f, 1f)
     val protFrac = (protEaten.toFloat() / protTarget.toFloat()).coerceIn(0f, 1f)
+    val fiberFrac = (fiberEaten.toFloat() / fiberTarget.toFloat()).coerceIn(0f, 1f)
+
+    val todayPlan = remember(kitchen.mealPlan, todayStr) {
+        KitchenEngine.selectDayPlan(kitchen.mealPlan, todayStr)
+    }
+    val focusedMeal = remember(todayPlan, selectedSlot) {
+        todayPlan?.meals?.firstOrNull { KitchenEngine.normalizeSlot(it.slot) == selectedSlot }
+            ?: todayPlan?.meals?.firstOrNull()
+    }
+    val expiringAlerts = remember(kitchen.items, todayStr) {
+        KitchenEngine.computeExpiringSoon(kitchen.items, todayDate)
+    }
+    val prepNudges = remember(kitchen.mealPlan, todayStr) {
+        KitchenEngine.computePrepAheadNudges(kitchen.mealPlan, todayStr)
+    }
+    val showInlineFridgeCheck = remember(kitchen.lastFridgeCheckDate, kitchen.dismissedFridgeCheckDate, kitchen.items, todayStr) {
+        KitchenEngine.shouldShowQuickFridgeCheck(kitchen.lastFridgeCheckDate, kitchen.dismissedFridgeCheckDate, kitchen.items, todayDate)
+    }
+    val hasMorningOrLunchLogged = todayLogs.any {
+        val s = KitchenEngine.normalizeSlot(it.slot)
+        s == KitchenEngine.SLOT_MORNING || s == KitchenEngine.SLOT_LUNCH
+    }
+    val dinnerLogged = todayLogs.any { KitchenEngine.normalizeSlot(it.slot) == KitchenEngine.SLOT_DINNER }
+    val foodRoi = remember(entries, kitchen, todayStr) {
+        FoodEconomyEngine.computeFoodRoi(entries, kitchen, windowDays = 30, asOfDate = todayStr)
+    }
 
     var showWeightDialog by remember { mutableStateOf(false) }
+    var showAddUsualDialog by remember { mutableStateOf(false) }
+    var expandFoodRoi by remember { mutableStateOf(false) }
 
     PullToRefreshBox(
         isRefreshing = isSyncing,
@@ -127,189 +184,11 @@ fun KitchenTodayScreen(
         ) {
             KitchenTopHeader(
                 title = "Kitchen",
-                subtitle = "${kitchen.profile.weightKg} kg · Visceral-fat target",
+                subtitle = "${kitchen.profile.weightKg} kg · Solo 9–6 Kathmandu",
                 vm = vm
             )
 
-            // Hero Dual Ring Card (Google Health-style Calorie + Protein)
-            Surface(
-                shape = RoundedCornerShape(TijoriDimens.CardRadius),
-                color = TijoriColors.Surface,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Box(modifier = Modifier.size(196.dp), contentAlignment = Alignment.Center) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val strokeOuter = 14.dp.toPx()
-                            val strokeInner = 11.dp.toPx()
-                            val padOuter = strokeOuter / 2f
-                            val padInner = strokeOuter + 12.dp.toPx()
-
-                            // Outer ring track (Calories)
-                            drawArc(
-                                color = TijoriColors.SurfaceAlt,
-                                startAngle = 0f,
-                                sweepAngle = 360f,
-                                useCenter = false,
-                                topLeft = Offset(padOuter, padOuter),
-                                size = Size(size.width - padOuter * 2, size.height - padOuter * 2),
-                                style = Stroke(width = strokeOuter, cap = StrokeCap.Round)
-                            )
-                            drawArc(
-                                color = if (kcalEaten > kcalTarget + 120) TijoriColors.Due else TijoriColors.KitchenAccent,
-                                startAngle = -90f,
-                                sweepAngle = 360f * kcalFrac,
-                                useCenter = false,
-                                topLeft = Offset(padOuter, padOuter),
-                                size = Size(size.width - padOuter * 2, size.height - padOuter * 2),
-                                style = Stroke(width = strokeOuter, cap = StrokeCap.Round)
-                            )
-
-                            // Inner ring track (Protein)
-                            drawArc(
-                                color = TijoriColors.SurfaceAlt,
-                                startAngle = 0f,
-                                sweepAngle = 360f,
-                                useCenter = false,
-                                topLeft = Offset(padInner, padInner),
-                                size = Size(size.width - padInner * 2, size.height - padInner * 2),
-                                style = Stroke(width = strokeInner, cap = StrokeCap.Round)
-                            )
-                            drawArc(
-                                color = TijoriColors.Accent,
-                                startAngle = -90f,
-                                sweepAngle = 360f * protFrac,
-                                useCenter = false,
-                                topLeft = Offset(padInner, padInner),
-                                size = Size(size.width - padInner * 2, size.height - padInner * 2),
-                                style = Stroke(width = strokeInner, cap = StrokeCap.Round)
-                            )
-                        }
-
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "$kcalEaten",
-                                style = TabularNumStyle.copy(fontSize = 30.sp, fontWeight = FontWeight.Bold),
-                                color = TijoriColors.TextBright
-                            )
-                            Text("of $kcalTarget kcal", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "${protEaten}g / ${protTarget}g P",
-                                style = TabularNumStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
-                                color = TijoriColors.Accent
-                            )
-                        }
-                    }
-
-                    // Compact Macro Strip
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                        MacroMiniStat("Left", "${(kcalTarget - kcalEaten).coerceAtLeast(0)} kcal", TijoriColors.KitchenAccent)
-                        MacroMiniStat("Carbs", "${carbsEaten}g", TijoriColors.Text)
-                        MacroMiniStat("Fat", "${fatEaten}g", TijoriColors.Text)
-                        MacroMiniStat("Fiber", "${fiberEaten}/${kitchen.profile.dailyFiberTarget}g", TijoriColors.Accent)
-                    }
-
-                    // 7-Day Consistency Dots
-                    val todayDate = LocalDate.now()
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        for (i in 6 downTo 0) {
-                            val d = todayDate.minusDays(i.toLong())
-                            val dLogs = kitchen.mealLogs.filter { it.date == d.toString() }
-                            val dKcal = dLogs.sumOf { it.kcal }
-                            val dProt = dLogs.sumOf { it.proteinG }
-                            val dotColor = when {
-                                dLogs.isEmpty() -> TijoriColors.SurfaceAlt
-                                dKcal <= kcalTarget + 100 && dProt >= (protTarget * 0.75).toInt() -> TijoriColors.Accent
-                                dKcal <= kcalTarget + 150 -> TijoriColors.KitchenAccent
-                                else -> TijoriColors.Due
-                            }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(dotColor))
-                                Text(
-                                    text = d.dayOfWeek.name.first().toString(),
-                                    fontSize = 11.5.sp,
-                                    color = if (i == 0) TijoriColors.TextBright else TijoriColors.TextDim
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Primary Meal Capture Row: Snap Plate | Gallery | Text Log
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
-                    onClick = { onSnapMealCamera("") },
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
-                    modifier = Modifier.weight(1.25f).height(48.dp)
-                ) {
-                    Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Snap Plate", fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
-                }
-                OutlinedButton(
-                    onClick = { onPickMealGallery("") },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.weight(0.8f).height(48.dp)
-                ) {
-                    Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Gallery", tint = TijoriColors.Text, modifier = Modifier.size(17.dp))
-                }
-                OutlinedButton(
-                    onClick = { vm.openMealSnapSheet(photoPath = null, hint = "") },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.weight(1f).height(48.dp)
-                ) {
-                    Text("Type Meal", fontSize = 12.5.sp, color = TijoriColors.TextBright)
-                }
-            }
-
-            // Stage 8 Plate Drafts from Finance Eating-Out entries (1 entry feeds both spaces!)
-            if (plateDrafts.isNotEmpty()) {
-                Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("From Tijori Finance (${plateDrafts.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent)
-                        plateDrafts.take(3).forEach { draft ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(draft.title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Ink)
-                                    Text("${draft.date} · ${fmtRs(draft.amountRs)}", fontSize = 11.sp, color = TijoriColors.TextDim)
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Surface(
-                                        onClick = {
-                                            vm.dismissPlateDraft(draft.id)
-                                            vm.openMealSnapSheet(photoPath = null, hint = draft.title)
-                                        },
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = TijoriColors.KitchenSoft
-                                    ) {
-                                        Text("Log meal", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
-                                    }
-                                    IconButton(onClick = { vm.dismissPlateDraft(draft.id) }, modifier = Modifier.size(28.dp)) {
-                                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Finance <-> Kitchen 30-day Food ROI (collapsed to 1 sleek row by default!)
-            var expandFoodRoi by remember { mutableStateOf(false) }
+            // 1. Compact Macro Summary Bar (replaces giant calorie ring!)
             Surface(
                 shape = RoundedCornerShape(TijoriDimens.CardRadius),
                 color = TijoriColors.Surface,
@@ -317,217 +196,499 @@ fun KitchenTodayScreen(
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(
+                                text = "$kcalLeft",
+                                style = TabularNumStyle.copy(fontSize = 26.sp, fontWeight = FontWeight.Bold),
+                                color = if (kcalEaten > kcalTarget + 120) TijoriColors.Due else TijoriColors.TextBright
+                            )
+                            Text(
+                                text = "kcal left / $kcalTarget",
+                                fontSize = 12.sp,
+                                color = TijoriColors.TextDim,
+                                modifier = Modifier.padding(bottom = 3.dp)
+                            )
+                        }
+                        Text(
+                            text = "${kcalEaten} eaten",
+                            style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                            color = TijoriColors.KitchenAccent,
+                            modifier = Modifier.padding(bottom = 3.dp)
+                        )
+                    }
+
+                    // Slim kcal progress bar
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(TijoriColors.Bg)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(kcalFrac)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (kcalEaten > kcalTarget + 120) TijoriColors.Due else TijoriColors.KitchenAccent)
+                        )
+                    }
+
+                    // Compact Protein / Fiber / C-F row
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        CompactMacroCell(
+                            label = "Protein",
+                            value = "${protEaten}/${protTarget}g",
+                            fraction = protFrac,
+                            barColor = TijoriColors.Accent,
+                            modifier = Modifier.weight(1.1f)
+                        )
+                        CompactMacroCell(
+                            label = "Fiber",
+                            value = "${fiberEaten}/${fiberTarget}g",
+                            fraction = fiberFrac,
+                            barColor = TijoriColors.KitchenAccent,
+                            modifier = Modifier.weight(0.95f)
+                        )
+                        Column(modifier = Modifier.weight(0.85f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Carbs / Fat", fontSize = 10.5.sp, color = TijoriColors.TextDim, maxLines = 1)
+                            Text(
+                                "${carbsEaten}g · ${fatEaten}g",
+                                style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                color = TijoriColors.TextBright,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Time-Aware "Up Next" Card (Single Focus) with 3-pill slot switcher
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(TijoriColors.Surface)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                listOf(
+                    KitchenEngine.SLOT_MORNING to "Morning",
+                    KitchenEngine.SLOT_LUNCH to "Lunch",
+                    KitchenEngine.SLOT_DINNER to "Dinner"
+                ).forEach { (slotKey, lbl) ->
+                    val sel = selectedSlot == slotKey
+                    val isNow = defaultSlot == slotKey
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (sel) TijoriColors.KitchenSoft else TijoriColors.Surface)
                             .clickable {
-                                TijoriHaptics.tick(todayView)
-                                expandFoodRoi = !expandFoodRoi
+                                TijoriHaptics.tick(view)
+                                selectedSlot = slotKey
+                            }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isNow && !sel) "• $lbl" else lbl,
+                            fontSize = 12.sp,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (sel) TijoriColors.KitchenAccent else TijoriColors.TextDim,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            if (focusedMeal != null) {
+                val badges = remember(focusedMeal) { KitchenEngine.sanitizeGearBadge(focusedMeal.gearBadge, focusedMeal.gear) }
+                val slotLogged = todayLogs.any {
+                    KitchenEngine.normalizeSlot(it.slot) == KitchenEngine.normalizeSlot(focusedMeal.slot) ||
+                        it.title.equals(focusedMeal.title, ignoreCase = true)
+                }
+                Surface(
+                    shape = RoundedCornerShape(TijoriDimens.CardRadius),
+                    color = TijoriColors.Surface,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                        // Locked header row: Slot · Prep min (left) + Protein · kcal pill (right)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "${KitchenEngine.shortSlotLabel(focusedMeal.slot)} · ${focusedMeal.cookMinutes} min",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TijoriColors.KitchenAccent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            )
+                            Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.AccentSoft) {
+                                Text(
+                                    "${focusedMeal.proteinG}g P · ${focusedMeal.kcal} kcal",
+                                    style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
+                                    color = TijoriColors.TextBright,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            focusedMeal.title,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TijoriColors.TextBright,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            GearBadgeChips(badges)
+                            if (focusedMeal.prepAhead.isNotBlank()) {
+                                Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.DueSoft) {
+                                    Text(
+                                        focusedMeal.prepAhead,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = TijoriColors.Due,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(
+                                onClick = { vm.openCookMode(focusedMeal) },
+                                shape = RoundedCornerShape(999.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier.weight(1.1f).heightIn(min = 42.dp)
+                            ) {
+                                Icon(Icons.Rounded.LocalFireDepartment, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Cook", fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { vm.quickLogPlannedMeal(focusedMeal) },
+                                enabled = !slotLogged,
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 42.dp)
+                            ) {
+                                Text(
+                                    if (slotLogged) "Eaten ✓" else "Mark Eaten",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (slotLogged) TijoriColors.Accent else TijoriColors.TextBright,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                Surface(shape = RoundedCornerShape(TijoriDimens.CardRadius), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("No 4-day plan yet", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                            Text("Tap Chef to generate meals from your pantry.", fontSize = 12.sp, color = TijoriColors.TextDim)
+                        }
+                        Button(
+                            onClick = { vm.selectKitchenTab(KitchenTab.Chef) },
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                            modifier = Modifier.heightIn(min = 40.dp)
+                        ) {
+                            Text("Open Chef", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                }
+            }
+
+            // 3. 1-Tap "My Usuals" Quick-Log Strip
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("My Usuals", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextDim)
+                    Text(
+                        "+ Custom",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TijoriColors.KitchenAccent,
+                        modifier = Modifier.clickable { showAddUsualDialog = true }.padding(4.dp)
+                    )
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    items(kitchen.usualMeals, key = { it.id }) { u ->
+                        Surface(
+                            onClick = {
+                                TijoriHaptics.confirm(view)
+                                vm.quickLogUsualMeal(u)
                             },
+                            shape = RoundedCornerShape(999.dp),
+                            color = TijoriColors.Surface,
+                            modifier = Modifier.border(1.dp, TijoriColors.Hairline, RoundedCornerShape(999.dp))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(u.label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright, maxLines = 1)
+                                Text("${u.kcal}", fontSize = 10.5.sp, color = TijoriColors.KitchenAccent, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Live Remaining Dinner Budget & "Adjust Tonight"
+            if (hasMorningOrLunchLogged && !dinnerLogged) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = TijoriColors.KitchenSoft,
+                    modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.KitchenBorder.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Tonight's budget", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
+                            Text(
+                                "$kcalLeft kcal · ${protLeft}g P left",
+                                style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                                color = TijoriColors.TextBright,
+                                maxLines = 1
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                val targetDate = todayPlan?.date ?: todayStr
+                                vm.adjustPlannedMeal(
+                                    targetDate = targetDate,
+                                    targetSlot = KitchenEngine.SLOT_DINNER,
+                                    reason = "Rebalance tonight's dinner to fit remaining budget: $kcalLeft kcal and ${protLeft}g protein left today",
+                                    targetKcal = kcalLeft.coerceIn(250, 950),
+                                    targetProteinG = protLeft.coerceIn(20, 75)
+                                )
+                            },
+                            enabled = !isAdjusting,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.heightIn(min = 36.dp)
+                        ) {
+                            if (isAdjusting) CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = TijoriColors.Bg)
+                            else Text("Adjust Tonight", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                }
+            }
+
+            // 5. "Use Soon" & Prep-Ahead Horizontal Strip
+            if (expiringAlerts.isNotEmpty() || prepNudges.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Use Soon & Prep Ahead", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextDim)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        items(prepNudges) { nudge ->
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = TijoriColors.KitchenSoft,
+                                modifier = Modifier.border(1.dp, TijoriColors.KitchenBorder.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                            ) {
+                                Text("⏳ $nudge", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.KitchenAccent, modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp), maxLines = 1)
+                            }
+                        }
+                        items(expiringAlerts.take(6), key = { it.item.id }) { alert ->
+                            val urgent = alert.daysLeft <= 2
+                            Surface(
+                                onClick = {
+                                    vm.selectPantrySubTab(0)
+                                    vm.selectKitchenTab(KitchenTab.Pantry)
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (urgent) TijoriColors.DueSoft else TijoriColors.Surface
+                            ) {
+                                Text(
+                                    alert.shortLabel,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (urgent) TijoriColors.Due else TijoriColors.TextBright,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dismissible Quick Fridge Check (every 3-4 days)
+            if (showInlineFridgeCheck) {
+                QuickFridgeCheckInlineCard(
+                    items = expiringAlerts.map { it.item }.ifEmpty { kitchen.items.filter { it.fillLevel != "EMPTY" && it.isPerishable } }.take(4),
+                    onConfirm = { still, gone -> vm.confirmQuickFridgeCheck(still, gone) },
+                    onDismiss = { vm.dismissQuickFridgeCheck() }
+                )
+            }
+
+            // Subtle Finance -> Kitchen Chat bridge prompt
+            val latestDraftRs = plateDrafts.firstOrNull()?.amountRs ?: groceryDrafts.firstOrNull()?.amountRs
+            val latestDraftLabel = plateDrafts.firstOrNull()?.title ?: groceryDrafts.firstOrNull()?.candidateItems?.joinToString(", ")
+            if (latestDraftRs != null && !latestDraftLabel.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = TijoriColors.SurfaceV2,
+                    modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.AccentBorder.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Log items from your ${fmtRs(latestDraftRs)} spend in Kitchen Chat?",
+                            fontSize = 12.sp,
+                            color = TijoriColors.TextBright,
+                            modifier = Modifier.weight(1f).padding(end = 6.dp),
+                            maxLines = 2
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Surface(
+                                onClick = {
+                                    plateDrafts.firstOrNull()?.let { vm.dismissPlateDraft(it.id) }
+                                    groceryDrafts.firstOrNull()?.let { vm.dismissGroceryDraft(it.id) }
+                                    vm.openKitchenChat(autoStartVoice = false)
+                                    vm.sendKitchenChat("I spent ${fmtRs(latestDraftRs)} on $latestDraftLabel — help me log it or update pantry.")
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = TijoriColors.AccentSoft
+                            ) {
+                                Text("Open", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Accent, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp), maxLines = 1)
+                            }
+                            IconButton(
+                                onClick = {
+                                    plateDrafts.firstOrNull()?.let { vm.dismissPlateDraft(it.id) }
+                                    groceryDrafts.firstOrNull()?.let { vm.dismissGroceryDraft(it.id) }
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. Footer: Logged Today, compact Food ROI, Weight Check-in
+            Surface(shape = RoundedCornerShape(20.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Logged Today (${todayLogs.size})", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                        Text(
+                            "+ Photo",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TijoriColors.KitchenAccent,
+                            modifier = Modifier.clickable { onSnapMealCamera("") }.padding(4.dp)
+                        )
+                    }
+                    if (todayLogs.isEmpty()) {
+                        Text("Tap a Usual chip above, Mark Eaten, or use the Mic FAB.", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    } else {
+                        todayLogs.forEach { m ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(TijoriColors.Bg)
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                                    Text(m.title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${KitchenEngine.shortSlotLabel(m.slot)} · ${m.kcal} kcal · ${m.proteinG}g P${if (m.ateOutside) " · Outside" else ""}", fontSize = 11.sp, color = TijoriColors.TextDim)
+                                }
+                                IconButton(onClick = { vm.deleteMealLog(m.id) }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compact Food ROI
+            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable { expandFoodRoi = !expandFoodRoi },
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Food ROI · 30 days",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = TijoriColors.KitchenAccent
-                            )
-                            Text(
-                                "Home ${fmtRs(foodRoi.grocerySpendRs)} · Outside ${fmtRs(foodRoi.outsideSpendRs)}",
-                                fontSize = 13.sp,
-                                color = TijoriColors.TextBright
-                            )
+                            Text("Food ROI · 30d", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent)
+                            Text("Home ${fmtRs(foodRoi.grocerySpendRs)} · Outside ${fmtRs(foodRoi.outsideSpendRs)}", fontSize = 13.sp, color = TijoriColors.TextBright)
                         }
-                        if (foodRoi.upcomingGroceryReserveRs > 0.0) {
-                            Surface(
-                                onClick = {
-                                    TijoriHaptics.tick(todayView)
-                                    vm.selectKitchenTab(KitchenTab.Shop)
-                                },
-                                shape = RoundedCornerShape(TijoriDimens.FullPill),
-                                color = TijoriColors.AccentSoft
-                            ) {
-                                Text(
-                                    "Shop ~${fmtRs(foodRoi.upcomingGroceryReserveRs)}",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TijoriColors.Accent,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
-                            }
-                        } else {
-                            Icon(
-                                if (expandFoodRoi) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = "Toggle Food ROI details",
-                                tint = TijoriColors.TextDim
-                            )
-                        }
+                        Icon(if (expandFoodRoi) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = null, tint = TijoriColors.TextDim)
                     }
-
                     AnimatedVisibility(visible = expandFoodRoi) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                Surface(
-                                    shape = RoundedCornerShape(TijoriDimens.RowRadius),
-                                    color = TijoriColors.Bg,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text("Home", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                                        Text(fmtRs(foodRoi.grocerySpendRs), style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Accent)
-                                        val sub = foodRoi.costPerHomeMealRs?.let { "~${fmtRs(it)}/meal" } ?: "${foodRoi.homeMealCount} meals"
-                                        Text(sub, fontSize = 11.sp, color = TijoriColors.TextDim)
-                                    }
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(TijoriDimens.RowRadius),
-                                    color = TijoriColors.Bg,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text("Outside", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                                        Text(fmtRs(foodRoi.outsideSpendRs), style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Due)
-                                        val sub = foodRoi.costPerOutsideMealRs?.let { "~${fmtRs(it)}/meal" } ?: "${foodRoi.outsideMealCount} meals"
-                                        Text(sub, fontSize = 11.sp, color = TijoriColors.TextDim)
-                                    }
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(TijoriDimens.RowRadius),
-                                    color = TijoriColors.Bg,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text("100g Prot.", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                                        val pText = foodRoi.costPer100gProteinRs?.let { "~${fmtRs(it)}" } ?: "—"
-                                        Text(pText, style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.KitchenAccent)
-                                        Text("${foodRoi.totalProteinG}g logged", fontSize = 11.sp, color = TijoriColors.TextDim)
-                                    }
-                                }
-                            }
-                            Text(
-                                foodRoi.smartInsight,
-                                fontSize = 12.sp,
-                                color = TijoriColors.TextDim
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Today's Planned Meals (from 4-day offline backup)
-            val todayPlan = kitchen.mealPlan?.days?.find { it.date == todayStr } ?: kitchen.mealPlan?.days?.firstOrNull()
-            if (todayPlan != null) {
-                Surface(shape = RoundedCornerShape(22.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Today's Chef Plan", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
-                            Text(
-                                "See 4-day plan →",
-                                fontSize = 12.sp,
-                                color = TijoriColors.KitchenAccent,
-                                modifier = Modifier.clickable { vm.selectKitchenTab(KitchenTab.Chef) }
-                            )
-                        }
-                        if (todayPlan.motivation.isNotBlank()) {
-                            Text(todayPlan.motivation, fontSize = 12.sp, color = TijoriColors.TextDim)
-                        }
-                        todayPlan.meals.forEach { slot ->
-                            val alreadyLogged = todayLogs.any { it.slot.equals(slot.slot, ignoreCase = true) || it.title.equals(slot.title, ignoreCase = true) }
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = TijoriColors.Bg,
-                                modifier = Modifier.fillMaxWidth()
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(foodRoi.smartInsight, fontSize = 12.sp, color = TijoriColors.TextDim)
+                            TextButton(
+                                onClick = {
+                                    vm.selectPantrySubTab(1)
+                                    vm.selectKitchenTab(KitchenTab.Pantry)
+                                },
+                                contentPadding = PaddingValues(0.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text("${slot.slot} · ${slot.cookMinutes}m · ${slot.gear}", fontSize = 11.sp, color = TijoriColors.KitchenAccent)
-                                        Text(slot.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
-                                        Text("${slot.kcal} kcal · ${slot.proteinG}g P · ${slot.fiberG}g fiber", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                                    }
-                                    if (alreadyLogged) {
-                                        Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.AccentSoft) {
-                                            Text("Done ✓", fontSize = 11.5.sp, color = TijoriColors.TextBright, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
-                                        }
-                                    } else {
-                                        Surface(
-                                            onClick = { onSnapMealCamera(slot.title) },
-                                            shape = RoundedCornerShape(999.dp),
-                                            color = TijoriColors.KitchenSoft,
-                                            modifier = Modifier.border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(999.dp))
-                                        ) {
-                                            Text("Snap", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
-                                        }
-                                    }
-                                }
+                                Text("Open Buy List →", fontSize = 12.sp, color = TijoriColors.Accent)
                             }
                         }
                     }
                 }
             }
 
-            // Logged Meals Today
-            Surface(shape = RoundedCornerShape(22.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Logged Today (${todayLogs.size})", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
-                    if (todayLogs.isEmpty()) {
-                        Text("No meals logged yet today. Snap your plate or type your office khaja to track macros.", fontSize = 12.5.sp, color = TijoriColors.TextDim)
-                    } else {
-                        todayLogs.forEach { m ->
-                            Surface(shape = RoundedCornerShape(14.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(m.title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright)
-                                            if (m.ateOutside) {
-                                                Text("Outside", fontSize = 11.5.sp, color = TijoriColors.Due)
-                                            }
-                                        }
-                                        Text("${m.slot} · ${m.kcal} kcal · ${m.proteinG}g P · ${m.fiberG}g fiber", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                                        if (m.deductedItems.isNotEmpty()) {
-                                            Text("Deducted: ${m.deductedItems.joinToString(", ")}", fontSize = 11.sp, color = TijoriColors.Accent)
-                                        }
-                                    }
-                                    IconButton(onClick = { vm.deleteMealLog(m.id) }, modifier = Modifier.size(30.dp)) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(17.dp))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Weekly Weight Check-in Tile
-            Surface(
-                onClick = { showWeightDialog = true },
-                shape = RoundedCornerShape(20.dp),
-                color = TijoriColors.Surface,
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            // Weight Check-in
+            Surface(onClick = { showWeightDialog = true }, shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
                 Row(
-                    modifier = Modifier.padding(16.dp),
+                    modifier = Modifier.padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column {
-                        Text("Weight Check-in", fontSize = 13.sp, color = TijoriColors.TextDim)
-                        Text(
-                            "${kitchen.profile.weightKg} kg · ${kitchen.profile.heightCm} cm",
-                            style = TabularNumStyle.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold),
-                            color = TijoriColors.TextBright
-                        )
+                        Text("Weight Check-in", fontSize = 12.sp, color = TijoriColors.TextDim)
+                        Text("${kitchen.profile.weightKg} kg · ${kitchen.profile.heightCm} cm", style = TabularNumStyle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold), color = TijoriColors.TextBright)
                     }
                     Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.SurfaceAlt) {
-                        Text("Log kg", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
+                        Text("Log kg", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp), maxLines = 1)
                     }
                 }
             }
@@ -556,499 +717,143 @@ fun KitchenTodayScreen(
                 TextButton(onClick = {
                     wTxt.toDoubleOrNull()?.let { if (it in 35.0..200.0) vm.logKitchenWeight(it) }
                     showWeightDialog = false
-                }) {
-                    Text("Save", color = TijoriColors.KitchenAccent, fontWeight = FontWeight.Bold)
-                }
+                }) { Text("Save", color = TijoriColors.KitchenAccent, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
                 TextButton(onClick = { showWeightDialog = false }) { Text("Cancel", color = TijoriColors.TextDim) }
             }
         )
     }
-}
 
-@Composable
-private fun MacroMiniStat(label: String, value: String, color: androidx.compose.ui.graphics.Color) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(value, style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold), color = color)
-        Text(label, fontSize = 11.5.sp, color = TijoriColors.TextDim)
-    }
-}
-
-/* ═══════════════════════════════════════════════════════════════════════
- * TAB 2: KITCHEN PANTRY (Zones, Fill Bars, Perishable Alerts, Empty Dabbas, Gear)
- * ═══════════════════════════════════════════════════════════════════════ */
-@Composable
-fun KitchenPantryScreen(
-    vm: TijoriViewModel,
-    onSnapPantryCamera: (zoneId: String) -> Unit,
-    onPickPantryGallery: (zoneId: String) -> Unit
-) {
-    val kitchen by vm.kitchen.collectAsState()
-    val isScanning by vm.isScanningPantry.collectAsState()
-    var filterKey by remember { mutableStateOf("ALL") } // ALL | EMPTY_DABBAS | VADA | GEAR | <zoneId>
-    var showAddVadaDialog by remember { mutableStateOf(false) }
-
-    val today = LocalDate.now()
-    val expiringSoon = remember(kitchen.items) {
-        kitchen.items.filter { it.fillLevel != "EMPTY" && it.isPerishable }.filter { item ->
-            val age = try { ChronoUnit.DAYS.between(LocalDate.parse(item.addedDate), today) } catch (ignored: Exception) { 0L }
-            age >= (item.freshDays - 2).coerceAtLeast(1)
-        }
-    }
-
-    val activeZoneId = if (filterKey !in listOf("ALL", "EMPTY_DABBAS", "VADA", "GEAR")) filterKey
-    else (kitchen.zones.firstOrNull()?.id ?: "z_fridge")
-
-    if (showAddVadaDialog) {
-        var vName by remember { mutableStateOf("") }
-        var vKind by remember { mutableStateOf("COOKWARE") }
-        var vSize by remember { mutableStateOf("Medium") }
-        var vCount by remember { mutableStateOf(1) }
-        var vZoneId by remember { mutableStateOf(kitchen.zones.firstOrNull()?.id.orEmpty()) }
-        var vNote by remember { mutableStateOf("") }
-
+    if (showAddUsualDialog) {
+        var uName by remember { mutableStateOf("") }
+        var uKcal by remember { mutableStateOf("200") }
+        var uProt by remember { mutableStateOf("12") }
         AlertDialog(
-            onDismissRequest = { showAddVadaDialog = false },
+            onDismissRequest = { showAddUsualDialog = false },
             containerColor = TijoriColors.Surface,
-            title = { Text("Add Vada / Cookware", color = TijoriColors.TextBright, fontWeight = FontWeight.SemiBold) },
+            title = { Text("Add Custom Usual", color = TijoriColors.TextBright) },
             text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(KitchenDefaults.UTENSIL_STARTER_CATALOG) { preset ->
-                            Surface(
-                                onClick = { vName = preset },
-                                shape = RoundedCornerShape(TijoriDimens.FullPill),
-                                color = if (vName == preset) TijoriColors.KitchenSoft else TijoriColors.Bg
-                            ) {
-                                Text(preset, fontSize = 11.5.sp, color = if (vName == preset) TijoriColors.KitchenAccent else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
-                            }
-                        }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = uName, onValueChange = { uName = it }, label = { Text("Label") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = uKcal, onValueChange = { uKcal = it.filter { c -> c.isDigit() } }, label = { Text("kcal") }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = uProt, onValueChange = { uProt = it.filter { c -> c.isDigit() } }, label = { Text("Protein g") }, singleLine = true, modifier = Modifier.weight(1f))
                     }
-                    OutlinedTextField(
-                        value = vName,
-                        onValueChange = { vName = it },
-                        label = { Text("Name (e.g. Karai, Tawa)") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(TijoriDimens.RowRadius),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text("Type", fontSize = 12.sp, color = TijoriColors.TextDim)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(KitchenDefaults.UTENSIL_KINDS) { k ->
-                            PantryFilterChip(KitchenDefaults.utensilKindLabel(k), vKind == k) { vKind = k }
-                        }
-                    }
-                    Text("Size", fontSize = 12.sp, color = TijoriColors.TextDim)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        KitchenDefaults.UTENSIL_SIZES.forEach { sz ->
-                            val sel = vSize == sz
-                            Surface(
-                                onClick = { vSize = sz },
-                                shape = RoundedCornerShape(TijoriDimens.RowRadius),
-                                color = if (sel) TijoriColors.KitchenSoft else TijoriColors.Bg,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Box(modifier = Modifier.padding(vertical = 7.dp), contentAlignment = Alignment.Center) {
-                                    Text(sz.take(3), fontSize = 11.5.sp, color = if (sel) TijoriColors.KitchenAccent else TijoriColors.TextDim)
-                                }
-                            }
-                        }
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Count", fontSize = 12.5.sp, color = TijoriColors.TextDim)
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { vCount = (vCount - 1).coerceAtLeast(1) }, modifier = Modifier.size(36.dp), contentPadding = PaddingValues(0.dp)) { Text("−") }
-                            Text("$vCount", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextBright)
-                            OutlinedButton(onClick = { vCount = (vCount + 1).coerceAtMost(20) }, modifier = Modifier.size(36.dp), contentPadding = PaddingValues(0.dp)) { Text("+") }
-                        }
-                    }
-                    if (kitchen.zones.isNotEmpty()) {
-                        Text("Stored in", fontSize = 12.sp, color = TijoriColors.TextDim)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(kitchen.zones) { z ->
-                                PantryFilterChip(z.name, vZoneId == z.id) { vZoneId = z.id }
-                            }
-                        }
-                    }
-                    OutlinedTextField(
-                        value = vNote,
-                        onValueChange = { vNote = it },
-                        label = { Text("Note (optional, e.g. non-stick, 2L)") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(TijoriDimens.RowRadius),
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        if (vName.isNotBlank()) {
-                            vm.addOrUpdateUtensil(
-                                KitchenUtensil(
-                                    id = "ut_${System.currentTimeMillis()}",
-                                    name = vName.trim(),
-                                    kind = vKind,
-                                    size = vSize,
-                                    count = vCount,
-                                    zoneId = vZoneId,
-                                    note = vNote.trim()
-                                )
-                            )
-                            showAddVadaDialog = false
-                        }
-                    },
-                    enabled = vName.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg)
-                ) { Text("Save", fontWeight = FontWeight.Bold) }
+                TextButton(onClick = {
+                    if (uName.isNotBlank()) {
+                        vm.addUsualMeal(UsualMeal(label = uName.trim(), slot = defaultSlot, kcal = uKcal.toIntOrNull() ?: 200, proteinG = uProt.toIntOrNull() ?: 10))
+                        showAddUsualDialog = false
+                    }
+                }) { Text("Add", color = TijoriColors.KitchenAccent, fontWeight = FontWeight.Bold) }
             },
-            dismissButton = {
-                TextButton(onClick = { showAddVadaDialog = false }) { Text("Cancel", color = TijoriColors.TextDim) }
-            }
+            dismissButton = { TextButton(onClick = { showAddUsualDialog = false }) { Text("Cancel", color = TijoriColors.TextDim) } }
         )
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = TijoriDimens.ScreenPad, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        KitchenTopHeader(
-            title = "Pantry",
-            subtitle = buildString {
-                append("${kitchen.items.count { it.fillLevel != "EMPTY" }} stocked · ${kitchen.emptyDabbas.size} empty")
-                if (kitchen.utensils.isNotEmpty()) append(" · ${kitchen.utensils.size} vada")
-            },
-            vm = vm
-        )
-
-        // Action bar: Snap Item(s) | Gallery | Manual
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            Button(
-                onClick = { onSnapPantryCamera(activeZoneId) },
-                enabled = !isScanning,
-                shape = RoundedCornerShape(TijoriDimens.RowRadius),
-                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
-                modifier = Modifier.weight(1.1f).height(44.dp)
-            ) {
-                if (isScanning) CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = TijoriColors.Bg)
-                else Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(5.dp))
-                Text(if (isScanning) "Scanning…" else "Snap Item(s)", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-            }
-            OutlinedButton(
-                onClick = { onPickPantryGallery(activeZoneId) },
-                enabled = !isScanning,
-                shape = RoundedCornerShape(TijoriDimens.RowRadius),
-                modifier = Modifier.height(44.dp)
-            ) {
-                Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Gallery", tint = TijoriColors.Text, modifier = Modifier.size(16.dp))
-            }
-            OutlinedButton(
-                onClick = { vm.openManualPantryItemSheet(activeZoneId) },
-                shape = RoundedCornerShape(TijoriDimens.RowRadius),
-                modifier = Modifier.weight(0.75f).height(44.dp)
-            ) {
-                Text("+ Add", fontSize = 12.5.sp, color = TijoriColors.TextBright)
-            }
-        }
-
-        // Compact Import / Export JSON pill
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            Surface(
-                onClick = { vm.openKitchenImportExportSheet("") },
-                shape = RoundedCornerShape(TijoriDimens.FullPill),
-                color = TijoriColors.Surface
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Icon(Icons.Rounded.DataObject, contentDescription = null, tint = TijoriColors.KitchenAccent, modifier = Modifier.size(15.dp))
-                    Text("Import / Export JSON", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright)
-                }
-            }
-        }
-
-        // Perishable expiry alert banner
-        if (expiringSoon.isNotEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = TijoriColors.DueSoft,
-                modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.DueBorder, RoundedCornerShape(16.dp))
-            ) {
-                Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Rounded.Schedule, contentDescription = null, tint = TijoriColors.Due, modifier = Modifier.size(18.dp))
-                    Text(
-                        "Cook soon: ${expiringSoon.joinToString(", ") { it.name }}",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = TijoriColors.TextBright
-                    )
-                }
-            }
-        }
-
-        // Zone & Special Filter Row
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            item {
-                PantryFilterChip("All (${kitchen.items.count { it.fillLevel != "EMPTY" }})", filterKey == "ALL") { filterKey = "ALL" }
-            }
-            items(kitchen.zones) { z ->
-                val cnt = kitchen.items.count { it.zoneId == z.id && it.fillLevel != "EMPTY" }
-                PantryFilterChip("${z.name} ($cnt)", filterKey == z.id) { filterKey = z.id }
-            }
-            item {
-                PantryFilterChip("Empty Dabbas (${kitchen.emptyDabbas.size})", filterKey == "EMPTY_DABBAS") { filterKey = "EMPTY_DABBAS" }
-            }
-            item {
-                PantryFilterChip("Vada (${kitchen.utensils.size})", filterKey == "VADA") { filterKey = "VADA" }
-            }
-            item {
-                PantryFilterChip("Gear & Setup", filterKey == "GEAR") { filterKey = "GEAR" }
-            }
-        }
-
-        when (filterKey) {
-            "VADA" -> {
-                val zoneNames = kitchen.zones.associate { it.id to it.name }
-                Button(
-                    onClick = { showAddVadaDialog = true },
-                    shape = RoundedCornerShape(TijoriDimens.FullPill),
-                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSoft, contentColor = TijoriColors.KitchenAccent),
-                    modifier = Modifier.fillMaxWidth().height(44.dp).border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(TijoriDimens.FullPill))
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Add Vada / Cookware", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                }
-                if (kitchen.utensils.isEmpty()) {
-                    Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            "No vada tracked yet. Add cookware like Karai, Tawa, or Pressure Cooker (or import JSON) so Chef AI adapts recipes strictly to what you own.",
-                            fontSize = 13.sp,
-                            color = TijoriColors.TextDim,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                } else {
-                    kitchen.utensils.forEach { u ->
-                        Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = if (u.count > 1) "${u.name} ×${u.count}" else u.name,
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = TijoriColors.TextBright
-                                    )
-                                    val meta = buildList {
-                                        add(KitchenDefaults.utensilKindLabel(u.kind))
-                                        add(u.size)
-                                        zoneNames[u.zoneId]?.let { add(it) }
-                                    }.joinToString(" · ")
-                                    Text(meta, fontSize = 12.sp, color = TijoriColors.TextDim)
-                                    if (u.note.isNotBlank()) {
-                                        Text(u.note, fontSize = 11.5.sp, color = TijoriColors.KitchenAccent)
-                                    }
-                                }
-                                IconButton(onClick = { vm.removeUtensil(u.id) }, modifier = Modifier.size(40.dp)) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            "EMPTY_DABBAS" -> {
-                if (kitchen.emptyDabbas.isEmpty()) {
-                    Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            "No empty dabbas tracked yet. Whenever you mark a pantry item as Empty, its container moves here automatically.",
-                            fontSize = 13.sp,
-                            color = TijoriColors.TextDim,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                } else {
-                    val zoneNames = kitchen.zones.associate { it.id to it.name }
-                    kitchen.emptyDabbas.forEach { d ->
-                        Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("${d.size} Empty Dabba", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
-                                    Text(
-                                        "${zoneNames[d.zoneId] ?: "Kitchen"}${if (d.label.isNotBlank()) " · ${d.label}" else ""}",
-                                        fontSize = 12.sp,
-                                        color = TijoriColors.TextDim
-                                    )
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Surface(
-                                        onClick = { vm.openManualPantryItemSheet(d.zoneId, consumeDabbaId = d.id) },
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = TijoriColors.KitchenSoft,
-                                        modifier = Modifier.border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(999.dp))
-                                    ) {
-                                        Text("Fill Dabba", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
-                                    }
-                                    IconButton(onClick = { vm.deleteEmptyDabba(d.id) }, modifier = Modifier.size(40.dp)) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(17.dp))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            "GEAR" -> {
-                Surface(shape = RoundedCornerShape(20.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Active Kitchen Gear", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                            (KitchenDefaults.GEAR_CATALOG + kitchen.profile.equipment).distinct().forEach { gear ->
-                                val sel = gear in kitchen.profile.equipment
-                                Surface(
-                                    onClick = { vm.toggleKitchenGear(gear) },
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (sel) TijoriColors.KitchenSoft else TijoriColors.Bg,
-                                    modifier = if (sel) Modifier.border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(999.dp)) else Modifier
-                                ) {
-                                    Text(if (sel) "✓ $gear" else gear, fontSize = 12.sp, color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp))
-                                }
-                            }
-                        }
-                        HorizontalDivider(color = TijoriColors.Hairline)
-                        OutlinedButton(
-                            onClick = { vm.reopenKitchenMappingWizard() },
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Re-open Phase 1 Spatial Mapping Wizard", fontSize = 12.5.sp, color = TijoriColors.KitchenAccent)
-                        }
-                    }
-                }
-            }
-
-            else -> {
-                val zoneNames = kitchen.zones.associate { it.id to it.name }
-                val visibleItems = kitchen.items.filter { item ->
-                    item.fillLevel != "EMPTY" && (filterKey == "ALL" || item.zoneId == filterKey)
-                }
-                if (visibleItems.isEmpty()) {
-                    Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                        Text("No stocked items here yet. Tap Snap Item(s) to scan dabbas or groceries in one photo.", fontSize = 13.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(16.dp))
-                    }
-                } else {
-                    visibleItems.forEach { item ->
-                        Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(item.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
-                                        Text(
-                                            "${zoneNames[item.zoneId] ?: "Kitchen"} · ${item.category} · ~${item.estimatedPortions} ${item.portionUnit}",
-                                            fontSize = 11.5.sp,
-                                            color = TijoriColors.TextDim
-                                        )
-                                    }
-                                    IconButton(onClick = { vm.deletePantryItem(item.id) }, modifier = Modifier.size(28.dp)) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                                // 5-Step Interactive Fill Selector (Full | 3/4 | Half | Low | Empty)
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                                    KitchenDefaults.FILL_LEVELS.forEach { lvl ->
-                                        val sel = item.fillLevel == lvl
-                                        val isWarn = lvl == "LOW" || lvl == "EMPTY"
-                                        val bg = when {
-                                            sel && isWarn -> TijoriColors.DueSoft
-                                            sel -> TijoriColors.KitchenSoft
-                                            else -> TijoriColors.Bg
-                                        }
-                                        val bdr = when {
-                                            sel && isWarn -> TijoriColors.DueBorder
-                                            sel -> TijoriColors.KitchenBorder
-                                            else -> TijoriColors.Bg
-                                        }
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(bg)
-                                                .border(if (sel) 1.dp else 0.dp, bdr, RoundedCornerShape(8.dp))
-                                                .clickable { vm.setPantryItemFill(item.id, lvl) }
-                                                .padding(vertical = 6.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = KitchenDefaults.fillLabel(lvl),
-                                                fontSize = 11.sp,
-                                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
     }
 }
 
 @Composable
-private fun PantryFilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun CompactMacroCell(
+    label: String,
+    value: String,
+    fraction: Float,
+    barColor: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, fontSize = 10.5.sp, color = TijoriColors.TextDim, maxLines = 1)
+            Text(value, style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.TextBright, maxLines = 1)
+        }
+        Box(modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)).background(TijoriColors.Bg)) {
+            Box(modifier = Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).fillMaxHeight().clip(RoundedCornerShape(999.dp)).background(barColor))
+        }
+    }
+}
+
+@Composable
+fun QuickFridgeCheckInlineCard(
+    items: List<PantryItem>,
+    onConfirm: (stillIds: List<String>, goneIds: List<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (items.isEmpty()) return
+    val goneSet = remember(items) { mutableStateListOf<String>() }
     Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(999.dp),
-        color = if (selected) TijoriColors.KitchenSoft else TijoriColors.Surface,
-        modifier = if (selected) Modifier.border(1.5.dp, TijoriColors.KitchenBorder, RoundedCornerShape(999.dp)) else Modifier
+        shape = RoundedCornerShape(18.dp),
+        color = TijoriColors.Surface,
+        modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.KitchenBorder.copy(alpha = 0.5f), RoundedCornerShape(18.dp))
     ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) TijoriColors.TextBright else TijoriColors.TextDim,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-        )
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Quick Fridge Check", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
+                Text("Dismiss", fontSize = 11.5.sp, color = TijoriColors.TextDim, modifier = Modifier.clickable(onClick = onDismiss))
+            }
+            Text("Still have ${items.joinToString(", ") { it.name }}?", fontSize = 12.sp, color = TijoriColors.TextDim)
+            items.forEach { item ->
+                val isGone = item.id in goneSet
+                Row(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(TijoriColors.Bg).padding(horizontal = 10.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(item.name, fontSize = 13.sp, color = if (isGone) TijoriColors.TextDim else TijoriColors.TextBright, textDecoration = if (isGone) TextDecoration.LineThrough else TextDecoration.None)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            onClick = { goneSet.remove(item.id) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (!isGone) TijoriColors.AccentSoft else TijoriColors.SurfaceAlt
+                        ) {
+                            Text("✓", fontSize = 12.sp, color = if (!isGone) TijoriColors.Accent else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                        }
+                        Surface(
+                            onClick = { if (!isGone) goneSet.add(item.id) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (isGone) TijoriColors.DueSoft else TijoriColors.SurfaceAlt
+                        ) {
+                            Text("Gone", fontSize = 11.sp, color = if (isGone) TijoriColors.Due else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                        }
+                    }
+                }
+            }
+            Button(
+                onClick = {
+                    val gone = goneSet.toList()
+                    val still = items.map { it.id }.filterNot { it in gone }
+                    onConfirm(still, gone)
+                },
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                modifier = Modifier.fillMaxWidth().height(40.dp)
+            ) {
+                Text("Save Check", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+            }
+        }
     }
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
- * TAB 3: KITCHEN CHEF (4-Day Offline Backup Plan + 1-2 Buy Upgrade Ideas)
+ * TAB 3: KITCHEN CHEF (Clean 4-Day Plan & Full-Screen Cook Mode)
  * ═══════════════════════════════════════════════════════════════════════ */
 @Composable
 fun KitchenChefScreen(
-    vm: TijoriViewModel,
-    onSnapMealCamera: (hint: String) -> Unit
+    vm: TijoriViewModel
 ) {
     val kitchen by vm.kitchen.collectAsState()
     val isGenerating by vm.isGeneratingMealPlan.collectAsState()
-    var subMode by remember { mutableStateOf(0) } // 0 = 4-Day Plan, 1 = Upgrade Ideas (1-2 Buys)
-    var selectedDayIdx by remember { mutableStateOf(0) }
+    val isAdjusting by vm.isAdjustingMeal.collectAsState()
+    var subMode by remember { mutableStateOf(0) } // 0 = 4-Day Plan, 1 = Upgrade (1–2 Buys)
+    var selectedDayIdx by remember { mutableIntStateOf(0) }
+    var expandInsight by remember { mutableStateOf(false) }
+    var swapTarget by remember { mutableStateOf<Pair<String, MealSlotPlan>?>(null) }
     val plan = kitchen.mealPlan
+    val todayStr = todayIso()
+    val todayLogs = remember(kitchen.mealLogs, todayStr) { kitchen.mealLogs.filter { it.date == todayStr } }
+    val remKcal = (kitchen.profile.dailyKcalTarget - todayLogs.sumOf { it.kcal }).coerceAtLeast(250)
+    val remProt = (kitchen.profile.dailyProteinTarget - todayLogs.sumOf { it.proteinG }).coerceAtLeast(20)
 
     Column(
         modifier = Modifier
@@ -1060,18 +865,41 @@ fun KitchenChefScreen(
         KitchenTopHeader(
             title = "Chef",
             subtitle = plan?.let { "AI Priority · via ${it.model.ifBlank { AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.first().second }}" }
-                ?: "AI Priority · ${AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.first().second} flagship",
+                ?: "AI Priority · ${AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.first().second}",
             vm = vm
         )
 
-        // Mode Switcher + Generate Fresh 4-Day Plan button
+        // Compact collapsible Kitchen Insight banner (2 lines preview!)
+        if (plan != null && plan.coachNote.isNotBlank()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = TijoriColors.KitchenSoft,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, TijoriColors.KitchenBorder.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                    .clickable { expandInsight = !expandInsight }
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Kitchen Insight · Priority AI", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
+                        Icon(if (expandInsight) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = null, tint = TijoriColors.KitchenAccent, modifier = Modifier.size(16.dp))
+                    }
+                    Text(
+                        plan.coachNote,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = TijoriColors.TextBright,
+                        maxLines = if (expandInsight) 10 else 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // Mode Switcher + Regenerate 4-Day Plan icon
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(TijoriColors.Surface)
-                    .padding(3.dp)
+                modifier = Modifier.weight(1f).clip(RoundedCornerShape(999.dp)).background(TijoriColors.Surface).padding(3.dp)
             ) {
                 listOf("4-Day Plan", "Upgrade (1–2 Buys)").forEachIndexed { idx, lbl ->
                     val active = subMode == idx
@@ -1084,7 +912,7 @@ fun KitchenChefScreen(
                             .padding(vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(lbl, fontSize = 12.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) TijoriColors.TextBright else TijoriColors.TextDim)
+                        Text(lbl, fontSize = 12.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) TijoriColors.TextBright else TijoriColors.TextDim, maxLines = 1)
                     }
                 }
             }
@@ -1094,7 +922,7 @@ fun KitchenChefScreen(
                 color = TijoriColors.KitchenSolid
             ) {
                 Box(modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp), contentAlignment = Alignment.Center) {
-                    if (isGenerating) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = TijoriColors.Bg)
+                    if (isGenerating || isAdjusting) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = TijoriColors.Bg)
                     else Icon(Icons.Rounded.AutoAwesome, contentDescription = "Refresh 4-day plan", tint = TijoriColors.Bg, modifier = Modifier.size(17.dp))
                 }
             }
@@ -1105,7 +933,7 @@ fun KitchenChefScreen(
                 Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("No 4-Day Plan Cached Yet", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
                     Text(
-                        "Tap below to generate 4 days of solo Kathmandu high-protein recipes (Chicken-forward, Buff/Pork-free, cold-morning friendly, post-7 PM dinners) matched to your mapped pantry and vada.",
+                        "Generate 4 days of solo Kathmandu meals (Chicken-forward, Buff/Pork-free, 1-mug mornings, post-7 PM dinners) matched to your pantry & vada.",
                         fontSize = 12.5.sp,
                         color = TijoriColors.TextDim
                     )
@@ -1120,117 +948,94 @@ fun KitchenChefScreen(
                     }
                 }
             }
-        } else {
-            if (plan.coachNote.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = TijoriColors.KitchenSoft,
-                    modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.KitchenBorder.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-                ) {
-                    Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "Kitchen Insight · Priority AI",
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TijoriColors.KitchenAccent
-                            )
-                            Text(
-                                plan.model.ifBlank { AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.first().second },
-                                fontSize = 10.5.sp,
-                                color = TijoriColors.TextDim
-                            )
-                        }
-                        Text(plan.coachNote, fontSize = 12.5.sp, lineHeight = 18.sp, color = TijoriColors.TextBright)
+        } else if (subMode == 0) {
+            // Day switcher
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                plan.days.forEachIndexed { idx, d ->
+                    val sel = selectedDayIdx.coerceIn(0, plan.days.lastIndex) == idx
+                    Surface(
+                        onClick = { selectedDayIdx = idx },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (sel) TijoriColors.KitchenSoft else TijoriColors.Surface,
+                        modifier = if (sel) Modifier.border(1.5.dp, TijoriColors.KitchenBorder, RoundedCornerShape(999.dp)) else Modifier
+                    ) {
+                        Text(
+                            text = d.dayLabel,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
                     }
                 }
             }
 
-            if (subMode == 0) {
-                // 4-Day Selector Pills
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    plan.days.forEachIndexed { idx, d ->
-                        val sel = selectedDayIdx.coerceIn(0, plan.days.lastIndex) == idx
-                        Surface(
-                            onClick = { selectedDayIdx = idx },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (sel) TijoriColors.KitchenSoft else TijoriColors.Surface,
-                            modifier = if (sel) Modifier.border(1.5.dp, TijoriColors.KitchenBorder, RoundedCornerShape(999.dp)) else Modifier
-                        ) {
-                            Text(
-                                text = d.dayLabel,
-                                fontSize = 12.5.sp,
-                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                            )
-                        }
-                    }
-                }
-
-                val dayPlan = plan.days.getOrNull(selectedDayIdx.coerceIn(0, plan.days.lastIndex))
-                dayPlan?.meals?.forEach { meal ->
-                    ChefRecipeCard(
-                        meal = meal,
-                        onCookedSnap = { onSnapMealCamera(meal.title) },
-                        onMarkEaten = { vm.quickLogPlannedMeal(meal) }
-                    )
-                }
+            val dayPlan = plan.days.getOrNull(selectedDayIdx.coerceIn(0, plan.days.lastIndex))
+            dayPlan?.meals?.forEach { meal ->
+                ChefRecipeCard(
+                    meal = meal,
+                    onOpenCookMode = { vm.openCookMode(meal) },
+                    onSwapClick = { swapTarget = dayPlan.date to meal },
+                    onMarkEaten = { vm.quickLogPlannedMeal(meal) }
+                )
+            }
+        } else {
+            if (plan.upgradeIdeas.isEmpty()) {
+                Text("Regenerate the 4-day plan to fetch fresh 1–2 buy recipe upgrades.", fontSize = 13.sp, color = TijoriColors.TextDim)
             } else {
-                // Upgrade Ideas (1-2 Buys)
-                if (plan.upgradeIdeas.isEmpty()) {
-                    Text("Regenerate the 4-day plan to fetch fresh 1–2 buy recipe upgrades.", fontSize = 13.sp, color = TijoriColors.TextDim)
-                } else {
-                    plan.upgradeIdeas.forEach { idea ->
-                        var expanded by remember(idea.title) { mutableStateOf(false) }
-                        Surface(shape = RoundedCornerShape(20.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Text("${idea.slot} · ${idea.cookMinutes}m · ${idea.gear}", fontSize = 11.5.sp, color = TijoriColors.KitchenAccent, fontWeight = FontWeight.SemiBold)
-                                    Text("${idea.proteinG}g P · ${idea.kcal} kcal", style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold), color = TijoriColors.Accent)
+                plan.upgradeIdeas.forEach { idea ->
+                    var expanded by remember(idea.title) { mutableStateOf(false) }
+                    val badges = remember(idea) { KitchenEngine.sanitizeGearBadge(idea.gearBadge, idea.gear) }
+                    Surface(shape = RoundedCornerShape(20.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "${KitchenEngine.shortSlotLabel(idea.slot)} · ${idea.cookMinutes}m",
+                                    fontSize = 11.5.sp,
+                                    color = TijoriColors.KitchenAccent,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                )
+                                Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.AccentSoft) {
+                                    Text("${idea.proteinG}g P · ${idea.kcal} kcal", style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold), color = TijoriColors.TextBright, modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp), maxLines = 1)
                                 }
-                                Text(idea.title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextBright)
-                                if (idea.whyGood.isNotBlank()) Text(idea.whyGood, fontSize = 12.5.sp, color = TijoriColors.TextDim)
-
-                                if (idea.haveIngredients.isNotEmpty()) {
-                                    Text("Already have: ${idea.haveIngredients.joinToString(", ")}", fontSize = 12.sp, color = TijoriColors.Accent)
-                                }
-                                if (idea.missingIngredients.isNotEmpty()) {
-                                    Text("Buy (1–2 items): ${idea.missingIngredients.joinToString(", ")}", fontSize = 12.sp, color = TijoriColors.KitchenAccent, fontWeight = FontWeight.Medium)
-                                }
-
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                    Button(
-                                        onClick = {
-                                            idea.missingIngredients.forEach { ing ->
-                                                vm.addShopItem(name = ing, category = "Produce", quantityHint = "For ${idea.title.take(18)}", reason = "Recipe")
-                                            }
-                                            vm.showMessage("Added ${idea.missingIngredients.size} item(s) to Shop")
-                                        },
-                                        shape = RoundedCornerShape(999.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
-                                        modifier = Modifier.weight(1f).height(40.dp)
-                                    ) {
-                                        Text("+ Add Missing to Shop", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                    }
-                                    if (idea.steps.isNotEmpty()) {
-                                        OutlinedButton(onClick = { expanded = !expanded }, shape = RoundedCornerShape(999.dp), modifier = Modifier.height(40.dp)) {
-                                            Text(if (expanded) "Hide" else "Steps", fontSize = 12.sp, color = TijoriColors.Text)
+                            }
+                            Text(idea.title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextBright)
+                            GearBadgeChips(badges)
+                            if (idea.whyGood.isNotBlank()) Text(idea.whyGood, fontSize = 12.sp, color = TijoriColors.TextDim)
+                            if (idea.missingIngredients.isNotEmpty()) {
+                                Text("Buy (1–2 items): ${idea.missingIngredients.joinToString(", ")}", fontSize = 12.sp, color = TijoriColors.KitchenAccent, fontWeight = FontWeight.Medium)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                Button(
+                                    onClick = {
+                                        idea.missingIngredients.forEach { ing ->
+                                            vm.addShopItem(name = ing, category = FoodEconomyEngine.guessKitchenCategory(ing), quantityHint = "For ${idea.title.take(18)}", reason = "Recipe")
                                         }
+                                        vm.showMessage("Added ${idea.missingIngredients.size} item(s) to Buy List")
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                                    modifier = Modifier.weight(1f).height(40.dp)
+                                ) {
+                                    Text("+ Add to Buy List", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                }
+                                if (idea.steps.isNotEmpty()) {
+                                    OutlinedButton(onClick = { expanded = !expanded }, shape = RoundedCornerShape(999.dp), modifier = Modifier.height(40.dp)) {
+                                        Text(if (expanded) "Hide" else "Steps", fontSize = 12.sp, color = TijoriColors.Text, maxLines = 1)
                                     }
                                 }
-                                AnimatedVisibility(visible = expanded) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 4.dp)) {
-                                        idea.steps.forEachIndexed { i, st ->
-                                            Text("${i + 1}. $st", fontSize = 12.sp, color = TijoriColors.Text, lineHeight = 17.sp)
-                                        }
+                            }
+                            AnimatedVisibility(visible = expanded) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 4.dp)) {
+                                    idea.steps.forEachIndexed { i, st ->
+                                        Text("${i + 1}. $st", fontSize = 12.sp, color = TijoriColors.Text, lineHeight = 17.sp)
                                     }
                                 }
                             }
@@ -1242,95 +1047,129 @@ fun KitchenChefScreen(
 
         Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
     }
+
+    // 1-Tap Panic / Swap Menu Dialog
+    swapTarget?.let { (date, meal) ->
+        AlertDialog(
+            onDismissRequest = { swapTarget = null },
+            containerColor = TijoriColors.Surface,
+            title = { Text("Swap ${KitchenEngine.shortSlotLabel(meal.slot)}", color = TijoriColors.TextBright, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        "Forgot to soak / thaw (15m zero-prep)" to "Forgot to soak or thaw anything; needs a 15-minute zero-prep meal using only fridge/dry items.",
+                        "Too tired (Air Fryer / 1-pan)" to "Too tired after 7 PM work; give me a super easy 15-min Air Fryer or 1-pan meal.",
+                        "Rebalance for today's macros" to "Rebalance to fit today's remaining budget: $remKcal kcal and ${remProt}g protein.",
+                        "Surprise me (Chicken / Eggs)" to "Surprise me with an appetizing solo high-protein Chicken or Egg Nepali dish (NO buff/pork)."
+                    ).forEach { (label, reason) ->
+                        Surface(
+                            onClick = {
+                                swapTarget = null
+                                vm.adjustPlannedMeal(date, meal.slot, reason, if (reason.contains("Rebalance")) remKcal else meal.kcal, if (reason.contains("Rebalance")) remProt else meal.proteinG)
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = TijoriColors.Bg,
+                            modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.Hairline, RoundedCornerShape(14.dp))
+                        ) {
+                            Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright, modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp))
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { swapTarget = null }) { Text("Cancel", color = TijoriColors.TextDim) }
+            }
+        )
+    }
 }
 
 @Composable
 private fun ChefRecipeCard(
     meal: MealSlotPlan,
-    onCookedSnap: () -> Unit,
+    onOpenCookMode: () -> Unit,
+    onSwapClick: () -> Unit,
     onMarkEaten: () -> Unit
 ) {
-    var expanded by remember(meal.title) { mutableStateOf(false) }
-
-    Surface(shape = RoundedCornerShape(20.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("${meal.slot} · ${meal.cookMinutes} min · ${meal.gear}", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent)
+    val badges = remember(meal) { KitchenEngine.sanitizeGearBadge(meal.gearBadge, meal.gear) }
+    Surface(
+        onClick = onOpenCookMode,
+        shape = RoundedCornerShape(20.dp),
+        color = TijoriColors.Surface,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            // Locked top row: Slot · Prep min (left, ellipsized) + P · kcal pill (right, pinned)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "${KitchenEngine.shortSlotLabel(meal.slot)} · ${meal.cookMinutes} min",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TijoriColors.KitchenAccent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                )
                 Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.AccentSoft) {
                     Text(
                         "${meal.proteinG}g P · ${meal.kcal} kcal",
                         style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
                         color = TijoriColors.TextBright,
+                        maxLines = 1,
                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
                     )
                 }
             }
 
-            Text(meal.title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextBright)
-
-            if (meal.expiryRescue.isNotBlank()) {
-                Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.DueSoft) {
-                    Text("Uses expiring: ${meal.expiryRescue}", fontSize = 11.sp, color = TijoriColors.Due, modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp))
-                }
-            }
-
-            if (meal.visceralFatWhy.isNotBlank()) {
-                Text(meal.visceralFatWhy, fontSize = 12.sp, color = TijoriColors.TextDim, lineHeight = 17.sp)
-            }
+            Text(meal.title, fontSize = 16.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextBright, maxLines = 2, overflow = TextOverflow.Ellipsis)
 
             Row(
-                modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                modifier = Modifier.horizontalScroll(rememberScrollState())
             ) {
-                Text(if (expanded) "Hide ingredients & steps" else "Show solo portions & steps (${meal.steps.size})", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TijoriColors.KitchenAccent)
-                Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = null, tint = TijoriColors.KitchenAccent, modifier = Modifier.size(18.dp))
-            }
-
-            AnimatedVisibility(
-                visible = expanded,
-                enter = expandVertically(tween(200, easing = FastOutSlowInEasing)) + fadeIn(),
-                exit = shrinkVertically(tween(160)) + fadeOut()
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (meal.ingredients.isNotEmpty()) {
-                        Surface(shape = RoundedCornerShape(14.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text("Solo Portions", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextDim)
-                                meal.ingredients.forEach { ing ->
-                                    Text("• $ing", fontSize = 12.5.sp, color = TijoriColors.Text)
-                                }
-                            }
-                        }
+                GearBadgeChips(badges)
+                if (meal.prepAhead.isNotBlank()) {
+                    Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.KitchenSoft) {
+                        Text(meal.prepAhead, fontSize = 10.5.sp, color = TijoriColors.KitchenAccent, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp), maxLines = 1)
                     }
-                    if (meal.steps.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Steps", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextDim)
-                            meal.steps.forEachIndexed { i, st ->
-                                Text("${i + 1}. $st", fontSize = 12.5.sp, color = TijoriColors.Text, lineHeight = 18.sp)
-                            }
-                        }
+                }
+                if (meal.expiryRescue.isNotBlank()) {
+                    Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.DueSoft) {
+                        Text("Uses expiring: ${meal.expiryRescue}", fontSize = 10.5.sp, color = TijoriColors.Due, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp), maxLines = 1)
                     }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(
-                    onClick = onCookedSnap,
+                    onClick = onOpenCookMode,
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
-                    modifier = Modifier.weight(1.2f).height(42.dp)
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1.15f).heightIn(min = 40.dp)
                 ) {
-                    Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Cooked → Snap", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                    Text("Cook Mode", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onSwapClick,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(0.75f).heightIn(min = 40.dp)
+                ) {
+                    Text("Swap", fontSize = 12.sp, color = TijoriColors.KitchenAccent, maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = onMarkEaten,
                     shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier.weight(0.9f).height(42.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(0.95f).heightIn(min = 40.dp)
                 ) {
-                    Text("Mark Eaten", fontSize = 12.sp, color = TijoriColors.TextBright)
+                    Text("Mark Eaten", fontSize = 11.5.sp, color = TijoriColors.TextBright, maxLines = 1)
                 }
             }
         }
@@ -1338,424 +1177,678 @@ private fun ChefRecipeCard(
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
- * TAB 4: KITCHEN SHOP (Grouped Checklist + Empty Dabba Refills + Finance Bridge)
+ * TAB 4: KITCHEN PANTRY (Unified Stock | Buy List | Vada)
  * ═══════════════════════════════════════════════════════════════════════ */
 @Composable
-fun KitchenShopScreen(vm: TijoriViewModel) {
+fun KitchenPantryScreen(
+    vm: TijoriViewModel,
+    onSnapPantryCamera: (zoneId: String) -> Unit,
+    onPickPantryGallery: (zoneId: String) -> Unit
+) {
     val kitchen by vm.kitchen.collectAsState()
+    val subTab by vm.pantrySubTab.collectAsState()
+    val isScanning by vm.isScanningPantry.collectAsState()
+    val showFridgeCheck by vm.showFridgeCheckSheet.collectAsState()
     val groceryDrafts by vm.groceryDrafts.collectAsState()
     val view = LocalView.current
-    var newItemTxt by remember { mutableStateOf("") }
-    var newItemCat by remember { mutableStateOf("Produce") }
-    var justRestockedCount by remember { mutableStateOf(0) }
-    var justRestockedEstimate by remember { mutableStateOf(0.0) }
+
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var stockFilter by remember { mutableStateOf("ACTIVE") } // ACTIVE | EXPIRING | LOW | ALL
+    var zoneFilter by remember { mutableStateOf("ALL_ZONES") }
+    var fillPickerItem by remember { mutableStateOf<PantryItem?>(null) }
+    var editingItem by remember { mutableStateOf<PantryItem?>(null) }
+    var showAddVadaDialog by remember { mutableStateOf(false) }
+
+    // Buy List state
+    var newBuyTxt by remember { mutableStateOf("") }
+    var newBuyCat by remember { mutableStateOf("Produce") }
     var pricingItem by remember { mutableStateOf<ShopItem?>(null) }
     var priceInputTxt by remember { mutableStateOf("") }
+    var justRestockedCount by remember { mutableIntStateOf(0) }
+    var justRestockedEstimate by remember { mutableStateOf(0.0) }
 
-    val checkedCount = kitchen.shopItems.count { it.checked }
-    val cartEstimate = remember(kitchen.shopItems, kitchen.priceHistory) {
-        FoodEconomyEngine.estimateShopCart(kitchen.shopItems, kitchen.priceHistory)
+    val today = LocalDate.now()
+    val buyCount = kitchen.shopItems.count { !it.checked }
+    val activeZoneId = if (zoneFilter != "ALL_ZONES") zoneFilter else (kitchen.zones.firstOrNull()?.id ?: "z_fridge")
+    val expiringMap = remember(kitchen.items, todayIso()) {
+        KitchenEngine.computeExpiringSoon(kitchen.items, today).associateBy { it.item.id }
+    }
+    val suggestedRestocks = remember(kitchen) {
+        KitchenEngine.computeSuggestedRestocks(kitchen)
     }
 
-    if (pricingItem != null) {
-        val target = pricingItem!!
-        val existingStat = cartEstimate.perItemEstimates[target.id]
+    if (showFridgeCheck) {
+        val perishables = kitchen.items.filter { it.fillLevel != "EMPTY" && it.isPerishable }.take(6)
         AlertDialog(
-            onDismissRequest = { pricingItem = null },
+            onDismissRequest = { vm.closeFridgeCheckSheet() },
             containerColor = TijoriColors.Surface,
-            title = { Text("Price memory · ${target.name}", color = TijoriColors.TextBright, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text("Quick Fridge Check", color = TijoriColors.TextBright) },
+            text = {
+                if (perishables.isEmpty()) {
+                    Text("No perishable items currently tracked in your fridge.", color = TijoriColors.TextDim, fontSize = 13.sp)
+                } else {
+                    QuickFridgeCheckInlineCard(
+                        items = perishables,
+                        onConfirm = { still, gone -> vm.confirmQuickFridgeCheck(still, gone) },
+                        onDismiss = { vm.closeFridgeCheckSheet() }
+                    )
+                }
+            },
+            confirmButton = {
+                if (perishables.isEmpty()) TextButton(onClick = { vm.closeFridgeCheckSheet() }) { Text("OK", color = TijoriColors.KitchenAccent) }
+            }
+        )
+    }
+
+    // Compact Fill Quick-Picker Dialog
+    fillPickerItem?.let { target ->
+        AlertDialog(
+            onDismissRequest = { fillPickerItem = null },
+            containerColor = TijoriColors.Surface,
+            title = { Text(target.name, color = TijoriColors.TextBright, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        if (existingStat != null) {
-                            "Last: ${fmtRs(existingStat.lastPriceRs)} · Avg: ${fmtRs(existingStat.avgPriceRs)} (${existingStat.sampleCount} record${if (existingStat.sampleCount == 1) "" else "s"})"
-                        } else {
-                            "Save what you usually pay so Tijori estimates your cart automatically."
-                        },
-                        fontSize = 12.sp,
-                        color = TijoriColors.TextDim
-                    )
-                    OutlinedTextField(
-                        value = priceInputTxt,
-                        onValueChange = { priceInputTxt = it.filter { ch -> ch.isDigit() || ch == '.' } },
-                        label = { Text("Price (Rs.)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    KitchenDefaults.FILL_LEVELS.forEach { lvl ->
+                        val sel = target.fillLevel == lvl
+                        Surface(
+                            onClick = {
+                                TijoriHaptics.tick(view)
+                                vm.setPantryItemFill(target.id, lvl)
+                                fillPickerItem = null
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (sel) TijoriColors.KitchenSoft else TijoriColors.Bg,
+                            modifier = Modifier.fillMaxWidth().border(1.dp, if (sel) TijoriColors.KitchenBorder else TijoriColors.Hairline, RoundedCornerShape(12.dp))
+                        ) {
+                            Text(
+                                KitchenDefaults.fillLabel(lvl),
+                                fontSize = 14.sp,
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                color = if (lvl == "LOW" || lvl == "EMPTY") TijoriColors.Due else TijoriColors.TextBright,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { fillPickerItem = null }) { Text("Cancel", color = TijoriColors.TextDim) } }
+        )
+    }
+
+    // Edit / Delete Pantry Item Dialog
+    editingItem?.let { target ->
+        var eName by remember(target.id) { mutableStateOf(target.name) }
+        var ePortions by remember(target.id) { mutableStateOf(target.estimatedPortions.toString()) }
+        var eNote by remember(target.id) { mutableStateOf(target.note) }
+        AlertDialog(
+            onDismissRequest = { editingItem = null },
+            containerColor = TijoriColors.Surface,
+            title = { Text("Edit Item", color = TijoriColors.TextBright) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = eName, onValueChange = { eName = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = ePortions, onValueChange = { ePortions = it.filter { c -> c.isDigit() } }, label = { Text("Est. portions") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = eNote, onValueChange = { eNote = it }, label = { Text("Note (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (eName.isNotBlank()) {
+                        vm.updatePantryItem(target.copy(name = eName.trim(), estimatedPortions = ePortions.toIntOrNull() ?: target.estimatedPortions, note = eNote.trim()))
+                    }
+                    editingItem = null
+                }) { Text("Save", color = TijoriColors.KitchenAccent, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    vm.deletePantryItem(target.id)
+                    editingItem = null
+                }) { Text("Delete", color = TijoriColors.Due) }
+            }
+        )
+    }
+
+    if (showAddVadaDialog) {
+        var vName by remember { mutableStateOf("") }
+        var vKind by remember { mutableStateOf("COOKWARE") }
+        var vSize by remember { mutableStateOf("Medium") }
+        var vCount by remember { mutableIntStateOf(1) }
+        var vZoneId by remember { mutableStateOf(kitchen.zones.firstOrNull()?.id.orEmpty()) }
+        var vNote by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddVadaDialog = false },
+            containerColor = TijoriColors.Surface,
+            title = { Text("Add Vada / Cookware", color = TijoriColors.TextBright, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(KitchenDefaults.UTENSIL_STARTER_CATALOG) { preset ->
+                            Surface(onClick = { vName = preset }, shape = RoundedCornerShape(999.dp), color = if (vName == preset) TijoriColors.KitchenSoft else TijoriColors.Bg) {
+                                Text(preset, fontSize = 11.5.sp, color = if (vName == preset) TijoriColors.KitchenAccent else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+                            }
+                        }
+                    }
+                    OutlinedTextField(value = vName, onValueChange = { vName = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(KitchenDefaults.UTENSIL_KINDS) { k -> PantryFilterChip(KitchenDefaults.utensilKindLabel(k), vKind == k) { vKind = k } }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        KitchenDefaults.UTENSIL_SIZES.forEach { sz ->
+                            val sel = vSize == sz
+                            Surface(onClick = { vSize = sz }, shape = RoundedCornerShape(10.dp), color = if (sel) TijoriColors.KitchenSoft else TijoriColors.Bg, modifier = Modifier.weight(1f)) {
+                                Box(modifier = Modifier.padding(vertical = 7.dp), contentAlignment = Alignment.Center) {
+                                    Text(sz.take(3), fontSize = 11.5.sp, color = if (sel) TijoriColors.KitchenAccent else TijoriColors.TextDim)
+                                }
+                            }
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Count", fontSize = 12.5.sp, color = TijoriColors.TextDim)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { vCount = (vCount - 1).coerceAtLeast(1) }, modifier = Modifier.size(34.dp), contentPadding = PaddingValues(0.dp)) { Text("−") }
+                            Text("$vCount", fontWeight = FontWeight.Bold, color = TijoriColors.TextBright)
+                            OutlinedButton(onClick = { vCount = (vCount + 1).coerceAtMost(20) }, modifier = Modifier.size(34.dp), contentPadding = PaddingValues(0.dp)) { Text("+") }
+                        }
+                    }
+                    OutlinedTextField(value = vNote, onValueChange = { vNote = it }, label = { Text("Note (e.g. serving only, 2L)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val px = priceInputTxt.toDoubleOrNull()
-                        if (px != null && px > 0.0) {
-                            TijoriHaptics.confirm(view)
-                            vm.recordShopItemPrice(target.name, px, target.category)
-                            pricingItem = null
-                        } else {
-                            TijoriHaptics.reject(view)
+                        if (vName.isNotBlank()) {
+                            vm.addOrUpdateUtensil(KitchenUtensil(id = "ut_${System.currentTimeMillis()}", name = vName.trim(), kind = vKind, size = vSize, count = vCount, zoneId = vZoneId, note = vNote.trim()))
+                            showAddVadaDialog = false
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright)
-                ) {
-                    Text("Save price")
-                }
+                    enabled = vName.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg)
+                ) { Text("Save", fontWeight = FontWeight.Bold) }
             },
-            dismissButton = {
-                TextButton(onClick = { pricingItem = null }) {
-                    Text("Cancel", color = TijoriColors.TextDim)
-                }
-            }
+            dismissButton = { TextButton(onClick = { showAddVadaDialog = false }) { Text("Cancel", color = TijoriColors.TextDim) } }
         )
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = TijoriDimens.ScreenPad, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        KitchenTopHeader(
-            title = "Shop",
-            subtitle = "${kitchen.shopItems.count { !it.checked }} to buy · ${kitchen.emptyDabbas.size} empty dabbas free",
-            vm = vm
+    if (pricingItem != null) {
+        val target = pricingItem!!
+        AlertDialog(
+            onDismissRequest = { pricingItem = null },
+            containerColor = TijoriColors.Surface,
+            title = { Text("Price · ${target.name}", color = TijoriColors.TextBright) },
+            text = {
+                OutlinedTextField(value = priceInputTxt, onValueChange = { priceInputTxt = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text("Price (Rs.)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val px = priceInputTxt.toDoubleOrNull()
+                    if (px != null && px > 0.0) {
+                        vm.recordShopItemPrice(target.name, px, target.category)
+                        pricingItem = null
+                    }
+                }, colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright)) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { pricingItem = null }) { Text("Cancel", color = TijoriColors.TextDim) } }
         )
+    }
 
-        // Estimated Cart Total card (learns from receipts & price memory!)
-        if (cartEstimate.totalCount > 0) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = TijoriColors.SurfaceV2,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, TijoriColors.Hairline, RoundedCornerShape(18.dp))
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("ESTIMATED CART", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
-                            Text(
-                                text = if (cartEstimate.estimatedTotalRs > 0.0) "~${fmtRs(cartEstimate.estimatedTotalRs)}" else "Tap 'Set Rs.' to learn prices",
-                                style = TabularNumStyle.copy(fontSize = if (cartEstimate.estimatedTotalRs > 0.0) 20.sp else 13.sp, fontWeight = FontWeight.Bold),
-                                color = TijoriColors.TextBright
-                            )
-                            Text(
-                                "${cartEstimate.knownCount}/${cartEstimate.totalCount} items priced · ${kitchen.priceHistory.size} saved records",
-                                fontSize = 11.sp,
-                                color = TijoriColors.TextDim
-                            )
+    val checkedCount = kitchen.shopItems.count { it.checked }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = TijoriDimens.ScreenPad, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            KitchenTopHeader(
+                title = "Pantry",
+                subtitle = "${kitchen.items.count { it.fillLevel != "EMPTY" }} stocked · $buyCount to buy · ${kitchen.utensils.size} vada",
+                vm = vm,
+                trailing = {
+                    Box {
+                        IconButton(onClick = { showOverflowMenu = true }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "More pantry options", tint = TijoriColors.TextBright)
                         }
-                        if (cartEstimate.estimatedTotalRs > 0.0) {
-                            Surface(
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false },
+                            containerColor = TijoriColors.SurfaceAlt
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Import / Export JSON", color = TijoriColors.TextBright) },
+                                leadingIcon = { Icon(Icons.Rounded.DataObject, contentDescription = null, tint = TijoriColors.KitchenAccent) },
                                 onClick = {
-                                    TijoriHaptics.confirm(view)
-                                    vm.openGroceryExpenseInFinance(
-                                        prefillAmountRs = cartEstimate.estimatedTotalRs,
-                                        noteHint = kitchen.shopItems.filterNot { it.checked }.take(4).joinToString(", ") { it.name }
-                                    )
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                                color = TijoriColors.AccentSoft
-                            ) {
-                                Text(
-                                    "Log Rs.",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TijoriColors.Accent,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                                )
-                            }
+                                    showOverflowMenu = false
+                                    vm.openKitchenImportExportSheet("")
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Quick Fridge Check", color = TijoriColors.TextBright) },
+                                leadingIcon = { Icon(Icons.Rounded.Kitchen, contentDescription = null, tint = TijoriColors.Accent) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    vm.openFridgeCheckSheet()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Re-open Setup Wizard", color = TijoriColors.TextDim) },
+                                leadingIcon = { Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = TijoriColors.TextDim) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    vm.reopenKitchenMappingWizard()
+                                }
+                            )
                         }
                     }
-                    if (cartEstimate.priceHikeAlerts.isNotEmpty()) {
-                        Text(
-                            "Price alert: ${cartEstimate.priceHikeAlerts.joinToString(" · ")} above avg",
-                            fontSize = 11.sp,
-                            color = TijoriColors.Due
-                        )
+                }
+            )
+
+            // Top Segmented Switch: Stock | Buy List (N) | Vada (N)
+            Row(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp)).background(TijoriColors.Surface).padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                listOf(
+                    "Stock",
+                    "Buy List ($buyCount)",
+                    "Vada (${kitchen.utensils.size})"
+                ).forEachIndexed { idx, lbl ->
+                    val sel = subTab == idx
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (sel) TijoriColors.KitchenSoft else TijoriColors.Surface)
+                            .clickable {
+                                TijoriHaptics.tick(view)
+                                vm.selectPantrySubTab(idx)
+                            }
+                            .padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(lbl, fontSize = 12.sp, fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal, color = if (sel) TijoriColors.KitchenAccent else TijoriColors.TextDim, maxLines = 1)
                     }
                 }
             }
-        }
 
-        // Finance <-> Kitchen Bridge: grocery expense drafts from Finance
-        if (groceryDrafts.isNotEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = TijoriColors.SurfaceV2,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, TijoriColors.AccentBorder.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "From Tijori Finance (${groceryDrafts.size})",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TijoriColors.Accent
-                    )
-                    groceryDrafts.take(3).forEach { draft ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+            when (subTab) {
+                0 -> {
+                    // Camera / Gallery / Manual quick row (kept inside Pantry!)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { onSnapPantryCamera(activeZoneId) },
+                            enabled = !isScanning,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                            modifier = Modifier.weight(1.1f).height(42.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    draft.candidateItems.joinToString(", "),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = TijoriColors.Ink
-                                )
-                                Text(
-                                    "${draft.date} · ${fmtRs(draft.amountRs)}",
-                                    fontSize = 11.sp,
-                                    color = TijoriColors.TextDim
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (isScanning) CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = TijoriColors.Bg)
+                            else Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (isScanning) "Scanning…" else "Scan Shelf", fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onPickPantryGallery(activeZoneId) },
+                            enabled = !isScanning,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.height(42.dp)
+                        ) {
+                            Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Gallery", tint = TijoriColors.Text, modifier = Modifier.size(16.dp))
+                        }
+                        OutlinedButton(
+                            onClick = { vm.openManualPantryItemSheet(activeZoneId) },
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.weight(0.75f).height(42.dp)
+                        ) {
+                            Text("+ Add", fontSize = 12.5.sp, color = TijoriColors.TextBright, maxLines = 1)
+                        }
+                    }
+
+                    // Search Bar
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search pantry items…", fontSize = 13.sp, color = TijoriColors.TextDim) },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp)) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(999.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = TijoriColors.Surface,
+                            unfocusedContainerColor = TijoriColors.Surface,
+                            focusedBorderColor = TijoriColors.KitchenBorder,
+                            unfocusedBorderColor = TijoriColors.Hairline,
+                            focusedTextColor = TijoriColors.TextBright,
+                            unfocusedTextColor = TijoriColors.Text
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    // Quick status filters: Active | Expiring | Low | All
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        listOf("ACTIVE" to "Active", "EXPIRING" to "Expiring (${expiringMap.size})", "LOW" to "Low", "ALL" to "All").forEach { (k, l) ->
+                            PantryFilterChip(l, stockFilter == k) { stockFilter = k }
+                        }
+                    }
+
+                    // Zone filter row
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item { PantryFilterChip("All Zones", zoneFilter == "ALL_ZONES") { zoneFilter = "ALL_ZONES" } }
+                        items(kitchen.zones) { z ->
+                            PantryFilterChip(z.name, zoneFilter == z.id) { zoneFilter = z.id }
+                        }
+                    }
+
+                    val zoneNames = kitchen.zones.associate { it.id to it.name }
+                    val q = searchQuery.trim().lowercase()
+                    val filteredItems = kitchen.items.filter { item ->
+                        if (q.isNotBlank() && !item.name.lowercase().contains(q) && !item.note.lowercase().contains(q)) return@filter false
+                        if (zoneFilter != "ALL_ZONES" && item.zoneId != zoneFilter) return@filter false
+                        when (stockFilter) {
+                            "ACTIVE" -> item.fillLevel != "EMPTY" && !KitchenEngine.isStapleItem(item)
+                            "EXPIRING" -> item.id in expiringMap
+                            "LOW" -> item.fillLevel == "LOW" || item.fillLevel == "EMPTY"
+                            else -> true
+                        }
+                    }.sortedWith(compareBy<PantryItem> { if (it.fillLevel == "EMPTY") 2 else if (it.fillLevel == "LOW") 0 else 1 }.thenBy { it.name })
+
+                    if (filteredItems.isEmpty()) {
+                        Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                            Text("No matching items in this filter.", fontSize = 13.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(16.dp))
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            filteredItems.forEach { item ->
+                                val backup = if (item.fillLevel == "LOW" || item.fillLevel == "EMPTY") {
+                                    KitchenEngine.detectBackupMatch(item, kitchen.items, kitchen.zones)
+                                } else null
+                                val isStaple = KitchenEngine.isStapleItem(item)
+                                val pillBg = when (item.fillLevel) {
+                                    "LOW", "EMPTY" -> TijoriColors.DueSoft
+                                    "HALF" -> TijoriColors.KitchenSoft
+                                    else -> TijoriColors.AccentSoft
+                                }
+                                val pillFg = when (item.fillLevel) {
+                                    "LOW", "EMPTY" -> TijoriColors.Due
+                                    "HALF" -> TijoriColors.KitchenAccent
+                                    else -> TijoriColors.Accent
+                                }
+
                                 Surface(
+                                    onClick = { editingItem = item },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = TijoriColors.Surface,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                                Text(
+                                                    item.name,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = if (item.fillLevel == "EMPTY") TijoriColors.TextDim else TijoriColors.TextBright,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                val zNm = zoneNames[item.zoneId] ?: "Kitchen"
+                                                val expTag = expiringMap[item.id]?.let { " · ${it.daysLeft}d" }.orEmpty()
+                                                val tierTag = if (isStaple) " · Staple" else " · ~${item.estimatedPortions} ${item.portionUnit}"
+                                                Text("$zNm$tierTag$expTag", fontSize = 11.5.sp, color = TijoriColors.TextDim, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            Surface(
+                                                onClick = {
+                                                    TijoriHaptics.tick(view)
+                                                    fillPickerItem = item
+                                                },
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = pillBg
+                                            ) {
+                                                Text(
+                                                    KitchenDefaults.fillLabel(item.fillLevel),
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = pillFg,
+                                                    maxLines = 1,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                )
+                                            }
+                                        }
+                                        if (backup != null) {
+                                            val (backupItem, backupZone) = backup
+                                            Surface(
+                                                onClick = {
+                                                    TijoriHaptics.confirm(view)
+                                                    vm.refillFromBackup(item.id, backupItem.id, item.name)
+                                                },
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = TijoriColors.AccentSoft
+                                            ) {
+                                                Text(
+                                                    "Refill from $backupZone",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = TijoriColors.Accent,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                1 -> {
+                    // Unified Smart Buy List (merged from old Shop tab!)
+                    val cartEstimate = remember(kitchen.shopItems, kitchen.priceHistory) {
+                        FoodEconomyEngine.estimateShopCart(kitchen.shopItems, kitchen.priceHistory)
+                    }
+
+                    // Restocked -> Log Rs. bridge banner
+                    if (justRestockedCount > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = TijoriColors.AccentSoft,
+                            modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.AccentBorder, RoundedCornerShape(16.dp))
+                        ) {
+                            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Moved $justRestockedCount bought item(s) to Pantry ✓", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                                    Text("Log spend in Finance?", fontSize = 11.sp, color = TijoriColors.TextDim)
+                                }
+                                Button(
                                     onClick = {
-                                        TijoriHaptics.confirm(view)
-                                        vm.confirmGroceryDraft(draft.id)
+                                        val px = justRestockedEstimate
+                                        justRestockedCount = 0
+                                        justRestockedEstimate = 0.0
+                                        vm.openGroceryExpenseInFinance(prefillAmountRs = px)
                                     },
                                     shape = RoundedCornerShape(999.dp),
-                                    color = TijoriColors.AccentSoft
-                                ) {
-                                    Text(
-                                        "Restock",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = TijoriColors.Accent,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
-                                }
-                                IconButton(
+                                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright)
+                                ) { Text("Log Rs.", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                            }
+                        }
+                    }
+
+                    // Quick add bar
+                    Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = newBuyTxt,
+                                    onValueChange = { newBuyTxt = it },
+                                    placeholder = { Text("Add item to Buy List…", fontSize = 13.sp) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(onDone = {
+                                        if (newBuyTxt.isNotBlank()) {
+                                            vm.addShopItem(newBuyTxt.trim(), newBuyCat, "1 pack", "Manual")
+                                            newBuyTxt = ""
+                                        }
+                                    }),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
                                     onClick = {
-                                        TijoriHaptics.tick(view)
-                                        vm.dismissGroceryDraft(draft.id)
+                                        if (newBuyTxt.isNotBlank()) {
+                                            vm.addShopItem(newBuyTxt.trim(), newBuyCat, "1 pack", "Manual")
+                                            newBuyTxt = ""
+                                        }
                                     },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                                    modifier = Modifier.height(50.dp)
+                                ) { Text("Add", fontWeight = FontWeight.Bold) }
+                            }
+                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                KitchenDefaults.ITEM_CATEGORIES.forEach { cat ->
+                                    PantryFilterChip(cat, newBuyCat == cat) { newBuyCat = cat }
                                 }
                             }
                         }
                     }
-                }
-            }
-        }
 
-        // Finance <-> Kitchen Bridge banner right after restocking
-        if (justRestockedCount > 0) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = TijoriColors.AccentSoft,
-                modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.AccentBorder, RoundedCornerShape(16.dp))
-            ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Restocked $justRestockedCount item(s) into Pantry ✓", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
-                        Text("Log this grocery run in Tijori Finance?", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                    }
-                    Button(
-                        onClick = {
-                            TijoriHaptics.confirm(view)
-                            val prefill = justRestockedEstimate
-                            justRestockedCount = 0
-                            justRestockedEstimate = 0.0
-                            vm.openGroceryExpenseInFinance(prefillAmountRs = prefill)
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright)
-                    ) {
-                        Text("Log Rs.", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-
-        // Quick Add Item Row
-        Surface(shape = RoundedCornerShape(20.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = newItemTxt,
-                        onValueChange = { newItemTxt = it },
-                        placeholder = { Text("Add grocery (e.g. Chicken 500g, Eggs)", color = TijoriColors.TextDim, fontSize = 13.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = {
-                            if (newItemTxt.isNotBlank()) {
-                                TijoriHaptics.confirm(view)
-                                vm.addShopItem(newItemTxt.trim(), newItemCat, "1 pack", "Manual")
-                                newItemTxt = ""
-                            }
-                        }),
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(
-                        onClick = {
-                            if (newItemTxt.isNotBlank()) {
-                                TijoriHaptics.confirm(view)
-                                vm.addShopItem(newItemTxt.trim(), newItemCat, "1 pack", "Manual")
-                                newItemTxt = ""
-                            } else {
-                                TijoriHaptics.reject(view)
-                            }
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
-                        modifier = Modifier.height(52.dp)
-                    ) {
-                        Text("Add", fontWeight = FontWeight.Bold)
-                    }
-                }
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    KitchenDefaults.ITEM_CATEGORIES.forEach { cat ->
-                        val sel = newItemCat == cat
-                        Surface(
-                            onClick = {
-                                TijoriHaptics.tick(view)
-                                newItemCat = cat
-                            },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (sel) TijoriColors.KitchenSoft else TijoriColors.Bg
-                        ) {
-                            Text(cat, fontSize = 11.5.sp, color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
-                        }
-                    }
-                }
-            }
-        }
-
-        if (checkedCount > 0) {
-            Button(
-                onClick = {
-                    TijoriHaptics.confirm(view)
-                    justRestockedEstimate = kitchen.shopItems
-                        .filter { it.checked }
-                        .sumOf { FoodEconomyEngine.matchPriceStat(it.name, kitchen.priceHistory)?.lastPriceRs ?: 0.0 }
-                    justRestockedCount = vm.restockCheckedShopItems()
-                },
-                shape = RoundedCornerShape(999.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
-                modifier = Modifier.fillMaxWidth().height(48.dp)
-            ) {
-                Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Done Shopping → Restock $checkedCount Item(s)", fontWeight = FontWeight.Bold)
-            }
-        }
-
-        if (kitchen.shopItems.isEmpty()) {
-            Surface(shape = RoundedCornerShape(20.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    "Shopping list is clear. Items marked Low/Empty in Pantry or added from Chef Upgrade Ideas appear here automatically.",
-                    fontSize = 13.sp,
-                    color = TijoriColors.TextDim,
-                    modifier = Modifier.padding(16.dp)
-                )
-            }
-        } else {
-            val grouped = kitchen.shopItems.groupBy { it.category }
-            grouped.forEach { (cat, list) ->
-                Surface(shape = RoundedCornerShape(20.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(cat.uppercase(), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
-                        list.sortedBy { it.checked }.forEach { item ->
-                            val stat = cartEstimate.perItemEstimates[item.id]
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(TijoriColors.Bg)
-                                    .clickable {
-                                        TijoriHaptics.tick(view)
-                                        vm.toggleShopItemChecked(item.id)
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
-                                    Icon(
-                                        imageVector = if (item.checked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                                        contentDescription = null,
-                                        tint = if (item.checked) TijoriColors.Accent else TijoriColors.TextDim,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Column {
-                                        Text(
-                                            text = item.name,
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None,
-                                            color = if (item.checked) TijoriColors.TextDim else TijoriColors.TextBright
-                                        )
-                                        Text("${item.reason} · ${item.quantityHint}", fontSize = 11.sp, color = TijoriColors.TextDim)
+                    // Finance Grocery Drafts bridge
+                    if (groceryDrafts.isNotEmpty()) {
+                        Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("From Tijori Finance (${groceryDrafts.size})", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Accent)
+                                groceryDrafts.take(3).forEach { draft ->
+                                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("${draft.candidateItems.joinToString(", ")} · ${fmtRs(draft.amountRs)}", fontSize = 12.sp, color = TijoriColors.TextBright, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        TextButton(onClick = { vm.confirmGroceryDraft(draft.id) }) { Text("Restock", fontSize = 11.5.sp, color = TijoriColors.Accent) }
                                     }
                                 }
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    if (!item.checked) {
-                                        val pillColor = when (stat?.trend) {
-                                            "UP" -> TijoriColors.DueSoft
-                                            "DOWN" -> TijoriColors.AccentSoft
-                                            else -> TijoriColors.SurfaceAlt
-                                        }
-                                        val pillTextCol = when (stat?.trend) {
-                                            "UP" -> TijoriColors.Due
-                                            "DOWN" -> TijoriColors.Accent
-                                            else -> TijoriColors.TextDim
-                                        }
-                                        val label = if (stat != null) {
-                                            val trendTxt = when (stat.trend) {
-                                                "UP" -> " ▲+${stat.deltaPct}%"
-                                                "DOWN" -> " ▼${stat.deltaPct}%"
-                                                else -> ""
+                            }
+                        }
+                    }
+
+                    // Active Buy List items
+                    if (kitchen.shopItems.isNotEmpty()) {
+                        Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("TO BUY ($buyCount)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
+                                    if (cartEstimate.estimatedTotalRs > 0.0) {
+                                        Text("~${fmtRs(cartEstimate.estimatedTotalRs)}", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Accent)
+                                    }
+                                }
+                                kitchen.shopItems.sortedBy { it.checked }.forEach { item ->
+                                    val stat = cartEstimate.perItemEstimates[item.id]
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(TijoriColors.Bg)
+                                            .clickable { vm.toggleShopItemChecked(item.id) }
+                                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                                            Icon(if (item.checked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked, contentDescription = null, tint = if (item.checked) TijoriColors.Accent else TijoriColors.TextDim, modifier = Modifier.size(19.dp))
+                                            Column {
+                                                Text(item.name, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None, color = if (item.checked) TijoriColors.TextDim else TijoriColors.TextBright, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("${item.reason} · ${item.quantityHint}", fontSize = 11.sp, color = TijoriColors.TextDim)
                                             }
-                                            "~${fmtRs(stat.lastPriceRs)}$trendTxt"
-                                        } else {
-                                            "Set Rs."
+                                        }
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            if (!item.checked) {
+                                                Surface(
+                                                    onClick = {
+                                                        priceInputTxt = stat?.lastPriceRs?.toInt()?.toString().orEmpty()
+                                                        pricingItem = item
+                                                    },
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = TijoriColors.SurfaceAlt
+                                                ) {
+                                                    Text(stat?.let { "~${fmtRs(it.lastPriceRs)}" } ?: "Rs.", fontSize = 11.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                                                }
+                                            }
+                                            IconButton(onClick = { vm.deleteShopItem(item.id) }, modifier = Modifier.size(28.dp)) {
+                                                Icon(Icons.Rounded.Close, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Smart "Suggested Restocks" (never sits awkwardly empty!)
+                    if (suggestedRestocks.isNotEmpty()) {
+                        Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("SUGGESTED RESTOCKS", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TijoriColors.Accent)
+                                suggestedRestocks.forEach { sug ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).background(TijoriColors.Bg).padding(horizontal = 11.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text(sug.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("${sug.reason} · ${sug.quantityHint}", fontSize = 11.sp, color = TijoriColors.TextDim)
                                         }
                                         Surface(
                                             onClick = {
                                                 TijoriHaptics.tick(view)
-                                                priceInputTxt = stat?.lastPriceRs?.toInt()?.toString().orEmpty()
-                                                pricingItem = item
+                                                vm.addShopItem(sug.name, sug.category, sug.quantityHint, sug.reason)
                                             },
                                             shape = RoundedCornerShape(999.dp),
-                                            color = pillColor
+                                            color = TijoriColors.KitchenSoft
                                         ) {
-                                            Text(
-                                                label,
-                                                fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = pillTextCol,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                            )
+                                            Text("+ Add", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp), maxLines = 1)
                                         }
                                     }
-                                    IconButton(
-                                        onClick = {
-                                            TijoriHaptics.reject(view)
-                                            vm.deleteShopItem(item.id)
-                                        },
-                                        modifier = Modifier.size(28.dp)
-                                    ) {
-                                        Icon(Icons.Rounded.Close, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    // Vada / Cookware sub-tab
+                    val zoneNames = kitchen.zones.associate { it.id to it.name }
+                    Button(
+                        onClick = { showAddVadaDialog = true },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSoft, contentColor = TijoriColors.KitchenAccent),
+                        modifier = Modifier.fillMaxWidth().height(42.dp).border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(999.dp))
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Add Vada / Cookware", fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                    }
+                    if (kitchen.utensils.isEmpty()) {
+                        Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                            Text("No vada added yet. Track Karai, Air Fryer, Rice Cooker, or serving warnings so Cook Mode stays accurate.", fontSize = 12.5.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(16.dp))
+                        }
+                    } else {
+                        kitchen.utensils.forEach { u ->
+                            Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.padding(13.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(if (u.count > 1) "${u.name} ×${u.count}" else u.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                                        val meta = listOfNotNull(KitchenDefaults.utensilKindLabel(u.kind), u.size, zoneNames[u.zoneId]).joinToString(" · ")
+                                        Text(meta, fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                                        if (u.note.isNotBlank()) Text(u.note, fontSize = 11.5.sp, color = TijoriColors.KitchenAccent)
+                                    }
+                                    IconButton(onClick = { vm.removeUtensil(u.id) }, modifier = Modifier.size(36.dp)) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = TijoriColors.TextDim, modifier = Modifier.size(17.dp))
                                     }
                                 }
                             }
@@ -1763,9 +1856,63 @@ fun KitchenShopScreen(vm: TijoriViewModel) {
                     }
                 }
             }
+
+            Spacer(Modifier.height(if (subTab == 1 && checkedCount > 0) 150.dp else TijoriDimens.BottomNavClearance))
         }
 
-        Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
+        // Sticky Bottom Bar in Buy List when items are checked off as bought!
+        if (subTab == 1 && checkedCount > 0) {
+            val estPx = kitchen.shopItems.filter { it.checked }.sumOf { FoodEconomyEngine.matchPriceStat(it.name, kitchen.priceHistory)?.lastPriceRs ?: 0.0 }
+            Surface(
+                color = TijoriColors.SurfaceAlt,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .border(1.dp, TijoriColors.KitchenBorder.copy(alpha = 0.5f))
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Button(
+                        onClick = {
+                            TijoriHaptics.confirm(view)
+                            justRestockedEstimate = estPx
+                            justRestockedCount = vm.restockCheckedShopItems()
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                        modifier = Modifier.weight(1.2f).height(46.dp)
+                    ) {
+                        Text("Move $checkedCount Bought to Pantry", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { vm.openGroceryExpenseInFinance(prefillAmountRs = estPx) },
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.height(46.dp)
+                    ) {
+                        Text(if (estPx > 0) "Log ${fmtRs(estPx)}" else "Log Rs.", fontSize = 11.5.sp, color = TijoriColors.Accent, maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PantryFilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) TijoriColors.KitchenSoft else TijoriColors.Surface,
+        modifier = if (selected) Modifier.border(1.2.dp, TijoriColors.KitchenBorder, RoundedCornerShape(999.dp)) else Modifier
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) TijoriColors.TextBright else TijoriColors.TextDim,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+        )
     }
 }
 
