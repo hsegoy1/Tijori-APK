@@ -136,9 +136,9 @@ fun KitchenMappingScreen(
 
                 Surface(shape = RoundedCornerShape(22.dp), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("Your Visceral-Fat Nutrition Profile", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                        Text("Your Solo Kitchen Profile", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
                         Text(
-                            "Pre-set for 170 cm · 75 kg solo routine (chicken, mutton, eggs, dairy, dal — strictly no pork, buff, or seafood).",
+                            "Pre-set for 170 cm · 75 kg solo routine (115g protein/day, Rs. 9,000/mo food budget; strictly no buff or pork; mutton weekend/rare only).",
                             fontSize = 12.sp,
                             color = TijoriColors.TextDim,
                             lineHeight = 17.sp
@@ -199,7 +199,7 @@ fun KitchenMappingScreen(
                                     heightCm = heightTxt.toIntOrNull() ?: 170,
                                     weightKg = weightTxt.toDoubleOrNull() ?: 75.0,
                                     kcalTarget = kcalTxt.toIntOrNull() ?: 1800,
-                                    proteinTarget = protTxt.toIntOrNull() ?: 130
+                                    proteinTarget = protTxt.toIntOrNull() ?: 115
                                 )
                             },
                             shape = RoundedCornerShape(999.dp),
@@ -271,7 +271,7 @@ fun KitchenMappingScreen(
                             heightCm = heightTxt.toIntOrNull() ?: 170,
                             weightKg = weightTxt.toDoubleOrNull() ?: 75.0,
                             kcalTarget = kcalTxt.toIntOrNull() ?: 1800,
-                            proteinTarget = protTxt.toIntOrNull() ?: 130
+                            proteinTarget = protTxt.toIntOrNull() ?: 115
                         )
                         step = 1
                     },
@@ -339,11 +339,37 @@ fun KitchenMappingScreen(
                         }
 
                         HorizontalDivider(color = TijoriColors.Hairline)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            KitchenDefaults.ZONE_KINDS.forEach { k ->
+                                val sel = newZoneKind == k
+                                Surface(
+                                    onClick = { newZoneKind = k },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (sel) (if (k == "FREEZER") TijoriColors.FreezerSoft else TijoriColors.KitchenSoft) else TijoriColors.Bg,
+                                    modifier = if (sel) Modifier.border(
+                                        1.dp,
+                                        if (k == "FREEZER") TijoriColors.Freezer else TijoriColors.KitchenBorder,
+                                        RoundedCornerShape(999.dp)
+                                    ) else Modifier
+                                ) {
+                                    Text(
+                                        k,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (sel) TijoriColors.TextBright else TijoriColors.TextDim,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(
                                 value = newZoneName,
                                 onValueChange = { newZoneName = it },
-                                placeholder = { Text("Add zone (e.g. Under Sink, Balcony)", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
+                                placeholder = { Text("Add zone (e.g. Freezer, Balcony)", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
                                 singleLine = true,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.weight(1f)

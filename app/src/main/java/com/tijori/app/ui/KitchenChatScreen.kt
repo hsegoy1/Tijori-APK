@@ -213,8 +213,8 @@ fun KitchenChatScreen(
                     Text(".", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
                 }
                 Text(
-                    if (voiceModeOn) "Hands-free voice replies ON · Priority AI" else "Nepali + English co-pilot · Priority AI",
-                    fontSize = 11.5.sp,
+                    if (voiceModeOn) "Voice replies ON · Gemini helium → hydrogen → neon" else "Gemini multimodal · Nepanglish + Photo",
+                    fontSize = 11.sp,
                     color = if (voiceModeOn) TijoriColors.KitchenAccent else TijoriColors.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -406,9 +406,16 @@ fun KitchenChatScreen(
                         // Structured 1-Tap Action Cards
                         msg.actions.forEach { act ->
                             val applied = act.id in msg.appliedActionIds
+                            val deductPreview = remember(act.id, kitchen.items) {
+                                if (act.type == "LOG_MEAL" && !act.ateOutside) {
+                                    KitchenEngine.computeAutoDeductions(kitchen, act.mealTitle, act.usesPantryNames)
+                                        .map { "${it.pantryItemName} (-${it.portionsUsed})" }
+                                } else emptyList()
+                            }
                             KitchenChatActionCard(
                                 action = act,
                                 applied = applied,
+                                deductPreview = deductPreview,
                                 onApply = {
                                     TijoriHaptics.confirm(view)
                                     vm.applyKitchenChatAction(msg.id, act)

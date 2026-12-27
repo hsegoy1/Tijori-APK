@@ -431,3 +431,26 @@ fun hasMathOperator(raw: String): Boolean {
     if (s.length < 2) return false
     return s.drop(1).any { it == '+' || it == '-' || it == '*' || it == '/' || it == 'x' || it == 'X' }
 }
+
+enum class ApiProvider(val displayName: String, val shortTag: String) {
+    GEMINI("Gemini", "GEMINI"),
+    OPENROUTER("OpenRouter", "OPENROUTER"),
+    XAI("xAI (Grok)", "XAI");
+
+    companion object {
+        fun fromRaw(raw: String?): ApiProvider = when (raw?.trim()?.uppercase()) {
+            "OPENROUTER", "OR" -> OPENROUTER
+            "XAI", "GROK", "X_AI" -> XAI
+            else -> GEMINI
+        }
+    }
+}
+
+data class ApiKeyEntry(
+    val id: String = "",
+    val label: String = "",
+    val provider: ApiProvider = ApiProvider.GEMINI,
+    val apiKey: String = "",
+    val enabled: Boolean = true
+)
+

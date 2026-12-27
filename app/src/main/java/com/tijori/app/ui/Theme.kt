@@ -40,6 +40,17 @@ object TijoriColors {
     val Free = Color(0xFF6FB98F)
     val Committed = Color(0xFFE0A84E)
     val Owed = Color(0xFF7EA6D9)
+    // v3 Graphics Revamp tokens
+    val Freezer = Color(0xFF64B5F6)
+    val FreezerSoft = Color(0xFF132638)
+    val CardStroke = Color(0x1FFFFFFF)
+    val CardStrokeWarm = Color(0x40E5A14B)
+    val CardStrokeMint = Color(0x406FB98F)
+    val KitchenGradTop = Color(0xFF211A13)
+    val KitchenGradBot = Color(0xFF131519)
+    val MoneyGradTop = Color(0xFF151E1B)
+    val MoneyGradBot = Color(0xFF121519)
+    val FreezerGradTop = Color(0xFF122130)
 }
 
 object TijoriDimens {

@@ -37,27 +37,33 @@ object AiModelRouter {
     )
 
     /**
-     * Kitchen-First Flagship Chain: highest-reasoning models reserved for
-     * Meal Planning, Kitchen Insights / Coach Notes, and Recipe Adaptation.
+     * Strict Kitchen Multimodal Chain (image or audio attached):
+     * ALWAYS uses natively multimodal Gemini models ONLY — never falls back to text-only OpenRouter/xAI.
+     */
+    val KITCHEN_MULTIMODAL_CHAIN: List<Pair<String, String>> = listOf(
+        "gemini" to "gemini-helium",
+        "gemini" to "gemini-4-hydrogen",
+        "gemini" to "gemini-4-neon"
+    )
+
+    /**
+     * Kitchen-First Flagship Chain (text-only): highest-reasoning models reserved for
+     * Meal Planning, Kitchen Chat, Weekly Shop Planning, and Recipe Adaptation.
      */
     val KITCHEN_FLAGSHIP_CHAIN: List<Pair<String, String>> = listOf(
         "gemini" to "gemini-helium",
         "gemini" to "gemini-4-hydrogen",
+        "gemini" to "gemini-4-neon",
         "openrouter" to "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "openrouter" to "google/gemma-4-31b-it:free"
+        "openrouter" to "google/gemma-4-31b-it:free",
+        "xai" to "grok-3-mini"
     )
 
     /**
-     * Kitchen-First Multimodal Vision Chain: strongest multimodal vision models
-     * first for meal plate analysis and pantry mapping, falling back gracefully on 429/timeout.
+     * Kitchen Vision Chain: strictly aliases KITCHEN_MULTIMODAL_CHAIN so image/audio requests
+     * NEVER route to non-Gemini / text-only providers.
      */
-    val KITCHEN_VISION_CHAIN: List<Pair<String, String>> = listOf(
-        "gemini" to "gemini-helium",
-        "gemini" to "gemini-4-hydrogen",
-        "openrouter" to "qwen/qwen2.5-vl-72b-instruct:free",
-        "openrouter" to "google/gemma-4-31b-it:free",
-        "gemini" to "gemini-3.5-flash-lite"
-    )
+    val KITCHEN_VISION_CHAIN: List<Pair<String, String>> = KITCHEN_MULTIMODAL_CHAIN
 
     val DEEP_ANALYSIS_CHAIN: List<Pair<String, String>> = listOf(
         "gemini" to "gemini-helium",
@@ -109,6 +115,59 @@ object AiModelRouter {
         cooldownUntilMs[cooldownBucketKey(keyIndex, model)] = nowMs + cooldownDurationMs
         val uk = usageBucketKey(keyIndex, model, dayIso)
         dailyUsageCounts[uk] = (dailyUsageCounts[uk] ?: 0) + 1
+    }
+
+    /**
+     * Migrates pre-unlimited fixed key slots into deduplicated ApiKeyEntry objects.
+     */
+    fun migrateLegacyKeysToEntries(
+        googleKeys: List<String>,
+        openRouterKey: String,
+        kitchenGeminiKeys: List<String> = emptyList(),
+        kitchenOpenRouterKey: String = ""
+    ): List<ApiKeyEntry> {
+        val seen = HashSet<String>()
+        val out = mutableListOf<ApiKeyEntry>()
+        var gemCount = 0
+        var orCount = 0
+
+        fun push(provider: ApiProvider, rawKey: String, labelPrefix: String) {
+            val k = rawKey.trim()
+            if (k.isBlank()) return
+            val sig = "${provider.name}|$k"
+            if (!seen.add(sig)) return
+            when (provider) {
+                ApiProvider.GEMINI -> {
+                    gemCount++
+                    out.add(ApiKeyEntry(id = "key_gem_$gemCount", label = "$labelPrefix $gemCount", provider = provider, apiKey = k, enabled = true))
+                }
+                ApiProvider.OPENROUTER -> {
+                    orCount++
+                    out.add(ApiKeyEntry(id = "key_or_$orCount", label = "$labelPrefix $orCount", provider = provider, apiKey = k, enabled = true))
+                }
+                ApiProvider.XAI -> {
+                    out.add(ApiKeyEntry(id = "key_xai_${out.size + 1}", label = "$labelPrefix ${out.size + 1}", provider = provider, apiKey = k, enabled = true))
+                }
+            }
+        }
+
+        kitchenGeminiKeys.forEach { push(ApiProvider.GEMINI, it, "Gemini Key") }
+        googleKeys.forEach { push(ApiProvider.GEMINI, it, "Gemini Key") }
+        push(ApiProvider.OPENROUTER, kitchenOpenRouterKey, "OpenRouter Key")
+        push(ApiProvider.OPENROUTER, openRouterKey, "OpenRouter Key")
+        return out
+    }
+
+    fun poolEnabledKeysByProvider(
+        entries: List<ApiKeyEntry>,
+        provider: ApiProvider,
+        fallbackKey: String = ""
+    ): List<String> {
+        val pooled = entries
+            .filter { it.enabled && it.provider == provider && it.apiKey.isNotBlank() }
+            .map { it.apiKey.trim() }
+            .distinct()
+        return if (pooled.isNotEmpty()) pooled else listOfNotNull(fallbackKey.trim().takeIf { it.isNotBlank() })
     }
 
     fun buildHeavyPlan(
@@ -180,31 +239,41 @@ object AiModelRouter {
 
     /**
      * Builds a Kitchen-First priority execution plan across the FULL unified key pool.
-     * Ordering contract:
-     *   1) Non-cooled-down candidates before cooled-down (429/503) candidates
-     *   2) Highest-quality model tier FIRST (tries every unified key on Tier 0 before stepping down to Tier 1)
-     *   3) Least-used today for that (keySlot, model)
-     *   4) Key slot index
+     * STRICT MULTIMODAL RULE:
+     *   When hasMedia=true (image or audio attached), ONLY natively multimodal Gemini models
+     *   (KITCHEN_MULTIMODAL_CHAIN) are allowed — NEVER OpenRouter or xAI text-only fallbacks!
      */
     fun buildKitchenPriorityPlan(
         geminiPool: List<String>,
         openRouterPool: List<String>,
         chain: List<Pair<String, String>> = KITCHEN_FLAGSHIP_CHAIN,
+        xaiPool: List<String> = emptyList(),
+        hasMedia: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
         dayIso: String = LocalDate.now().toString()
     ): List<KeyModelCandidate> {
         val cleanGem = geminiPool.map { it.trim() }.filter { it.isNotBlank() }.distinct()
-        val cleanOr = openRouterPool.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val cleanOr = if (hasMedia) emptyList() else openRouterPool.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val cleanXai = if (hasMedia) emptyList() else xaiPool.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val effectiveChain = if (hasMedia) {
+            val gemOnly = chain.filter { it.first == "gemini" }
+            if (gemOnly.isNotEmpty()) gemOnly else KITCHEN_MULTIMODAL_CHAIN
+        } else {
+            chain
+        }
+
         val candidates = mutableListOf<Pair<Int, KeyModelCandidate>>()
 
-        chain.forEachIndexed { tierIdx, (provider, model) ->
+        effectiveChain.forEachIndexed { tierIdx, (provider, model) ->
             when (provider) {
                 "gemini" -> cleanGem.forEachIndexed { kIdx, key ->
                     candidates.add(tierIdx to KeyModelCandidate("gemini", model, kIdx, key))
                 }
                 "openrouter" -> cleanOr.forEachIndexed { oIdx, key ->
-                    // Use negative keyIndex slots (-100 - oIdx) so OpenRouter cooldowns never collide with Gemini slots
                     candidates.add(tierIdx to KeyModelCandidate("openrouter", model, -100 - oIdx, key))
+                }
+                "xai" -> cleanXai.forEachIndexed { xIdx, key ->
+                    candidates.add(tierIdx to KeyModelCandidate("xai", model, -200 - xIdx, key))
                 }
             }
         }

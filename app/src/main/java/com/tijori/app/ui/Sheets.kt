@@ -47,12 +47,16 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tijori.app.data.*
@@ -2028,14 +2032,13 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
     var hasPin by remember { mutableStateOf(sec.hasPin()) }
     var newPinTxt by remember { mutableStateOf("") }
 
-    val initSlots = remember { vm.repo.getGoogleKeySlots() }
-    var key1 by remember { mutableStateOf(initSlots.getOrElse(0) { "" }) }
-    var key2 by remember { mutableStateOf(initSlots.getOrElse(1) { "" }) }
-    var key3 by remember { mutableStateOf(initSlots.getOrElse(2) { "" }) }
-    var key4 by remember { mutableStateOf(initSlots.getOrElse(3) { "" }) }
-    var openRouterKeyTxt by remember { mutableStateOf(vm.repo.getUserOpenRouterKey()) }
+    val apiKeys by vm.apiKeys.collectAsState()
     val isRegen by vm.isRegeneratingInsight.collectAsState()
     val lastAuto = remember { vm.repo.getLastAutoInsightTimestamp() }
+    val clipboard = LocalClipboardManager.current
+    var showAddKeyDialog by remember { mutableStateOf(false) }
+    var editingKey by remember { mutableStateOf<ApiKeyEntry?>(null) }
+    val revealedIds = remember { mutableStateListOf<String>() }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -2065,7 +2068,7 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("App Lock (PIN + Fingerprint)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
-                            Text("30s background grace · Floating + card stays instant", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                            Text("30s background grace · Widgets stay fast", fontSize = 11.5.sp, color = TijoriColors.TextDim)
                         }
                         Switch(
                             checked = lockEnabled,
@@ -2116,7 +2119,7 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Unlock with S24 Ultra Fingerprint", fontSize = 13.sp, color = TijoriColors.Text)
+                        Text("Unlock with Fingerprint / Face", fontSize = 13.sp, color = TijoriColors.Text)
                         Switch(
                             checked = bioEnabled,
                             onCheckedChange = {
@@ -2128,20 +2131,189 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                 }
             }
 
+            // Unified Unlimited API Keys Vault (Firestore-Synced)
             Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    val ctx = LocalContext.current
-                    val pm = remember { ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager }
-                    var isUnrestricted by remember { mutableStateOf(pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true) }
-                    val lastDiag = remember(isRegen) { vm.repo.getLastAiDiagnostic() }
+                val ctx = LocalContext.current
+                val pm = remember { ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager }
+                var isUnrestricted by remember { mutableStateOf(pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true) }
+                val lastDiag = remember(isRegen) { vm.repo.getLastAiDiagnostic() }
+                val kDiag = remember { vm.repo.getLastKitchenDiagnostic() }
+                val poolSummary = remember(apiKeys) { AiClient.getUnifiedKeyPoolSummary() }
+                val latestPlanModel = remember { vm.kitchen.value.mealPlan?.model.orEmpty() }
 
-                    Text("Two-Tier AI Routing (Free Tier)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Unlimited API Keys", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                            Text("Firestore-synced · $poolSummary", fontSize = 11.5.sp, color = TijoriColors.Accent)
+                        }
+                        Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.KitchenSoft) {
+                            Text(
+                                "FLAGSHIP ACTIVE",
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TijoriColors.KitchenAccent,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+
                     Text(
-                        "• Personal CA & Tally: Gemini Helium → Hydrogen → Nemotron Ultra\n• Receipt OCR & Sorting: Gemini 3.5 Flash-Lite (4-key balanced)\n• Auto Schedule: 8:30 PM daily SMS/CA · Saturday 7:30 PM tally · 27th monthly CC",
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                        color = TijoriColors.Accent
+                        "• Image & audio (Kitchen Chat / Pantry): Gemini only (helium → hydrogen → neon)\n• Text Kitchen plans & Chat: Flagship Gemini → OpenRouter → xAI\n• Routine Finance sorting: Flash-Lite (preserves flagship quota)",
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.5.sp,
+                        color = TijoriColors.TextDim
                     )
+
+                    if (apiKeys.isEmpty()) {
+                        Surface(shape = RoundedCornerShape(12.dp), color = TijoriColors.SurfaceAlt, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                "No custom keys saved yet — using built-in default fallback. Tap + Add API Key to pool your own keys.",
+                                fontSize = 11.5.sp,
+                                color = TijoriColors.TextDim,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    } else {
+                        apiKeys.forEach { entry ->
+                            val isRevealed = entry.id in revealedIds
+                            val masked = if (entry.apiKey.length <= 6) "••••••" else "••••••••${entry.apiKey.takeLast(4)}"
+                            val provColor = when (entry.provider) {
+                                ApiProvider.GEMINI -> TijoriColors.Free
+                                ApiProvider.OPENROUTER -> TijoriColors.Owed
+                                ApiProvider.XAI -> TijoriColors.KitchenAccent
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = TijoriColors.SurfaceAlt,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(
+                                        1.dp,
+                                        if (entry.enabled) TijoriColors.Hairline else TijoriColors.Bg,
+                                        RoundedCornerShape(14.dp)
+                                    )
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Surface(shape = RoundedCornerShape(6.dp), color = provColor.copy(alpha = 0.16f)) {
+                                                Text(
+                                                    entry.provider.shortTag,
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = provColor,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                            Text(
+                                                entry.label,
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (entry.enabled) TijoriColors.TextBright else TijoriColors.TextDim,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Switch(
+                                            checked = entry.enabled,
+                                            onCheckedChange = { vm.toggleApiKeyEnabled(entry.id) }
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            if (isRevealed) entry.apiKey else masked,
+                                            fontSize = 11.5.sp,
+                                            color = TijoriColors.TextDim,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            IconButton(
+                                                onClick = {
+                                                    if (isRevealed) revealedIds.remove(entry.id) else revealedIds.add(entry.id)
+                                                },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(
+                                                    if (isRevealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                    contentDescription = "Reveal key",
+                                                    tint = TijoriColors.TextDim,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    clipboard.setText(AnnotatedString(entry.apiKey))
+                                                    vm.showMessage("Copied ${entry.label}")
+                                                },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy key", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    editingKey = entry
+                                                    showAddKeyDialog = true
+                                                },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Edit, contentDescription = "Edit key", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                                            }
+                                            IconButton(
+                                                onClick = { vm.deleteApiKey(entry.id) },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete key", tint = TijoriColors.Due, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                editingKey = null
+                                showAddKeyDialog = true
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
+                            modifier = Modifier.weight(1.2f).height(44.dp)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add API Key", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { vm.runAutoInsightCheckNow() },
+                            enabled = !isRegen,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.weight(0.8f).height(44.dp)
+                        ) {
+                            Text(if (isRegen) "Running…" else "Run CA AI", fontSize = 12.sp, color = TijoriColors.Text, maxLines = 1)
+                        }
+                    }
+
                     Surface(
                         onClick = {
                             try {
@@ -2179,7 +2351,7 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                                     color = TijoriColors.TextBright
                                 )
                                 Text(
-                                    text = if (isUnrestricted) "8:30 PM daily SMS/CA + Saturday 7:30 PM tally reminder + off-peak retries active" else "Tap to stop Samsung One UI from sleeping nightly AI & off-peak retries",
+                                    text = "8:30 PM daily SMS/CA + Saturday 7:30 PM tally + 27th monthly CC",
                                     fontSize = 11.sp,
                                     color = TijoriColors.TextDim
                                 )
@@ -2192,171 +2364,126 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                             )
                         }
                     }
-                    if (lastDiag.isNotBlank()) {
-                        Text(
-                            text = "Last AI status: $lastDiag",
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                            color = TijoriColors.TextDim
-                        )
-                    }
-                    Text(
-                        "4-Key Google AI Studio Vault (saved in Firebase). Zero app caps — balances calls across whichever key & flagship model (Helium / Hydrogen) is least used today:",
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp,
-                        color = TijoriColors.TextDim
-                    )
-                    OutlinedTextField(
-                        value = key1,
-                        onValueChange = { key1 = it },
-                        label = { Text("Google AI Studio Key 1", fontSize = 11.sp) },
-                        placeholder = { Text("AIzaSy...", color = TijoriColors.TextDim, fontSize = 12.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = tijoriInputColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = key2,
-                        onValueChange = { key2 = it },
-                        label = { Text("Google AI Studio Key 2", fontSize = 11.sp) },
-                        placeholder = { Text("AIzaSy... (2nd project/account)", color = TijoriColors.TextDim, fontSize = 12.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = tijoriInputColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = key3,
-                        onValueChange = { key3 = it },
-                        label = { Text("Google AI Studio Key 3", fontSize = 11.sp) },
-                        placeholder = { Text("AIzaSy... (3rd project/account)", color = TijoriColors.TextDim, fontSize = 12.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = tijoriInputColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = key4,
-                        onValueChange = { key4 = it },
-                        label = { Text("Google AI Studio Key 4", fontSize = 11.sp) },
-                        placeholder = { Text("AIzaSy... (4th project/account)", color = TijoriColors.TextDim, fontSize = 12.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = tijoriInputColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = openRouterKeyTxt,
-                        onValueChange = { openRouterKeyTxt = it },
-                        label = { Text("OpenRouter Key (Nemotron Ultra fallback)", fontSize = 11.sp) },
-                        placeholder = { Text("sk-or-...", color = TijoriColors.TextDim, fontSize = 12.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = tijoriInputColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        Button(
-                            onClick = { vm.saveFourKeyVault(listOf(key1, key2, key3, key4), openRouterKeyTxt) },
-                            shape = RoundedCornerShape(999.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg),
-                            modifier = Modifier.weight(1.15f).height(44.dp)
-                        ) {
-                            Text("Save to Firebase", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
-                        }
-                        OutlinedButton(
-                            onClick = { vm.runAutoInsightCheckNow() },
-                            enabled = !isRegen,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.weight(0.85f).height(44.dp)
-                        ) {
-                            Text(if (isRegen) "Running…" else "Run CA AI", fontSize = 12.sp, color = TijoriColors.Text)
-                        }
-                    }
-                    if (lastAuto.isNotBlank()) {
-                        Text("Last auto-analysis: ${lastAuto.take(16).replace("T", " ")} UTC", fontSize = 11.sp, color = TijoriColors.TextDim)
-                    }
-                }
-            }
-
-            // 3. Kitchen AI Priority & Unified Key Pool
-            Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
-                var kGeminiTxt by remember { mutableStateOf(vm.repo.getKitchenGeminiKeysRaw()) }
-                var kOrTxt by remember { mutableStateOf(vm.repo.getKitchenOpenRouterKey()) }
-                val kDiag = remember { vm.repo.getLastKitchenDiagnostic() }
-                val poolSummary = remember(kGeminiTxt, kOrTxt, key1, key2, key3, key4, openRouterKeyTxt) {
-                    AiClient.getUnifiedKeyPoolSummary()
-                }
-                val latestPlanModel = remember { vm.kitchen.value.mealPlan?.model.orEmpty() }
-
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Kitchen AI Priority", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent)
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = TijoriColors.KitchenSoft
-                        ) {
-                            Text(
-                                "FLAGSHIP ACTIVE",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TijoriColors.KitchenAccent,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                    }
-                    Text(
-                        "Unified pool: $poolSummary. Kitchen Meal Plans, Insights & Vision get TOP priority (${AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.take(2).joinToString(" → ") { it.second }} → Nemotron Ultra) across ALL saved Finance + Kitchen keys. Routine SMS/category tagging stays on Flash-Lite.",
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp,
-                        color = TijoriColors.TextDim
-                    )
                     if (latestPlanModel.isNotBlank()) {
-                        Text(
-                            "Latest meal plan model: $latestPlanModel",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = TijoriColors.KitchenAccent
-                        )
-                    }
-                    OutlinedTextField(
-                        value = kGeminiTxt,
-                        onValueChange = { kGeminiTxt = it },
-                        placeholder = { Text("2nd account Gemini key(s) — 1 per line", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
-                        minLines = 2,
-                        maxLines = 4,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = tijoriInputColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = kOrTxt,
-                        onValueChange = { kOrTxt = it },
-                        placeholder = { Text("Optional Kitchen OpenRouter key (sk-or-...)", color = TijoriColors.TextDim, fontSize = 12.5.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = tijoriInputColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Button(
-                        onClick = { vm.saveKitchenApiKeys(kGeminiTxt, kOrTxt) },
-                        shape = RoundedCornerShape(999.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
-                        modifier = Modifier.fillMaxWidth().height(44.dp)
-                    ) {
-                        Text("Save Kitchen AI keys", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Text("Latest Kitchen AI model: $latestPlanModel", fontSize = 11.sp, color = TijoriColors.KitchenAccent)
                     }
                     if (kDiag.isNotBlank()) {
-                        Text("Last Kitchen AI status: $kDiag", fontSize = 11.sp, color = TijoriColors.TextDim)
+                        Text("Last Kitchen status: $kDiag", fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                    }
+                    if (lastDiag.isNotBlank()) {
+                        Text("Last Finance CA status: $lastDiag", fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                    }
+                    if (lastAuto.isNotBlank()) {
+                        Text("Last auto-analysis: ${lastAuto.take(16).replace("T", " ")} UTC", fontSize = 10.5.sp, color = TijoriColors.TextDim)
                     }
                 }
             }
         }
+    }
+
+    if (showAddKeyDialog) {
+        val init = editingKey
+        var labelTxt by remember(init) { mutableStateOf(init?.label.orEmpty()) }
+        var provider by remember(init) { mutableStateOf(init?.provider ?: ApiProvider.GEMINI) }
+        var keyTxt by remember(init) { mutableStateOf(init?.apiKey.orEmpty()) }
+        var showRaw by remember(init) { mutableStateOf(init == null) }
+
+        AlertDialog(
+            onDismissRequest = { showAddKeyDialog = false },
+            containerColor = TijoriColors.Surface,
+            title = { Text(if (init == null) "Add API Key" else "Edit API Key", color = TijoriColors.TextBright, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        ApiProvider.values().forEach { p ->
+                            val selected = provider == p
+                            FilterChip(
+                                selected = selected,
+                                onClick = { provider = p },
+                                label = { Text(p.displayName, fontSize = 11.sp, maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = TijoriColors.AccentSoft,
+                                    selectedLabelColor = TijoriColors.Accent
+                                )
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = labelTxt,
+                        onValueChange = { labelTxt = it },
+                        label = { Text("Label", fontSize = 11.sp) },
+                        placeholder = { Text("e.g. Gemini Personal 1", color = TijoriColors.TextDim, fontSize = 12.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = keyTxt,
+                        onValueChange = { keyTxt = it },
+                        label = { Text("API Key", fontSize = 11.sp) },
+                        placeholder = {
+                            Text(
+                                when (provider) {
+                                    ApiProvider.GEMINI -> "AIzaSy... or AQ...."
+                                    ApiProvider.OPENROUTER -> "sk-or-..."
+                                    ApiProvider.XAI -> "xai-..."
+                                },
+                                color = TijoriColors.TextDim,
+                                fontSize = 12.sp
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = if (showRaw) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showRaw = !showRaw }) {
+                                Icon(
+                                    if (showRaw) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = "Toggle visibility",
+                                    tint = TijoriColors.TextDim
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = tijoriInputColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        if (provider == ApiProvider.GEMINI) "Supports text, photo & Nepali-English voice audio."
+                        else "Text-only fallback (never used when image/audio is attached).",
+                        fontSize = 11.sp,
+                        color = TijoriColors.TextDim
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (keyTxt.isNotBlank()) {
+                            vm.addOrUpdateApiKey(
+                                ApiKeyEntry(
+                                    id = init?.id.orEmpty(),
+                                    label = labelTxt.trim().ifBlank { "${provider.displayName} ${apiKeys.size + 1}" },
+                                    provider = provider,
+                                    apiKey = keyTxt.trim(),
+                                    enabled = init?.enabled ?: true
+                                )
+                            )
+                            showAddKeyDialog = false
+                        }
+                    },
+                    enabled = keyTxt.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.Free, contentColor = TijoriColors.Bg)
+                ) {
+                    Text("Save", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddKeyDialog = false }) {
+                    Text("Cancel", color = TijoriColors.TextDim)
+                }
+            }
+        )
     }
 }
 

@@ -114,10 +114,12 @@ class Stage11V25BridgeTest {
         val roi = FoodEconomyEngine.computeFoodRoi(entries, kitchen, windowDays = 30, asOfDate = "2026-12-25")
         assertEquals(1000.0, roi.grocerySpendRs, 0.01)
         assertEquals(1200.0, roi.outsideSpendRs, 0.01)
-        assertEquals(500.0, roi.costPerHomeMealRs!!, 0.01)
-        assertEquals(600.0, roi.costPerOutsideMealRs!!, 0.01)
+        assertEquals(2200.0, roi.totalFoodSpendRs, 0.01)
+        assertEquals(2, roi.homeMealCount)
+        assertEquals(2, roi.outsideMealCount)
         assertEquals(150, roi.totalProteinG)
         assertEquals(550.0, roi.upcomingGroceryReserveRs, 0.01)
-        assertTrue(roi.smartInsight.contains("saved ~Rs. 100/meal"))
+        assertTrue(roi.smartInsight.contains("Home Rs. 1000"))
+        assertTrue(roi.smartInsight.contains("Outside Rs. 1200"))
     }
 }

@@ -441,9 +441,9 @@ fun HomeScreen(
                 modifier = Modifier.weight(1f),
                 icon = Icons.Rounded.CreditCard,
                 label = "CC due",
-                value = fmtRs(summary.ccDue, masked = false),
+                value = fmtRs(summary.ccDue, masked = hidden),
                 valueColor = if (summary.ccDue > 0) TijoriColors.Due else TijoriColors.Accent,
-                sub = if (summary.ccDue > 0) "Tap to settle" else "Settled",
+                sub = if (hidden) "Hidden" else if (summary.ccDue > 0) "Tap to settle" else "Settled",
                 onClick = { vm.openPayCc() }
             )
         }
@@ -465,7 +465,7 @@ fun HomeScreen(
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = fmtRs(summary.monthSpend, masked = false),
+                        text = fmtRs(summary.monthSpend, masked = hidden),
                         style = TabularNumStyle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
                         color = TijoriColors.Text,
                         maxLines = 1,
@@ -499,13 +499,13 @@ fun HomeScreen(
 
             val rentDueTotal = rentRem.sumOf { it.remaining }
             val rentValue = when {
-                rentRem.isNotEmpty() -> "${rentRem.size} mo due"
+                rentRem.isNotEmpty() -> if (hidden) "Due" else "${rentRem.size} mo due"
                 rentPaidTill != null -> "Paid"
                 else -> "Set rent"
             }
             val rentSub = when {
-                rentRem.isNotEmpty() -> fmtRs(rentDueTotal, masked = false)
-                rentPaidTill != null -> "Till ${NepaliCalendar.absToLabel(rentPaidTill)}"
+                rentRem.isNotEmpty() -> fmtRs(rentDueTotal, masked = hidden)
+                rentPaidTill != null -> if (hidden) "Hidden" else "Till ${NepaliCalendar.absToLabel(rentPaidTill)}"
                 else -> "Tap to configure"
             }
             MetricTile(
@@ -809,7 +809,7 @@ fun HomeScreen(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = fmtRs(summary.owedTotal, masked = false),
+                        text = fmtRs(summary.owedTotal, masked = hidden),
                         style = TabularNumStyle.copy(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
                         color = if (summary.owedTotal > 0.5) TijoriColors.Accent else TijoriColors.TextDim
                     )

@@ -33,9 +33,6 @@ data class FoodRoiReport(
     val totalProteinG: Int,
     val homeProteinG: Int,
     val avgDailyFoodRs: Double,
-    val costPerHomeMealRs: Double?,
-    val costPerOutsideMealRs: Double?,
-    val costPer100gProteinRs: Double?,
     val upcomingGroceryReserveRs: Double,
     val smartInsight: String
 )
@@ -278,20 +275,6 @@ object FoodEconomyEngine {
         val totalProtein = inWindowMeals.sumOf { it.proteinG }
         val homeProtein = homeMeals.sumOf { it.proteinG }
 
-        val costPerHomeMeal = if (homeMeals.isNotEmpty() && grocerySpend > 0.0) {
-            round(grocerySpend / homeMeals.size)
-        } else null
-
-        val costPerOutsideMeal = when {
-            outsideMeals.isNotEmpty() && outsideSpend > 0.0 -> round(outsideSpend / outsideMeals.size)
-            outsideEntries.isNotEmpty() && outsideSpend > 0.0 -> round(outsideSpend / outsideEntries.size)
-            else -> null
-        }
-
-        val costPer100gProtein = if (totalProtein >= 50 && totalFood > 0.0) {
-            round((totalFood / totalProtein) * 100.0)
-        } else null
-
         val cartEstimate = estimateShopCart(kitchen.shopItems, kitchen.priceHistory)
         val upcomingReserve = when {
             cartEstimate.estimatedTotalRs > 0.0 -> cartEstimate.estimatedTotalRs
@@ -307,9 +290,6 @@ object FoodEconomyEngine {
         val insight = buildInsight(
             grocerySpend = grocerySpend,
             outsideSpend = outsideSpend,
-            costPerHomeMeal = costPerHomeMeal,
-            costPerOutsideMeal = costPerOutsideMeal,
-            costPer100gProtein = costPer100gProtein,
             hikeAlerts = cartEstimate.priceHikeAlerts
         )
 
@@ -323,9 +303,6 @@ object FoodEconomyEngine {
             totalProteinG = totalProtein,
             homeProteinG = homeProtein,
             avgDailyFoodRs = avgDailyFood,
-            costPerHomeMealRs = costPerHomeMeal,
-            costPerOutsideMealRs = costPerOutsideMeal,
-            costPer100gProteinRs = costPer100gProtein,
             upcomingGroceryReserveRs = upcomingReserve,
             smartInsight = insight
         )
@@ -334,28 +311,18 @@ object FoodEconomyEngine {
     private fun buildInsight(
         grocerySpend: Double,
         outsideSpend: Double,
-        costPerHomeMeal: Double?,
-        costPerOutsideMeal: Double?,
-        costPer100gProtein: Double?,
         hikeAlerts: List<String>
     ): String {
         if (grocerySpend <= 0.0 && outsideSpend <= 0.0) {
-            return "Log a grocery bill or meal to unlock your personal Food ROI and Rs./100g protein."
-        }
-        if (costPerHomeMeal != null && costPerOutsideMeal != null && costPerOutsideMeal > costPerHomeMeal) {
-            val saved = (costPerOutsideMeal - costPerHomeMeal).toInt()
-            return "Home meals saved ~Rs. $saved/meal vs eating out in the last 30 days."
+            return "Log a grocery bill or eating-out expense to track Home vs. Outside spend."
         }
         if (hikeAlerts.isNotEmpty()) {
-            return "Price alert: ${hikeAlerts.first()} is running higher than your usual average."
+            return "Price note: ${hikeAlerts.first()} is running higher than your usual average."
         }
         if (outsideSpend > grocerySpend && grocerySpend > 0.0) {
             val ratio = round((outsideSpend / grocerySpend) * 10.0) / 10.0
-            return "Eating out is ${ratio}x your grocery spend — cooking 2 more meals/week saves fast."
+            return "Outside food is ${ratio}x your home grocery spend in this window."
         }
-        if (costPer100gProtein != null) {
-            return "Your food averaged ~Rs. ${costPer100gProtein.toInt()} per 100g of logged protein."
-        }
-        return "Keep logging meals & receipts — price memory sharpens automatically with every shop."
+        return "Home cooking makes up the majority of your food spend."
     }
 }

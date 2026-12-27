@@ -3,7 +3,7 @@
     android:id="@+id/shop_widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/widget_glass_bg"
+    android:background="@drawable/widget_kitchen_glass_bg"
     android:orientation="vertical"
     android:paddingHorizontal="16dp"
     android:paddingVertical="12dp">
@@ -21,21 +21,22 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="Buy List · 0 empty dabbas"
-            android:textColor="#E0A84E"
+            android:text="Buy List · All stocked"
+            android:textColor="#E5A14B"
             android:textSize="12.5sp"
             android:textStyle="bold" />
 
         <TextView
-            android:id="@+id/btn_shop_restock"
+            android:id="@+id/btn_shop_done"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:background="@drawable/widget_chip_amber"
-            android:paddingHorizontal="11dp"
-            android:paddingVertical="4dp"
-            android:text="Restock"
-            android:textColor="#E8E6E1"
-            android:textSize="11.5sp"
+            android:background="@drawable/widget_btn_emerald"
+            android:maxLines="1"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="5dp"
+            android:text="Done Shopping"
+            android:textColor="#F5F3EE"
+            android:textSize="11sp"
             android:textStyle="bold" />
     </LinearLayout>
 
@@ -55,7 +56,7 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:gravity="center_vertical"
-        android:text="Buy List clear — pantry stocked"
+        android:text="Buy List clear — tap to add items"
         android:textColor="#B8C0CA"
-        android:textSize="14.5sp" />
+        android:textSize="14sp" />
 </LinearLayout>

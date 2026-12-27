@@ -206,7 +206,7 @@ class Stage19V212KitchenRedesignTest {
         assertTrue(wState.hasPlan)
         assertEquals("Dinner", wState.upNextSlot)
         assertEquals(listOf("Air Fryer", "Rice Cooker"), wState.gearBadges)
-        assertEquals("Thaw chicken before work".take(22), wState.alertBadge)
+        assertEquals("Use first: Milk · 1d", wState.alertBadge)
 
         val emptyState = KitchenEngine.mapKitchenWidgetState(
             KitchenStateBlob(profile = KitchenProfile(mappingCompleted = true)),
@@ -214,8 +214,8 @@ class Stage19V212KitchenRedesignTest {
             hour = 8,
             minute = 0
         )
-        assertFalse(emptyState.hasPlan)
-        assertEquals("Morning", emptyState.upNextSlot)
+        assertTrue(emptyState.hasPlan)
+        assertEquals("Dinner", emptyState.upNextSlot)
         assertTrue(emptyState.upNextTitle.isNotBlank())
         assertFalse(emptyState.upNextMeta.contains("-"))
 

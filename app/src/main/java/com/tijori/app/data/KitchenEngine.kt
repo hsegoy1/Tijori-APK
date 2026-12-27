@@ -4,23 +4,26 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.round
 
 /**
  * Pure-JVM Kitchen Intelligence & State Engine (zero android.* imports).
  * Powers:
- *  - Time-aware Up Next meal slot selection (05:00-10:30 / 10:30-16:30 / 16:30-05:00)
- *  - Max-2 short gearBadge sanitization & full vesselsUsed resolution
+ *  - Safe food freshness defaults (FREEZER vs FRIDGE, raw chicken 2d/60d, eggs 21d)
+ *  - Real quantity units (pieces, packs, g, cups, bunches) + receipt qty parser
+ *  - Unit-aware auto-deduction for Chat LOG_MEAL, Tonight Cooked, Cook Mode, and Tonight widget
+ *  - Time-aware slot helpers & max-2 short gearBadge sanitization
  *  - 2-tier pantry classification (Active vs Staples) & backup-aware restock matching
- *  - Quick Fridge Check cadence, prep-ahead nudges, and expiring-soon lists
- *  - Inline Cook Mode step timer extraction
+ *  - Tonight's 3 offline solo dinner options + 9 PM thaw/soak nudges
  *  - Crash-proof Kitchen Chat structured action parsing & atomic application
- *  - Suggested Restocks generation & Android Widget display-state mapping
+ *  - Strict Privacy-Mode-safe Money, Tonight, and Buy List widget display-state mappers
  */
 object KitchenEngine {
 
@@ -51,18 +54,18 @@ object KitchenEngine {
 
     private val STAPLE_KEYWORDS = listOf(
         "salt", "nun", "sugar", "chini", "oil", "tel", "ghee", "butter",
-        "spice", "masala", "besar", "turmeric", "jeera", "cumin", "dhaniya", "coriander",
-        "methi", "fenugreek", "jwano", "ajwain", "pepper", "marich", "chili", "chilli", "khursani",
+        "spice", "masala", "besar", "turmeric", "jeera", "cumin", "dhaniya powder", "coriander seed",
+        "methi", "fenugreek", "jwano", "ajwain", "pepper", "marich", "chili powder", "chilli powder", "khursani",
         "hing", "asafoetida", "timur", "cardamom", "elaichi", "cinnamon", "dalchini", "clove", "lwang",
         "bay leaf", "tejpatta", "tea", "chiya", "coffee", "vinegar", "soy sauce", "soya sauce",
-        "ketchup", "sauce", "honey", "bheli", "jaggery", "baking", "oregano", "chilli flakes",
+        "ketchup", "honey", "bheli", "jaggery", "baking", "oregano", "chilli flakes",
         "mustard seed", "tori", "rayo seed", "jimbu"
     )
 
     private val BACKUP_STRIP_WORDS = setOf(
         "backup", "extra", "refill", "reserve", "spare", "new", "sealed",
         "pack", "packet", "pkt", "pouch", "jar", "bottle", "dabba", "box", "stock",
-        "small", "medium", "large", "big", "main", "primary", "counter", "stove"
+        "small", "medium", "large", "big", "main", "primary", "counter", "stove", "solo"
     )
 
     private val TIMER_REGEX = Regex(
@@ -70,10 +73,49 @@ object KitchenEngine {
         RegexOption.IGNORE_CASE
     )
 
+    private val RECEIPT_QTY_REGEX = Regex(
+        """\b(\d+(?:\.\d+)?)\s*(kg|kgs|g|gm|gms|gram|grams|l|ltr|litre|liter|ml|pcs|pc|piece|pieces|egg|eggs|dozen|pack|packs|pkt|pkts|bunch|bunches|tray|trays|cup|cups)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
     data class ExpiringAlert(
         val item: PantryItem,
         val daysLeft: Int,
         val shortLabel: String
+    )
+
+    data class MoneyWidgetState(
+        val hidden: Boolean,
+        val yoursAfterDuesText: String,
+        val rentText: String,
+        val cardText: String,
+        val freeCash: Double,
+        val unpaidRent: Double,
+        val cardDue: Double,
+        val privacyButtonLabel: String
+    )
+
+    data class TonightWidgetState(
+        val dishTitle: String,
+        val cookMinutes: Int,
+        val headerLine: String,
+        val useFirstLine: String,
+        val useFirstUrgent: Boolean,
+        val slot: String,
+        val kcal: Int,
+        val proteinG: Int,
+        val gearBadges: List<String>,
+        val usesPantryNames: List<String>,
+        val ingredients: List<String>,
+        val rotationIndex: Int,
+        val rotationSize: Int
+    )
+
+    data class BuyListWidgetState(
+        val headerLine: String,
+        val uncheckedCount: Int,
+        val checkedCount: Int,
+        val doneButtonLabel: String
     )
 
     data class WidgetDisplayState(
@@ -94,12 +136,250 @@ object KitchenEngine {
         val footerHint: String
     )
 
+    /* ═══════════════════════════════════════════════════════════════════════
+     * SAFE FOOD FRESHNESS & REAL QUANTITY UNITS
+     * ═══════════════════════════════════════════════════════════════════════ */
+    fun safeFreshnessDays(itemName: String, category: String, zoneKind: String): Int {
+        val l = itemName.lowercase(Locale.US)
+        val zk = zoneKind.uppercase(Locale.US)
+        val isFreezer = zk == "FREEZER" || l.contains("frozen")
+
+        // Eggs last ~21 days (counter or fridge)
+        if (l.contains("egg") || l.contains("anda")) return 21
+
+        // Freezer zone storage
+        if (isFreezer) {
+            return when {
+                l.contains("chicken") || l.contains("mutton") || l.contains("meat") || l.contains("keema") || l.contains("momo") -> 60
+                else -> 45
+            }
+        }
+
+        // Raw poultry / meat in Fridge (strictly 2 days!)
+        if (l.contains("chicken") || l.contains("mutton") || l.contains("meat") || l.contains("keema") || l.contains("liver") || l.contains("sausage")) {
+            return 2
+        }
+
+        // Dairy
+        if (l.contains("milk") || l.contains("dudh")) return 2
+        if (l.contains("curd") || l.contains("dahi") || l.contains("yogurt")) return 4
+        if (l.contains("paneer") || l.contains("tofu")) return 5
+        if (l.contains("cheese")) return 14
+
+        // Produce & greens
+        if (l.contains("saag") || l.contains("spinach") || l.contains("coriander") || l.contains("dhaniya") || l.contains("lettuce") || l.contains("mint") || l.contains("pudina") || l.contains("rayo")) {
+            return 4
+        }
+        if (l.contains("onion") || l.contains("pyaj") || l.contains("potato") || l.contains("aalu") || l.contains("aloo") || l.contains("garlic") || l.contains("lasun") || l.contains("ginger") || l.contains("aduwa")) {
+            return 21
+        }
+        if (l.contains("tomato") || l.contains("carrot") || l.contains("gobhi") || l.contains("cauliflower") || l.contains("broccoli") || l.contains("cabbage") || l.contains("beans") || l.contains("cucumber") || l.contains("capsicum") || l.contains("pepper") || l.contains("mushroom")) {
+            return 6
+        }
+
+        return when {
+            category.equals("Produce", ignoreCase = true) -> 6
+            category.equals("Meat & Eggs", ignoreCase = true) -> 2
+            category.equals("Dairy & Other", ignoreCase = true) -> 5
+            else -> 90
+        }
+    }
+
+    fun defaultQtyForItem(itemName: String, category: String, zoneKind: String): Pair<Int, String> {
+        val l = itemName.lowercase(Locale.US)
+        val zk = zoneKind.uppercase(Locale.US)
+        return when {
+            l.contains("egg") || l.contains("anda") -> 12 to "pieces"
+            l.contains("chicken") || l.contains("mutton") || l.contains("meat") || l.contains("keema") -> {
+                if (zk == "FREEZER" || l.contains("pack")) 4 to "packs"
+                else 400 to "g"
+            }
+            l.contains("milk") || l.contains("dudh") -> 4 to "cups"
+            l.contains("curd") || l.contains("dahi") -> 3 to "cups"
+            l.contains("paneer") || l.contains("tofu") -> 200 to "g"
+            l.contains("saag") || l.contains("coriander") || l.contains("dhaniya") || l.contains("spinach") -> 1 to "bunch"
+            l.contains("tomato") || l.contains("onion") || l.contains("potato") || l.contains("aalu") || l.contains("aloo") || l.contains("banana") || l.contains("apple") -> 6 to "pieces"
+            l.contains("bread") -> 8 to "slices"
+            category.equals("Produce", ignoreCase = true) -> 4 to "pieces"
+            category.equals("Meat & Eggs", ignoreCase = true) -> 2 to "packs"
+            category.equals("Dairy & Other", ignoreCase = true) -> 3 to "cups"
+            else -> 8 to "kachaura"
+        }
+    }
+
     /**
-     * Exact requested clock windows:
-     *  - 05:00–10:29 -> Morning
-     *  - 10:30–16:29 -> Lunch / Khaja
-     *  - 16:30–04:59 -> Dinner
+     * Parses realistic quantity & unit from receipt lines or chat notes (e.g. "Eggs 12 pcs", "Chicken 500g", "Milk 1 ltr").
      */
+    fun parseReceiptQuantityAndUnit(line: String, fallbackCategory: String = "Dry Dabba", zoneKind: String = "FRIDGE"): Pair<Int, String> {
+        val m = RECEIPT_QTY_REGEX.find(line)
+        if (m != null) {
+            val rawNum = m.groupValues[1].toDoubleOrNull() ?: 1.0
+            val rawUnit = m.groupValues[2].lowercase(Locale.US)
+            return when (rawUnit) {
+                "kg", "kgs" -> (rawNum * 1000.0).toInt().coerceAtLeast(100) to "g"
+                "g", "gm", "gms", "gram", "grams" -> rawNum.toInt().coerceAtLeast(10) to "g"
+                "l", "ltr", "litre", "liter" -> (rawNum * 1000.0).toInt().coerceAtLeast(100) to "ml"
+                "ml" -> rawNum.toInt().coerceAtLeast(50) to "ml"
+                "dozen" -> (rawNum * 12.0).toInt().coerceAtLeast(1) to "pieces"
+                "egg", "eggs", "pc", "pcs", "piece", "pieces" -> rawNum.toInt().coerceAtLeast(1) to "pieces"
+                "pack", "packs", "pkt", "pkts", "tray", "trays" -> rawNum.toInt().coerceAtLeast(1) to "packs"
+                "bunch", "bunches" -> rawNum.toInt().coerceAtLeast(1) to "bunches"
+                "cup", "cups" -> rawNum.toInt().coerceAtLeast(1) to "cups"
+                else -> rawNum.toInt().coerceAtLeast(1) to rawUnit
+            }
+        }
+        return defaultQtyForItem(line, fallbackCategory, zoneKind)
+    }
+
+    fun formatQty(qty: Int, unit: String): String {
+        val u = unit.trim().ifBlank { "servings" }
+        return if (u == "g" || u == "ml") "${qty}$u" else "$qty $u"
+    }
+
+    fun pickDefaultZoneId(itemName: String, category: String, zones: List<KitchenZone>, hint: String = ""): String {
+        if (hint.isNotBlank()) {
+            zones.firstOrNull { it.name.contains(hint, ignoreCase = true) || it.kind.equals(hint, ignoreCase = true) }
+                ?.let { return it.id }
+        }
+        val l = itemName.lowercase(Locale.US)
+        if (l.contains("frozen") || l.contains("freezer") || l.contains("ice") || (l.contains("chicken") && l.contains("pack"))) {
+            zones.firstOrNull { it.kind == "FREEZER" }?.let { return it.id }
+        }
+        return when (category) {
+            "Meat & Eggs" -> {
+                if (l.contains("egg")) zones.firstOrNull { it.kind == "FRIDGE" }?.id
+                else zones.firstOrNull { it.kind == "FREEZER" }?.id ?: zones.firstOrNull { it.kind == "FRIDGE" }?.id
+            }
+            "Produce", "Dairy & Other" -> zones.firstOrNull { it.kind == "FRIDGE" }?.id
+            "Spice" -> zones.firstOrNull { it.kind == "SPICE" }?.id
+            else -> zones.firstOrNull { it.kind == "DRY" }?.id
+        } ?: zones.firstOrNull()?.id ?: "z_fridge"
+    }
+
+    /* ═══════════════════════════════════════════════════════════════════════
+     * UNIT-AWARE AUTO-DEDUCTION (Active items only — NEVER touches Staples!)
+     * ═══════════════════════════════════════════════════════════════════════ */
+    fun defaultDeductionStep(item: PantryItem, dishHint: String = ""): Int {
+        val u = item.portionUnit.lowercase(Locale.US)
+        val n = item.name.lowercase(Locale.US)
+        val h = dishHint.lowercase(Locale.US)
+        return when {
+            n.contains("egg") && (u.startsWith("pc") || u.startsWith("piece") || u.startsWith("egg")) -> {
+                when {
+                    h.contains("3 egg") || h.contains("3x") -> 3
+                    h.contains("1 egg") -> 1
+                    else -> 2
+                }
+            }
+            u == "g" -> if (n.contains("chicken") || n.contains("mutton") || n.contains("meat")) 200 else 100
+            u == "ml" -> 200
+            u.startsWith("pack") -> 1
+            u.startsWith("cup") -> 1
+            u.startsWith("slice") -> 2
+            u.startsWith("piece") || u.startsWith("pc") -> 1
+            u.startsWith("bunch") -> 1
+            else -> 1
+        }
+    }
+
+    fun computeAutoDeductions(
+        blob: KitchenStateBlob,
+        dishTitle: String,
+        usesPantryNames: List<String> = emptyList(),
+        ingredients: List<String> = emptyList()
+    ): List<PantryDeductionProposal> {
+        val needles = (usesPantryNames + listOf(dishTitle) + ingredients)
+            .map { normalizeBaseItemKey(it) }
+            .filter { it.length >= 3 }
+        if (needles.isEmpty()) return emptyList()
+
+        val proposals = mutableListOf<PantryDeductionProposal>()
+        val usedIds = HashSet<String>()
+
+        for (item in blob.items) {
+            if (item.fillLevel == "EMPTY") continue
+            if (isStapleItem(item)) continue
+            val itemKey = normalizeBaseItemKey(item.name)
+            if (itemKey.length < 3) continue
+            val primaryToken = itemKey.split(" ").firstOrNull().orEmpty()
+            val matched = needles.any { n ->
+                n == itemKey ||
+                    n.contains(itemKey) ||
+                    (usesPantryNames.any { up ->
+                        val uk = normalizeBaseItemKey(up)
+                        uk.length >= 3 && (itemKey.contains(uk) || uk.contains(itemKey) || (primaryToken.length >= 4 && uk.contains(primaryToken)))
+                    }) ||
+                    (primaryToken.length >= 4 && dishTitle.lowercase(Locale.US).contains(primaryToken))
+            }
+            if (!matched || !usedIds.add(item.id)) continue
+            val used = defaultDeductionStep(item, dishTitle)
+            val prevQty = item.estimatedPortions.coerceAtLeast(1)
+            val remQty = max(0, prevQty - used)
+            val nextFill = when {
+                remQty == 0 -> "EMPTY"
+                remQty * 4 <= prevQty -> "LOW"
+                remQty * 2 <= prevQty -> "HALF"
+                remQty * 4 <= prevQty * 3 -> "THREE_QUARTER"
+                else -> KitchenDefaults.stepDownFill(item.fillLevel)
+            }
+            proposals.add(
+                PantryDeductionProposal(
+                    pantryItemId = item.id,
+                    pantryItemName = item.name,
+                    currentFill = item.fillLevel,
+                    nextFill = nextFill,
+                    portionsUsed = used,
+                    selected = true
+                )
+            )
+        }
+        return proposals.take(6)
+    }
+
+    /**
+     * Pure immutable deduction helper applying proposals strictly to Active (non-staple) items
+     * with backup-aware restocking into Buy List.
+     */
+    fun applyDeductionsToBlob(
+        blob: KitchenStateBlob,
+        deductions: List<PantryDeductionProposal>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<KitchenStateBlob, List<String>> {
+        val selectedIds = deductions.filter { it.selected }.associateBy { it.pantryItemId }
+        if (selectedIds.isEmpty()) return blob to emptyList()
+        val nextShop = blob.shopItems.toMutableList()
+        val appliedNames = mutableListOf<String>()
+
+        val nextItems = blob.items.map { item ->
+            val prop = selectedIds[item.id]
+            if (prop != null && !isStapleItem(item)) {
+                appliedNames.add(item.name)
+                val remQty = max(0, item.estimatedPortions - prop.portionsUsed)
+                val nf = if (remQty == 0) "EMPTY" else prop.nextFill
+                val hasBackup = detectBackupMatch(item, blob.items, blob.zones) != null
+                if (nf in listOf("EMPTY", "LOW") && !hasBackup && nextShop.none { normalizeBaseItemKey(it.name) == normalizeBaseItemKey(item.name) }) {
+                    val (_, unit) = defaultQtyForItem(item.name, item.category, blob.zones.firstOrNull { it.id == item.zoneId }?.kind ?: "DRY")
+                    nextShop.add(
+                        0,
+                        ShopItem(
+                            id = "shop_${nowMs}_${item.id.hashCode()}",
+                            name = item.name,
+                            category = item.category,
+                            quantityHint = if (unit == "pieces") "12 pieces" else "Restock",
+                            reason = if (nf == "EMPTY") "Empty" else "Low",
+                            targetZoneId = item.zoneId
+                        )
+                    )
+                }
+                item.copy(fillLevel = nf, estimatedPortions = remQty)
+            } else item
+        }
+        return blob.copy(items = nextItems, shopItems = nextShop) to appliedNames
+    }
+
+    /* ═══════════════════════════════════════════════════════════════════════
+     * TIME WINDOWS, GEAR BADGES & TONIGHT'S 3 OPTIONS
+     * ═══════════════════════════════════════════════════════════════════════ */
     fun timeWindowSlot(hour: Int, minute: Int = 0): String {
         val totalMin = hour * 60 + minute
         return when {
@@ -143,8 +423,46 @@ object KitchenEngine {
     }
 
     /**
-     * Enforces strictly max 2 concise appliance/cookware tags for cards & widgets.
-     * Strips stoves, ladles, serving bowls, spoons, and long descriptions.
+     * Returns 3 ready-to-cook solo dinner options (<20 min active work),
+     * preferring AI-cached options for today or smart offline picks from SavedDishes
+     * (prioritizing expiring perishables & freezer chicken packs; never weekday Mutton!).
+     */
+    fun computeTonightOptions(blob: KitchenStateBlob, todayIso: String = todayIso()): List<MealSlotPlan> {
+        if (blob.tonightOptionsDate == todayIso && blob.tonightOptions.isNotEmpty()) {
+            return blob.tonightOptions.take(3)
+        }
+        val today = try { LocalDate.parse(todayIso) } catch (ignored: Exception) { LocalDate.now() }
+        val isWeekend = today.dayOfWeek == DayOfWeek.SATURDAY || today.dayOfWeek == DayOfWeek.SUNDAY
+        val expiring = computeExpiringSoon(blob.items, today)
+        val stockedKeys = blob.items.filter { it.fillLevel != "EMPTY" }.map { normalizeBaseItemKey(it.name) }
+        val expiringKeys = expiring.map { normalizeBaseItemKey(it.item.name) }
+
+        val candidates = (blob.savedDishes.ifEmpty { KitchenDefaults.DEFAULT_SAVED_DISHES })
+            .filter { isWeekend || !it.title.contains("mutton", ignoreCase = true) }
+
+        val ranked = candidates.map { dish ->
+            val dishKeys = dish.usesPantryNames.map { normalizeBaseItemKey(it) }
+            val expHit = expiring.firstOrNull { ex ->
+                val ek = normalizeBaseItemKey(ex.item.name)
+                dishKeys.any { it.contains(ek) || ek.contains(it) }
+            }
+            val stockMatches = dishKeys.count { dk -> stockedKeys.any { sk -> sk.contains(dk) || dk.contains(sk) } }
+            val dinnerBonus = if (normalizeSlot(dish.slot) == SLOT_DINNER) 10 else 0
+            val quickBonus = if (dish.cookMinutes <= 18) 4 else 0
+            val expBonus = if (expHit != null) 25 else 0
+            val ratingBonus = dish.rating * 2
+            val score = expBonus + dinnerBonus + stockMatches * 5 + quickBonus + ratingBonus
+            val useLabel = expHit?.shortLabel.orEmpty()
+            Triple(score, dish, useLabel)
+        }.sortedByDescending { it.first }
+
+        return ranked.take(3).map { (_, dish, expLbl) ->
+            dish.toMealSlotPlan(expiryRescue = expLbl)
+        }
+    }
+
+    /**
+     * Strictly max 2 short appliance/cookware tags for cards & widgets.
      */
     fun sanitizeGearBadge(rawBadges: List<String>, legacyGear: String = ""): List<String> {
         val result = mutableListOf<String>()
@@ -168,20 +486,17 @@ object KitchenEngine {
             }
         }
 
-        // First inspect explicit rawBadges
         for (b in rawBadges) {
             addIfClean(b)
             if (result.size >= 2) return result
         }
 
-        // Fallback: parse legacyGear string cleanly
         if (result.isEmpty() && legacyGear.isNotBlank()) {
             val parts = legacyGear.split(",", "+", "/", "&", "·", "|", ";")
             for (p in parts) {
                 addIfClean(p)
                 if (result.size >= 2) return result
             }
-            // If legacyGear was a single descriptive phrase (e.g. "Air Fryer + gas stove + ladle")
             if (result.isEmpty()) {
                 val lower = legacyGear.lowercase(Locale.US)
                 for ((canon, keys) in KNOWN_SHORT_GEAR) {
@@ -202,11 +517,9 @@ object KitchenEngine {
         return meal.gear.split(",", "+", ";", "|").map { it.trim() }.filter { it.isNotBlank() }.distinct()
     }
 
-    /**
-     * 2-Tier Pantry Anti-Drift:
-     *  - Staples: spices, oils, salt, sugar, tea, coffee, seasonings (never auto-deducted, never nagged)
-     *  - Active: perishables, proteins, produce, dairy, grains, dals, frozen meals
-     */
+    /* ═══════════════════════════════════════════════════════════════════════
+     * 2-TIER TRACKING (Active vs Staples) & BACKUP-AWARE RESTOCK
+     * ═══════════════════════════════════════════════════════════════════════ */
     fun isStapleItem(item: PantryItem): Boolean {
         if (item.category.equals("Spice", ignoreCase = true)) return true
         val l = item.name.lowercase(Locale.US)
@@ -227,11 +540,6 @@ object KitchenEngine {
         return tokens.joinToString(" ").ifBlank { cleaned }
     }
 
-    /**
-     * Backup-Aware Restock Detection:
-     * Returns (backupItem, backupZoneName) if a stocked backup copy of this item exists in another zone
-     * (or explicitly tagged "backup" in name/note).
-     */
     fun detectBackupMatch(
         target: PantryItem,
         allItems: List<PantryItem>,
@@ -295,6 +603,28 @@ object KitchenEngine {
         return nudges.take(3)
     }
 
+    /**
+     * Lightweight 9 PM night-before thaw / soak nudges based on real Freezer packs & plan.
+     */
+    fun computeThawAndPrepNudges(blob: KitchenStateBlob, todayIso: String): List<String> {
+        val out = mutableListOf<String>()
+        val freezerZones = blob.zones.filter { it.kind == "FREEZER" }.map { it.id }.toSet()
+        val hasFrozenChicken = blob.items.any {
+            it.fillLevel != "EMPTY" &&
+                (it.zoneId in freezerZones || it.note.contains("freezer", ignoreCase = true)) &&
+                it.name.contains("chicken", ignoreCase = true)
+        }
+        val fridgeZones = blob.zones.filter { it.kind == "FRIDGE" }.map { it.id }.toSet()
+        val hasFridgeChicken = blob.items.any {
+            it.fillLevel != "EMPTY" && it.zoneId in fridgeZones && it.name.contains("chicken", ignoreCase = true)
+        }
+        if (hasFrozenChicken && !hasFridgeChicken) {
+            out.add("9 PM: Move 1 chicken freezer pack to fridge for tomorrow")
+        }
+        out.addAll(computePrepAheadNudges(blob.mealPlan, todayIso))
+        return out.distinct().take(2)
+    }
+
     fun shouldShowQuickFridgeCheck(
         lastCheckDate: String,
         dismissedDate: String,
@@ -313,10 +643,6 @@ object KitchenEngine {
         }
     }
 
-    /**
-     * Detects durations like "12 min", "5 mins", "2-3 min", "45 sec" in a Cook Mode step.
-     * Returns durations in seconds (clamped between 15s and 90m).
-     */
     fun extractStepTimers(stepText: String): List<Int> {
         val found = mutableListOf<Int>()
         for (m in TIMER_REGEX.findAll(stepText)) {
@@ -337,10 +663,6 @@ object KitchenEngine {
         return if (rem == 0) "${mins}m" else "%d:%02d".format(Locale.US, mins, rem)
     }
 
-    /**
-     * Auto-surfaces Low/Empty non-backed-up Active items + missing high-protein essentials
-     * from Chef Upgrade ideas that aren't already stocked or on the Buy List.
-     */
     fun computeSuggestedRestocks(blob: KitchenStateBlob): List<ShopItem> {
         val suggestions = mutableListOf<ShopItem>()
         val existingShopKeys = blob.shopItems
@@ -356,19 +678,22 @@ object KitchenEngine {
             val key = normalizeBaseItemKey(item.name)
             if (key.isBlank() || key in existingShopKeys) continue
             existingShopKeys.add(key)
+            val stat = FoodEconomyEngine.matchPriceStat(item.name, blob.priceHistory)
+            val (dq, du) = defaultQtyForItem(item.name, item.category, blob.zones.firstOrNull { it.id == item.zoneId }?.kind ?: "DRY")
             suggestions.add(
                 ShopItem(
                     id = "sug_low_${item.id}",
                     name = item.name,
                     category = item.category,
-                    quantityHint = if (item.fillLevel == "EMPTY") "Out of stock" else "Running low",
+                    quantityHint = formatQty(dq, du),
+                    estPriceRs = stat?.lastPriceRs ?: defaultEstPriceRs(item.name),
                     reason = if (item.fillLevel == "EMPTY") "Empty" else "Low",
                     targetZoneId = item.zoneId
                 )
             )
         }
 
-        // 2) Missing essentials from Chef Upgrade ideas
+        // 2) Missing essentials from upgrade ideas
         blob.mealPlan?.upgradeIdeas.orEmpty().forEach { idea ->
             for (raw in idea.missingIngredients) {
                 val nm = raw.trim()
@@ -380,23 +705,25 @@ object KitchenEngine {
                 }
                 if (alreadyStocked) continue
                 existingShopKeys.add(key)
+                val stat = FoodEconomyEngine.matchPriceStat(nm, blob.priceHistory)
                 suggestions.add(
                     ShopItem(
                         id = "sug_up_${key.hashCode()}",
                         name = nm,
                         category = FoodEconomyEngine.guessKitchenCategory(nm),
-                        quantityHint = "For ${idea.title.take(18)}",
+                        quantityHint = "1 pack",
+                        estPriceRs = stat?.lastPriceRs ?: defaultEstPriceRs(nm),
                         reason = "Recipe"
                     )
                 )
             }
         }
 
-        // 3) High-protein essentials fallback if Buy List + suggestions are completely empty
+        // 3) Solo Kathmandu protein staples fallback if completely empty
         if (blob.shopItems.isEmpty() && suggestions.isEmpty()) {
             val essentials = listOf(
                 Triple("Chicken Breast", "Meat & Eggs", "500g"),
-                Triple("Eggs", "Meat & Eggs", "12 eggs"),
+                Triple("Eggs", "Meat & Eggs", "12 pieces"),
                 Triple("Curd (Dahi)", "Dairy & Other", "500g"),
                 Triple("Onions", "Produce", "1 kg")
             )
@@ -406,17 +733,43 @@ object KitchenEngine {
                     it.fillLevel !in listOf("EMPTY", "LOW") && normalizeBaseItemKey(it.name).contains(key.split(" ").first())
                 }
                 if (!stocked && key !in existingShopKeys) {
-                    suggestions.add(ShopItem(id = "sug_ess_$key", name = nm, category = cat, quantityHint = qty, reason = "Protein staple"))
+                    val stat = FoodEconomyEngine.matchPriceStat(nm, blob.priceHistory)
+                    suggestions.add(
+                        ShopItem(
+                            id = "sug_ess_$key",
+                            name = nm,
+                            category = cat,
+                            quantityHint = qty,
+                            estPriceRs = stat?.lastPriceRs ?: defaultEstPriceRs(nm),
+                            reason = "Staple"
+                        )
+                    )
                 }
             }
         }
-
         return suggestions.take(12)
     }
 
-    /**
-     * Crash-proof parser for Kitchen Chat AI responses (strips Markdown fences, handles missing fields).
-     */
+    fun defaultEstPriceRs(itemName: String): Double {
+        val l = itemName.lowercase(Locale.US)
+        return when {
+            l.contains("chicken") -> 280.0
+            l.contains("mutton") -> 750.0
+            l.contains("egg") -> 210.0
+            l.contains("paneer") -> 220.0
+            l.contains("milk") -> 110.0
+            l.contains("curd") || l.contains("dahi") -> 120.0
+            l.contains("onion") || l.contains("tomato") -> 90.0
+            l.contains("saag") || l.contains("coriander") -> 40.0
+            l.contains("sattu") || l.contains("soy") -> 160.0
+            l.contains("rice") -> 250.0
+            else -> 0.0
+        }
+    }
+
+    /* ═══════════════════════════════════════════════════════════════════════
+     * KITCHEN CHAT PARSER & ATOMIC REDUCER (WITH REAL AUTO-DEDUCTION!)
+     * ═══════════════════════════════════════════════════════════════════════ */
     fun parseKitchenChatResponse(
         raw: String,
         modelLabel: String,
@@ -446,15 +799,13 @@ object KitchenEngine {
 
         val reply = str(jsonObj, "reply").ifBlank { str(jsonObj, "message") }.ifBlank { "Done — review the action below." }
         val actions = mutableListOf<KitchenChatAction>()
-        val rawActions = if (jsonObj.has("actions") && jsonObj.get("actions").isJsonArray) {
-            jsonObj.getAsJsonArray("actions")
-        } else null
+        val rawActions = optArray(jsonObj, "actions")
 
         rawActions?.forEachIndexed { idx, el ->
             if (!el.isJsonObject) return@forEachIndexed
             val o = el.asJsonObject
             val type = str(o, "type").uppercase(Locale.US)
-            if (type !in setOf("LOG_MEAL", "UPDATE_PANTRY", "ADD_SHOP_ITEMS", "SWAP_MEAL")) return@forEachIndexed
+            if (type !in setOf("LOG_MEAL", "UPDATE_PANTRY", "ADD_SHOP_ITEMS", "SWAP_TONIGHT", "SWAP_MEAL")) return@forEachIndexed
             val actionId = str(o, "id").ifBlank { "kact_${nowMs}_$idx" }
 
             when (type) {
@@ -463,10 +814,8 @@ object KitchenEngine {
                     val slot = normalizeSlot(str(o, "mealSlot").ifBlank { str(o, "slot") })
                     val kcal = intVal(o, "kcal", 0).coerceIn(0, 3000)
                     val prot = intVal(o, "proteinG", 0).coerceIn(0, 250)
-                    val carbs = intVal(o, "carbsG", 0).coerceIn(0, 400)
-                    val fat = intVal(o, "fatG", 0).coerceIn(0, 200)
-                    val fiber = intVal(o, "fiberG", 0).coerceIn(0, 80)
                     val outside = boolVal(o, "ateOutside", false)
+                    val uses = readStrList(o, "usesPantryNames")
                     val sum = str(o, "summary").ifBlank { "$title · $kcal kcal · ${prot}g P" }
                     actions.add(
                         KitchenChatAction(
@@ -477,10 +826,8 @@ object KitchenEngine {
                             mealSlot = slot,
                             kcal = kcal,
                             proteinG = prot,
-                            carbsG = carbs,
-                            fatG = fat,
-                            fiberG = fiber,
-                            ateOutside = outside
+                            ateOutside = outside,
+                            usesPantryNames = uses
                         )
                     )
                 }
@@ -507,7 +854,8 @@ object KitchenEngine {
                                 fillLevel = if (act == "MARK_EMPTY") "EMPTY" else fill,
                                 category = str(uo, "category"),
                                 zoneHint = str(uo, "zoneHint").ifBlank { str(uo, "zone") },
-                                portions = intVal(uo, "portions", 4).coerceIn(0, 60)
+                                portions = intVal(uo, "portions", 0).coerceIn(0, 5000),
+                                portionUnit = str(uo, "portionUnit").ifBlank { str(uo, "unit") }
                             )
                         )
                     }
@@ -528,7 +876,16 @@ object KitchenEngine {
                         if (sel.isJsonPrimitive) {
                             val nm = try { sel.asString.trim() } catch (ignored: Exception) { "" }
                             if (nm.isNotBlank()) {
-                                list.add(ShopItem(id = "shop_c_${nowMs}_$sIdx", name = nm, category = FoodEconomyEngine.guessKitchenCategory(nm), quantityHint = "1 pack", reason = "Chat"))
+                                list.add(
+                                    ShopItem(
+                                        id = "shop_c_${nowMs}_$sIdx",
+                                        name = nm,
+                                        category = FoodEconomyEngine.guessKitchenCategory(nm),
+                                        quantityHint = "1 pack",
+                                        estPriceRs = defaultEstPriceRs(nm),
+                                        reason = "Chat"
+                                    )
+                                )
                             }
                         } else if (sel.isJsonObject) {
                             val so = sel.asJsonObject
@@ -536,12 +893,14 @@ object KitchenEngine {
                             if (nm.isNotBlank()) {
                                 val cat = str(so, "category").takeIf { it.isNotBlank() }?.let { KitchenInventoryCodec.normalizeCategory(it) }
                                     ?: FoodEconomyEngine.guessKitchenCategory(nm)
+                                val est = doubleVal(so, "estPriceRs", 0.0).takeIf { it > 0.0 } ?: defaultEstPriceRs(nm)
                                 list.add(
                                     ShopItem(
                                         id = "shop_c_${nowMs}_$sIdx",
                                         name = nm,
                                         category = cat,
                                         quantityHint = str(so, "quantityHint").ifBlank { "1 pack" },
+                                        estPriceRs = est,
                                         reason = str(so, "reason").ifBlank { "Chat" }
                                     )
                                 )
@@ -554,7 +913,7 @@ object KitchenEngine {
                     }
                 }
 
-                "SWAP_MEAL" -> {
+                "SWAP_TONIGHT", "SWAP_MEAL" -> {
                     val mo = if (o.has("swapMeal") && o.get("swapMeal").isJsonObject) o.getAsJsonObject("swapMeal") else o
                     val title = str(mo, "title").ifBlank { str(o, "mealTitle") }
                     if (title.isNotBlank()) {
@@ -572,18 +931,15 @@ object KitchenEngine {
                             vesselsUsed = rawVessels.ifEmpty { legacyGear.split(",", "+").map { it.trim() }.filter { it.isNotBlank() } },
                             prepAhead = str(mo, "prepAhead"),
                             kcal = intVal(mo, "kcal", 460).coerceIn(50, 1500),
-                            proteinG = intVal(mo, "proteinG", 36).coerceIn(0, 180),
-                            carbsG = intVal(mo, "carbsG", 34).coerceIn(0, 220),
-                            fatG = intVal(mo, "fatG", 14).coerceIn(0, 100),
-                            fiberG = intVal(mo, "fiberG", 6).coerceIn(0, 60),
-                            visceralFatWhy = str(mo, "visceralFatWhy"),
+                            proteinG = intVal(mo, "proteinG", 34).coerceIn(0, 180),
                             expiryRescue = str(mo, "expiryRescue"),
                             ingredients = readStrList(mo, "ingredients"),
                             steps = readStrList(mo, "steps"),
                             usesPantryNames = readStrList(mo, "usesPantryNames")
                         )
-                        val sum = str(o, "summary").ifBlank { "Swap $slot → $title (${meal.cookMinutes}m)" }
-                        actions.add(KitchenChatAction(id = actionId, type = type, summary = sum, mealSlot = slot, swapMeal = meal))
+                        val swapIdx = intVal(o, "swapIndex", 0).coerceIn(0, 2)
+                        val sum = str(o, "summary").ifBlank { "Swap Tonight → $title (${meal.cookMinutes}m)" }
+                        actions.add(KitchenChatAction(id = actionId, type = type, summary = sum, mealSlot = slot, swapIndex = swapIdx, swapMeal = meal))
                     }
                 }
             }
@@ -601,8 +957,9 @@ object KitchenEngine {
 
     /**
      * Pure immutable state reducer applying any confirmable Kitchen Chat action card.
-     *  - Respects 2-tier tracking & backup-aware restocking.
-     *  - Clears matched Buy List items when UPDATE_PANTRY adds/restocks.
+     * - LOG_MEAL logs the meal AND auto-deducts matching Active pantry items (when !ateOutside)!
+     * - UPDATE_PANTRY uses real quantity units, FREEZER-aware zone routing, and safe freshness defaults.
+     * - SWAP_TONIGHT / SWAP_MEAL replaces one of Tonight's 3 options cleanly.
      */
     fun applyChatAction(
         blob: KitchenStateBlob,
@@ -612,6 +969,10 @@ object KitchenEngine {
     ): KitchenStateBlob {
         return when (action.type) {
             "LOG_MEAL" -> {
+                val props = if (action.ateOutside) emptyList() else {
+                    computeAutoDeductions(blob, action.mealTitle, usesPantryNames = action.usesPantryNames)
+                }
+                val (afterDeduct, appliedNames) = applyDeductionsToBlob(blob, props, nowMs)
                 val meal = MealLog(
                     id = "meal_$nowMs",
                     date = todayIso,
@@ -619,20 +980,16 @@ object KitchenEngine {
                     title = action.mealTitle.ifBlank { "Logged Meal" },
                     kcal = action.kcal,
                     proteinG = action.proteinG,
-                    carbsG = action.carbsG,
-                    fatG = action.fatG,
-                    fiberG = action.fiberG,
                     ateOutside = action.ateOutside,
-                    feedback = "Logged via Kitchen Chat"
+                    feedback = if (appliedNames.isNotEmpty()) "Auto-deducted: ${appliedNames.joinToString(", ")}" else "Logged via Kitchen Chat",
+                    deductedItems = appliedNames
                 )
-                blob.copy(mealLogs = listOf(meal) + blob.mealLogs.take(120))
+                afterDeduct.copy(mealLogs = listOf(meal) + afterDeduct.mealLogs.take(120))
             }
 
             "UPDATE_PANTRY" -> {
                 val itemsMut = blob.items.toMutableList()
-                val emptyMut = blob.emptyDabbas.toMutableList()
                 val shopMut = blob.shopItems.toMutableList()
-                val fallbackZone = blob.zones.firstOrNull()?.id ?: "z_fridge"
 
                 action.pantryUpdates.forEachIndexed { idx, u ->
                     val cleanName = u.name.trim()
@@ -648,18 +1005,6 @@ object KitchenEngine {
                                 val prev = itemsMut[matchIdx]
                                 itemsMut[matchIdx] = prev.copy(fillLevel = "EMPTY", estimatedPortions = 0)
                                 val hasBackup = detectBackupMatch(prev, itemsMut, blob.zones) != null
-                                if (prev.dabbaSize != "Packet" && prev.fillLevel != "EMPTY") {
-                                    emptyMut.add(
-                                        0,
-                                        EmptyDabba(
-                                            id = "ed_${nowMs}_$idx",
-                                            zoneId = prev.zoneId,
-                                            size = prev.dabbaSize.ifBlank { "Medium" },
-                                            label = "Was ${prev.name}",
-                                            lastHeld = prev.name
-                                        )
-                                    )
-                                }
                                 if (!hasBackup && !isStapleItem(prev) && shopMut.none { normalizeBaseItemKey(it.name) == key }) {
                                     shopMut.add(
                                         0,
@@ -668,6 +1013,7 @@ object KitchenEngine {
                                             name = prev.name,
                                             category = prev.category,
                                             quantityHint = "Refill",
+                                            estPriceRs = defaultEstPriceRs(prev.name),
                                             reason = "Empty",
                                             targetZoneId = prev.zoneId
                                         )
@@ -680,8 +1026,12 @@ object KitchenEngine {
                             if (matchIdx >= 0) {
                                 val prev = itemsMut[matchIdx]
                                 val nf = KitchenInventoryCodec.normalizeFillLevel(u.fillLevel)
-                                val np = if (nf == "EMPTY") 0 else max(1, u.portions)
-                                itemsMut[matchIdx] = prev.copy(fillLevel = nf, estimatedPortions = np)
+                                val np = if (nf == "EMPTY") 0 else if (u.portions > 0) u.portions else max(1, prev.estimatedPortions)
+                                itemsMut[matchIdx] = prev.copy(
+                                    fillLevel = nf,
+                                    estimatedPortions = np,
+                                    portionUnit = u.portionUnit.ifBlank { prev.portionUnit }
+                                )
                                 if (nf in listOf("FULL", "THREE_QUARTER")) {
                                     shopMut.removeAll { normalizeBaseItemKey(it.name) == key }
                                 }
@@ -693,31 +1043,34 @@ object KitchenEngine {
                                 ?: FoodEconomyEngine.guessKitchenCategory(cleanName)
                             if (matchIdx >= 0) {
                                 val prev = itemsMut[matchIdx]
+                                val zKind = blob.zones.firstOrNull { it.id == prev.zoneId }?.kind ?: "DRY"
+                                val (defQty, defUnit) = defaultQtyForItem(cleanName, cat, zKind)
                                 itemsMut[matchIdx] = prev.copy(
                                     fillLevel = KitchenInventoryCodec.normalizeFillLevel(u.fillLevel.ifBlank { "FULL" }),
-                                    estimatedPortions = max(4, u.portions),
-                                    addedDate = todayIso
+                                    estimatedPortions = if (u.portions > 0) u.portions else defQty,
+                                    portionUnit = u.portionUnit.ifBlank { prev.portionUnit.ifBlank { defUnit } },
+                                    addedDate = todayIso,
+                                    freshDays = safeFreshnessDays(cleanName, cat, zKind)
                                 )
                             } else {
-                                val zMatch = blob.zones.firstOrNull {
-                                    u.zoneHint.isNotBlank() && it.name.contains(u.zoneHint, ignoreCase = true)
-                                }?.id ?: if (cat in listOf("Produce", "Meat & Eggs", "Dairy & Other")) {
-                                    blob.zones.firstOrNull { it.kind == "FRIDGE" }?.id ?: fallbackZone
-                                } else {
-                                    blob.zones.firstOrNull { it.kind == "DRY" }?.id ?: fallbackZone
-                                }
+                                val zId = pickDefaultZoneId(cleanName, cat, blob.zones, u.zoneHint)
+                                val zKind = blob.zones.firstOrNull { it.id == zId }?.kind ?: "DRY"
+                                val (defQty, defUnit) = defaultQtyForItem(cleanName, cat, zKind)
+                                val qty = if (u.portions > 0) u.portions else defQty
+                                val unit = u.portionUnit.ifBlank { defUnit }
                                 itemsMut.add(
                                     0,
                                     PantryItem(
                                         id = "pi_${nowMs}_$idx",
-                                        zoneId = zMatch,
+                                        zoneId = zId,
                                         name = cleanName,
                                         category = cat,
                                         fillLevel = "FULL",
-                                        estimatedPortions = max(1, u.portions),
-                                        isPerishable = cat in listOf("Produce", "Meat & Eggs", "Dairy & Other"),
+                                        estimatedPortions = qty,
+                                        portionUnit = unit,
+                                        isPerishable = cat in listOf("Produce", "Meat & Eggs", "Dairy & Other") || zKind == "FREEZER",
                                         addedDate = todayIso,
-                                        freshDays = if (cat == "Meat & Eggs") 3 else if (cat == "Produce") 5 else 30
+                                        freshDays = safeFreshnessDays(cleanName, cat, zKind)
                                     )
                                 )
                             }
@@ -728,7 +1081,7 @@ object KitchenEngine {
                         }
                     }
                 }
-                blob.copy(items = itemsMut, emptyDabbas = emptyMut, shopItems = shopMut)
+                blob.copy(items = itemsMut, shopItems = shopMut)
             }
 
             "ADD_SHOP_ITEMS" -> {
@@ -742,38 +1095,127 @@ object KitchenEngine {
                 blob.copy(shopItems = shopMut)
             }
 
-            "SWAP_MEAL" -> {
+            "SWAP_TONIGHT", "SWAP_MEAL" -> {
                 val replacement = action.swapMeal ?: return blob
                 val slotKey = normalizeSlot(replacement.slot.ifBlank { action.mealSlot })
+                val curTonight = computeTonightOptions(blob, todayIso).toMutableList()
+                val idx = action.swapIndex.coerceIn(0, max(0, curTonight.size - 1))
+                if (curTonight.isEmpty()) curTonight.add(replacement.copy(slot = SLOT_DINNER))
+                else curTonight[idx] = replacement.copy(slot = SLOT_DINNER)
+
                 val curPlan = blob.mealPlan
-                if (curPlan == null || curPlan.days.isEmpty()) {
-                    val newDay = DayMealPlan(date = todayIso, dayLabel = "Today", meals = listOf(replacement.copy(slot = slotKey)))
-                    blob.copy(mealPlan = MealPlanBundle(generatedAt = todayIso, startDate = todayIso, model = "Kitchen Chat", days = listOf(newDay)))
-                } else {
+                val nextPlan = if (curPlan == null || curPlan.days.isEmpty()) curPlan else {
                     val targetDay = selectDayPlan(curPlan, todayIso) ?: curPlan.days.first()
                     val updatedDays = curPlan.days.map { d ->
                         if (d.date == targetDay.date) {
                             val hadSlot = d.meals.any { normalizeSlot(it.slot) == slotKey }
                             val nextMeals = if (hadSlot) {
                                 d.meals.map { if (normalizeSlot(it.slot) == slotKey) replacement.copy(slot = slotKey) else it }
-                            } else {
-                                d.meals + replacement.copy(slot = slotKey)
-                            }
+                            } else d.meals + replacement.copy(slot = slotKey)
                             d.copy(meals = nextMeals)
                         } else d
                     }
-                    blob.copy(mealPlan = curPlan.copy(days = updatedDays))
+                    curPlan.copy(days = updatedDays)
                 }
+                blob.copy(tonightOptions = curTonight.take(3), tonightOptionsDate = todayIso, mealPlan = nextPlan)
             }
 
             else -> blob
         }
     }
 
-    /**
-     * Pure-JVM display-state mapper for the 4x2 resizable Kitchen Glance Widget.
-     * Ensures concise title, accurate remaining macros, urgent alert priority, and safe empty fallback.
-     */
+    /* ═══════════════════════════════════════════════════════════════════════
+     * STRICT PRIVACY-SAFE WIDGET DISPLAY-STATE MAPPERS (4 ACTION-FIRST WIDGETS)
+     * ═══════════════════════════════════════════════════════════════════════ */
+    fun mapMoneyWidgetState(
+        entries: List<Entry>,
+        rentLedger: RentLedger,
+        hidden: Boolean
+    ): MoneyWidgetState {
+        val summary = FinanceEngine.computeSummary(entries, rentLedger)
+        val unpaidRent = max(0.0, summary.unpaidRent)
+        val cardDue = max(0.0, summary.ccDue)
+        val freeCash = summary.freeCash
+        return if (hidden) {
+            MoneyWidgetState(
+                hidden = true,
+                yoursAfterDuesText = "••••••",
+                rentText = "Rent ••••",
+                cardText = "Card ••••",
+                freeCash = 0.0,
+                unpaidRent = 0.0,
+                cardDue = 0.0,
+                privacyButtonLabel = "Show"
+            )
+        } else {
+            MoneyWidgetState(
+                hidden = false,
+                yoursAfterDuesText = fmtRs(freeCash, false),
+                rentText = "Rent ${fmtRs(unpaidRent, false)}",
+                cardText = "Card ${fmtRs(cardDue, false)}",
+                freeCash = freeCash,
+                unpaidRent = unpaidRent,
+                cardDue = cardDue,
+                privacyButtonLabel = "Hide"
+            )
+        }
+    }
+
+    fun mapTonightWidgetState(
+        blob: KitchenStateBlob,
+        todayIso: String = todayIso()
+    ): TonightWidgetState {
+        val today = try { LocalDate.parse(todayIso) } catch (ignored: Exception) { LocalDate.now() }
+        val tonightPicks = computeTonightOptions(blob, todayIso)
+        val savedPool = blob.savedDishes.ifEmpty { KitchenDefaults.DEFAULT_SAVED_DISHES }.map { it.toMealSlotPlan() }
+        val rotation = (tonightPicks + savedPool).distinctBy { normalizeBaseItemKey(it.title) }
+            .ifEmpty { listOf(MealSlotPlan(slot = SLOT_DINNER, title = "Air Fryer Chicken Sekuwa", cookMinutes = 16, gearBadge = listOf("Air Fryer"), kcal = 460, proteinG = 42, usesPantryNames = listOf("Chicken"))) }
+
+        val idx = ((blob.widgetDishIndex % rotation.size) + rotation.size) % rotation.size
+        val pick = rotation[idx]
+
+        // STRICT RULE: Expiring real perishables ALWAYS outrank prep reminders!
+        val expiring = computeExpiringSoon(blob.items, today).firstOrNull()
+        val prep = computeThawAndPrepNudges(blob, todayIso).firstOrNull()
+        val (useFirst, urgent) = when {
+            expiring != null -> "Use first: ${expiring.shortLabel}" to (expiring.daysLeft <= 2)
+            prep != null -> prep.take(36) to false
+            else -> "" to false
+        }
+
+        return TonightWidgetState(
+            dishTitle = pick.title.ifBlank { "Tonight's Pick" }.take(34),
+            cookMinutes = pick.cookMinutes.coerceAtLeast(1),
+            headerLine = "${pick.title.take(28)} · ${pick.cookMinutes}m",
+            useFirstLine = useFirst,
+            useFirstUrgent = urgent,
+            slot = SLOT_DINNER,
+            kcal = pick.kcal,
+            proteinG = pick.proteinG,
+            gearBadges = sanitizeGearBadge(pick.gearBadge, pick.gear),
+            usesPantryNames = pick.usesPantryNames,
+            ingredients = pick.ingredients,
+            rotationIndex = idx,
+            rotationSize = rotation.size
+        )
+    }
+
+    fun mapBuyListWidgetState(blob: KitchenStateBlob): BuyListWidgetState {
+        val unchecked = blob.shopItems.count { !it.checked }
+        val checked = blob.shopItems.count { it.checked }
+        val estTotal = blob.shopItems.filter { !it.checked }.sumOf {
+            if (it.estPriceRs > 0.0) it.estPriceRs
+            else FoodEconomyEngine.matchPriceStat(it.name, blob.priceHistory)?.lastPriceRs ?: 0.0
+        }
+        val header = when {
+            unchecked == 0 && checked == 0 -> "Buy List · All stocked"
+            estTotal > 0.0 -> "Buy List · $unchecked left · ~Rs. ${round(estTotal).toInt()}"
+            else -> "Buy List · $unchecked item${if (unchecked == 1) "" else "s"} left"
+        }
+        val doneLbl = if (checked > 0) "Done ($checked)" else "Done Shopping"
+        return BuyListWidgetState(headerLine = header, uncheckedCount = unchecked, checkedCount = checked, doneButtonLabel = doneLbl)
+    }
+
     fun mapKitchenWidgetState(
         blob: KitchenStateBlob,
         todayIso: String,
@@ -787,69 +1229,33 @@ object KitchenEngine {
         val protTarget = blob.profile.dailyProteinTarget.coerceAtLeast(50)
         val kcalLeft = (kcalTarget - kcalEaten).coerceAtLeast(0)
         val protPct = ((protEaten * 100f) / protTarget).toInt().coerceIn(0, 100)
+        val tw = mapTonightWidgetState(blob, todayIso)
 
-        val todayDate = try { LocalDate.parse(todayIso) } catch (ignored: Exception) { LocalDate.now() }
-        val expiring = computeExpiringSoon(blob.items, todayDate).firstOrNull()
-        val prepNudge = computePrepAheadNudges(blob.mealPlan, todayIso).firstOrNull()
-
-        val (alertBadge, urgent) = when {
-            prepNudge != null -> prepNudge.take(22) to false
-            expiring != null -> "Use ${expiring.shortLabel}".take(22) to (expiring.daysLeft <= 2)
-            else -> "" to false
-        }
-
-        val upNext = selectUpNextMeal(blob.mealPlan, todayIso, hour, minute)
-        return if (upNext != null) {
-            val (_, meal) = upNext
-            val badges = sanitizeGearBadge(meal.gearBadge, meal.gear)
-            WidgetDisplayState(
-                kcalLeft = kcalLeft,
-                kcalEaten = kcalEaten,
-                kcalTarget = kcalTarget,
-                proteinEaten = protEaten,
-                proteinTarget = protTarget,
-                proteinPct = protPct,
-                alertBadge = alertBadge,
-                alertIsUrgent = urgent,
-                hasPlan = true,
-                upNextSlot = shortSlotLabel(meal.slot),
-                upNextSlotKey = normalizeSlot(meal.slot),
-                upNextTitle = meal.title.ifBlank { "Planned Meal" }.take(38),
-                upNextMeta = "${meal.cookMinutes}m · ${meal.proteinG}g P · ${meal.kcal} kcal",
-                gearBadges = badges,
-                footerHint = ""
-            )
-        } else {
-            val slot = timeWindowSlot(hour, minute)
-            WidgetDisplayState(
-                kcalLeft = kcalLeft,
-                kcalEaten = kcalEaten,
-                kcalTarget = kcalTarget,
-                proteinEaten = protEaten,
-                proteinTarget = protTarget,
-                proteinPct = protPct,
-                alertBadge = alertBadge,
-                alertIsUrgent = urgent,
-                hasPlan = false,
-                upNextSlot = shortSlotLabel(slot),
-                upNextSlotKey = slot,
-                upNextTitle = if (blob.profile.mappingCompleted) "Tap Chef to generate your 4-day plan" else "Open Kitchen to set up your pantry",
-                upNextMeta = "${kcalLeft} kcal left · ${(protTarget - protEaten).coerceAtLeast(0)}g P to go",
-                gearBadges = emptyList(),
-                footerHint = "No plan cached"
-            )
-        }
+        return WidgetDisplayState(
+            kcalLeft = kcalLeft,
+            kcalEaten = kcalEaten,
+            kcalTarget = kcalTarget,
+            proteinEaten = protEaten,
+            proteinTarget = protTarget,
+            proteinPct = protPct,
+            alertBadge = tw.useFirstLine.take(24),
+            alertIsUrgent = tw.useFirstUrgent,
+            hasPlan = true,
+            upNextSlot = "Dinner",
+            upNextSlotKey = SLOT_DINNER,
+            upNextTitle = tw.dishTitle,
+            upNextMeta = "${tw.cookMinutes}m · ${tw.proteinG}g P · ${tw.kcal} kcal",
+            gearBadges = tw.gearBadges,
+            footerHint = ""
+        )
     }
 
-    /**
-     * Next local epoch-ms boundary where the Up Next meal window flips:
-     * 00:00, 05:00, 10:30, or 16:30.
-     */
     fun nextWidgetBoundaryMillis(now: LocalDateTime = LocalDateTime.now(), zoneId: ZoneId = ZoneId.systemDefault()): Long {
         val boundaries = listOf(
             now.toLocalDate().atTime(5, 0),
             now.toLocalDate().atTime(10, 30),
             now.toLocalDate().atTime(16, 30),
+            now.toLocalDate().atTime(21, 0), // 9 PM thaw/soak nudge refresh!
             now.toLocalDate().plusDays(1).atTime(0, 1),
             now.toLocalDate().plusDays(1).atTime(5, 0)
         )
@@ -857,10 +1263,6 @@ object KitchenEngine {
         return next.atZone(zoneId).toInstant().toEpochMilli()
     }
 
-    /**
-     * Null-guards every field deserialized by raw Gson from older v2.x saved kitchen blobs
-     * (Gson bypasses Kotlin non-null defaults for newly added fields).
-     */
     @Suppress("USELESS_ELVIS")
     fun sanitizeLegacyBlob(parsed: KitchenStateBlob): KitchenStateBlob {
         val rawProfile = parsed.profile ?: KitchenProfile()
@@ -874,6 +1276,8 @@ object KitchenEngine {
             }
         val safeProfile = rawProfile.copy(
             householdSize = rawProfile.householdSize.coerceAtLeast(1),
+            dailyProteinTarget = if (rawProfile.dailyProteinTarget <= 0) 115 else rawProfile.dailyProteinTarget,
+            monthlyFoodBudgetRs = if (rawProfile.monthlyFoodBudgetRs <= 0.0) KitchenDefaults.DEFAULT_MONTHLY_FOOD_BUDGET_RS else rawProfile.monthlyFoodBudgetRs,
             allowedProteins = (rawProfile.allowedProteins ?: emptyList()).ifEmpty { KitchenProfile().allowedProteins },
             favoriteProteins = (rawProfile.favoriteProteins ?: emptyList()).ifEmpty { KitchenProfile().favoriteProteins },
             avoidedFoods = safeAvoided,
@@ -883,6 +1287,10 @@ object KitchenEngine {
             equipment = (rawProfile.equipment ?: emptyList()).ifEmpty { KitchenProfile().equipment },
             weightHistory = rawProfile.weightHistory ?: emptyList()
         )
+        val safeZones = (parsed.zones ?: emptyList()).ifEmpty { KitchenDefaults.defaultZones() }.map { z ->
+            val upgradedKind = if (z.kind == "FRIDGE" && z.name.contains("freezer", ignoreCase = true)) "FREEZER" else z.kind
+            z.copy(kind = upgradedKind)
+        }
         val safePlan = parsed.mealPlan?.let { bundle ->
             bundle.copy(
                 days = (bundle.days ?: emptyList()).map { day ->
@@ -925,15 +1333,25 @@ object KitchenEngine {
                 appliedActionIds = msg.appliedActionIds ?: emptyList(),
                 actions = (msg.actions ?: emptyList()).map { act ->
                     act.copy(
+                        usesPantryNames = act.usesPantryNames ?: emptyList(),
                         pantryUpdates = act.pantryUpdates ?: emptyList(),
                         shopItems = act.shopItems ?: emptyList()
                     )
                 }
             )
         }
+        val safeTonight = (parsed.tonightOptions ?: emptyList()).map { m ->
+            m.copy(
+                gearBadge = sanitizeGearBadge(m.gearBadge ?: emptyList(), m.gear ?: ""),
+                vesselsUsed = m.vesselsUsed ?: emptyList(),
+                ingredients = m.ingredients ?: emptyList(),
+                steps = m.steps ?: emptyList(),
+                usesPantryNames = m.usesPantryNames ?: emptyList()
+            )
+        }
         return parsed.copy(
             profile = safeProfile,
-            zones = (parsed.zones ?: emptyList()).ifEmpty { KitchenDefaults.defaultZones() },
+            zones = safeZones,
             items = parsed.items ?: emptyList(),
             emptyDabbas = parsed.emptyDabbas ?: emptyList(),
             utensils = parsed.utensils ?: emptyList(),
@@ -942,6 +1360,9 @@ object KitchenEngine {
             shopItems = parsed.shopItems ?: emptyList(),
             priceHistory = parsed.priceHistory ?: emptyList(),
             usualMeals = (parsed.usualMeals ?: emptyList()).ifEmpty { KitchenDefaults.DEFAULT_USUAL_MEALS },
+            savedDishes = (parsed.savedDishes ?: emptyList()).ifEmpty { KitchenDefaults.DEFAULT_SAVED_DISHES },
+            tonightOptions = safeTonight,
+            tonightOptionsDate = parsed.tonightOptionsDate ?: "",
             chatHistory = safeChat,
             lastFridgeCheckDate = parsed.lastFridgeCheckDate ?: "",
             dismissedFridgeCheckDate = parsed.dismissedFridgeCheckDate ?: "",
@@ -959,6 +1380,14 @@ object KitchenEngine {
         if (el.isJsonNull) return def
         return try { el.asDouble.toInt() } catch (ignored: Exception) {
             try { el.asString.trim().toDoubleOrNull()?.toInt() ?: def } catch (ignored2: Exception) { def }
+        }
+    }
+
+    private fun doubleVal(o: JsonObject, key: String, def: Double): Double {
+        val el = o.get(key) ?: return def
+        if (el.isJsonNull) return def
+        return try { el.asDouble } catch (ignored: Exception) {
+            try { el.asString.trim().toDoubleOrNull() ?: def } catch (ignored2: Exception) { def }
         }
     }
 

@@ -325,9 +325,10 @@ class MainActivity : FragmentActivity() {
             ACTION_OPEN_PAY_CC -> { vm.switchToSpace(AppSpace.Finance); vm.openPayCc() }
             ACTION_OPEN_INSIGHTS -> { vm.switchToSpace(AppSpace.Finance); vm.openInsightsTab() }
             ACTION_OPEN_TALLY -> { vm.switchToSpace(AppSpace.Finance); vm.openTallyScreen() }
+            ACTION_OPEN_KITCHEN_TONIGHT,
             ACTION_OPEN_KITCHEN_TODAY -> {
                 vm.switchToSpace(AppSpace.Kitchen)
-                vm.selectKitchenTab(KitchenTab.Today)
+                vm.selectKitchenTab(KitchenTab.Tonight)
             }
             ACTION_OPEN_KITCHEN_CHAT -> {
                 vm.openKitchenChat(autoStartVoice = intent.getBooleanExtra(EXTRA_START_VOICE, false))
@@ -335,9 +336,10 @@ class MainActivity : FragmentActivity() {
             ACTION_OPEN_KITCHEN_COOK -> {
                 vm.openCookModeForSlot(intent.getStringExtra(EXTRA_MEAL_SLOT))
             }
+            ACTION_OPEN_KITCHEN_SAVED,
             ACTION_OPEN_KITCHEN_CHEF -> {
                 vm.switchToSpace(AppSpace.Kitchen)
-                vm.selectKitchenTab(KitchenTab.Chef)
+                vm.selectKitchenTab(KitchenTab.Saved)
             }
             ACTION_OPEN_KITCHEN_PANTRY_BUY,
             ACTION_OPEN_KITCHEN_SHOP -> {
@@ -405,9 +407,11 @@ class MainActivity : FragmentActivity() {
         const val ACTION_OPEN_PAY_CC = "open_pay_cc"
         const val ACTION_OPEN_INSIGHTS = "open_insights"
         const val ACTION_OPEN_TALLY = "open_tally"
+        const val ACTION_OPEN_KITCHEN_TONIGHT = "open_kitchen_tonight"
         const val ACTION_OPEN_KITCHEN_TODAY = "open_kitchen_today"
         const val ACTION_OPEN_KITCHEN_CHAT = "open_kitchen_chat"
         const val ACTION_OPEN_KITCHEN_COOK = "open_kitchen_cook"
+        const val ACTION_OPEN_KITCHEN_SAVED = "open_kitchen_saved"
         const val ACTION_OPEN_KITCHEN_CHEF = "open_kitchen_chef"
         const val ACTION_OPEN_KITCHEN_PANTRY_BUY = "open_kitchen_pantry_buy"
         const val ACTION_OPEN_KITCHEN_SHOP = "open_kitchen_shop" // legacy alias -> Pantry Buy List
@@ -466,8 +470,8 @@ private fun TijoriRootScaffold(
     BackHandler(enabled = activeSpace == AppSpace.Finance && showTallyScreen) {
         vm.closeTallyScreen()
     }
-    BackHandler(enabled = isKitchenReady && activeCookMeal == null && kitchenTab != KitchenTab.Today) {
-        vm.selectKitchenTab(KitchenTab.Today)
+    BackHandler(enabled = isKitchenReady && activeCookMeal == null && kitchenTab != KitchenTab.Tonight) {
+        vm.selectKitchenTab(KitchenTab.Tonight)
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -595,9 +599,9 @@ private fun TijoriRootScaffold(
                                 }
                             } else {
                                 val kItems = listOf(
-                                    Triple(KitchenTab.Today, "Today", Icons.Rounded.Restaurant),
+                                    Triple(KitchenTab.Tonight, "Tonight", Icons.Rounded.LocalFireDepartment),
                                     Triple(KitchenTab.Chat, "Chat", Icons.Rounded.ChatBubbleOutline),
-                                    Triple(KitchenTab.Chef, "Chef", Icons.Rounded.LocalFireDepartment),
+                                    Triple(KitchenTab.Saved, "Saved", Icons.Rounded.Bookmark),
                                     Triple(KitchenTab.Pantry, "Pantry", Icons.Rounded.Kitchen)
                                 )
                                 kItems.forEach { (kTab, label, icon) ->
@@ -692,18 +696,14 @@ private fun TijoriRootScaffold(
                                 label = "kitchenTabTransition"
                             ) { kTab ->
                                 when (kTab) {
-                                    KitchenTab.Today -> KitchenTodayScreen(
-                                        vm = vm,
-                                        onSnapMealCamera = onSnapMealCamera,
-                                        onPickMealGallery = onPickMealGallery
-                                    )
+                                    KitchenTab.Tonight -> KitchenTonightScreen(vm = vm)
                                     KitchenTab.Chat -> KitchenChatScreen(
                                         vm = vm,
                                         onSnapChatCamera = onSnapChatCamera,
                                         onPickChatGallery = onPickChatGallery,
                                         onSuppressRelock = onSuppressRelock
                                     )
-                                    KitchenTab.Chef -> KitchenChefScreen(vm = vm)
+                                    KitchenTab.Saved -> KitchenSavedScreen(vm = vm)
                                     KitchenTab.Pantry -> KitchenPantryScreen(
                                         vm = vm,
                                         onSnapPantryCamera = onSnapPantryCamera,

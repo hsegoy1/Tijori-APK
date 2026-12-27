@@ -593,6 +593,7 @@ object FirestoreRestClient {
 
 
     data class RemoteAiKeyVault(
+        val apiKeys: List<ApiKeyEntry> = emptyList(),
         val googleKeys: List<String> = emptyList(),
         val openRouterKey: String = "",
         val kitchenGeminiKeys: List<String> = emptyList(),
@@ -601,9 +602,25 @@ object FirestoreRestClient {
     )
 
     fun saveAiKeyVault(vault: RemoteAiKeyVault) {
+        val entriesArr = JsonArray().apply {
+            vault.apiKeys.forEach { entry ->
+                add(JsonObject().apply {
+                    add("mapValue", JsonObject().apply {
+                        add("fields", JsonObject().apply {
+                            add("id", fsStr(entry.id))
+                            add("label", fsStr(entry.label))
+                            add("provider", fsStr(entry.provider.name))
+                            add("apiKey", fsStr(entry.apiKey))
+                            add("enabled", fsBool(entry.enabled))
+                        })
+                    })
+                })
+            }
+        }
         val gArr = JsonArray().apply { vault.googleKeys.forEach { add(fsStr(it)) } }
         val kArr = JsonArray().apply { vault.kitchenGeminiKeys.forEach { add(fsStr(it)) } }
         val fields = JsonObject().apply {
+            add("apiKeys", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", entriesArr) }) })
             add("googleKeys", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", gArr) }) })
             add("openRouterKey", fsStr(vault.openRouterKey))
             add("kitchenGeminiKeys", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", kArr) }) })
@@ -632,11 +649,29 @@ object FirestoreRestClient {
             val kKeys = readArray(f, "kitchenGeminiKeys").mapNotNull { el ->
                 try { el.asJsonObject.get("stringValue")?.asString?.trim()?.takeIf { it.isNotBlank() } } catch (ignored: Exception) { null }
             }
+            val orKey = readStr(f, "openRouterKey", "")
+            val kOrKey = readStr(f, "kitchenOpenRouterKey", "")
+            val parsedEntries = readArray(f, "apiKeys").mapNotNull { el ->
+                val mf = el.asJsonObject.getAsJsonObject("mapValue")?.getAsJsonObject("fields") ?: return@mapNotNull null
+                val rawKey = readStr(mf, "apiKey", "").trim()
+                if (rawKey.isBlank()) return@mapNotNull null
+                ApiKeyEntry(
+                    id = readStr(mf, "id", "").ifBlank { "key_${rawKey.hashCode()}" },
+                    label = readStr(mf, "label", "").ifBlank { "API Key" },
+                    provider = ApiProvider.fromRaw(readStr(mf, "provider", "GEMINI")),
+                    apiKey = rawKey,
+                    enabled = readBool(mf, "enabled", true)
+                )
+            }
+            val finalEntries = parsedEntries.ifEmpty {
+                AiModelRouter.migrateLegacyKeysToEntries(gKeys, orKey, kKeys, kOrKey)
+            }
             return RemoteAiKeyVault(
+                apiKeys = finalEntries,
                 googleKeys = gKeys,
-                openRouterKey = readStr(f, "openRouterKey", ""),
+                openRouterKey = orKey,
                 kitchenGeminiKeys = kKeys,
-                kitchenOpenRouterKey = readStr(f, "kitchenOpenRouterKey", ""),
+                kitchenOpenRouterKey = kOrKey,
                 updatedAt = readStr(f, "updatedAt", "")
             )
         }

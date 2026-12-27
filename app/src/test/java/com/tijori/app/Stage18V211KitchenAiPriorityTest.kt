@@ -53,9 +53,13 @@ class Stage18V211KitchenAiPriorityTest {
         assertEquals("gemini-helium", plan2[1].model)
         assertEquals("fGem2", plan2[1].apiKey)
 
-        // Vision chain also leads with strongest multimodal models (not flash-lite)
+        // Multimodal vision/audio chain strictly uses Gemini models (helium -> hydrogen -> neon), never text-only OpenRouter/xAI
         assertEquals("gemini-helium", AiModelRouter.KITCHEN_VISION_CHAIN.first().second)
-        assertTrue(AiModelRouter.KITCHEN_VISION_CHAIN.any { it.second == "qwen/qwen2.5-vl-72b-instruct:free" })
+        assertEquals(
+            listOf("gemini-helium", "gemini-4-hydrogen", "gemini-4-neon"),
+            AiModelRouter.KITCHEN_VISION_CHAIN.map { it.second }
+        )
+        assertTrue(AiModelRouter.KITCHEN_VISION_CHAIN.all { it.first == "gemini" })
         // Routine Finance fast entry stays lightweight
         assertEquals("gemini-3.5-flash-lite", AiModelRouter.FAST_ENTRY_CHAIN.first().second)
     }

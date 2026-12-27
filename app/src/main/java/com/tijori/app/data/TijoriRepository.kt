@@ -94,21 +94,106 @@ class TijoriRepository(private val appContext: Context) {
     private val _watermarks = MutableStateFlow<Map<String, AccountWatermark>>(emptyMap())
     val watermarks: StateFlow<Map<String, AccountWatermark>> = _watermarks.asStateFlow()
 
+    private val _apiKeys = MutableStateFlow<List<ApiKeyEntry>>(emptyList())
+    val apiKeys: StateFlow<List<ApiKeyEntry>> = _apiKeys.asStateFlow()
+
     init {
         loadAndApplyApiKeys()
         reloadFromLocal()
     }
 
-    fun loadAndApplyApiKeys() {
-        val rawGemini = db.getKv("user_gemini_keys").orEmpty()
-        val keys = rawGemini.lines().map { it.trim() }.filter { it.isNotBlank() }
+    fun getApiKeysLocal(): List<ApiKeyEntry> {
+        val raw = db.getKv("ai_api_keys_v2")
+        if (!raw.isNullOrBlank()) {
+            try {
+                val arr = com.google.gson.JsonParser.parseString(raw).asJsonArray
+                val list = arr.mapNotNull { el ->
+                    if (!el.isJsonObject) return@mapNotNull null
+                    val o = el.asJsonObject
+                    val apiKey = o.get("apiKey")?.asString?.trim().orEmpty()
+                    if (apiKey.isBlank()) return@mapNotNull null
+                    ApiKeyEntry(
+                        id = o.get("id")?.asString?.takeIf { it.isNotBlank() } ?: "key_${apiKey.hashCode()}",
+                        label = o.get("label")?.asString?.takeIf { it.isNotBlank() } ?: "API Key",
+                        provider = ApiProvider.fromRaw(o.get("provider")?.asString),
+                        apiKey = apiKey,
+                        enabled = try { o.get("enabled")?.asBoolean != false } catch (ignored: Exception) { true }
+                    )
+                }
+                if (list.isNotEmpty()) return list
+            } catch (ignored: Exception) {}
+        }
+        // Seamless one-time migration from legacy fixed key slots
+        val rawGemini = db.getKv("user_gemini_keys").orEmpty().lines().map { it.trim() }.filter { it.isNotBlank() }
         val orKey = db.getKv("user_openrouter_key").orEmpty()
-        AiClient.configureKeys(keys, orKey)
-
-        val kGemini = db.getKv("kitchen_gemini_keys").orEmpty()
-        val kKeys = kGemini.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val kGemini = db.getKv("kitchen_gemini_keys").orEmpty().lines().map { it.trim() }.filter { it.isNotBlank() }
         val kOr = db.getKv("kitchen_openrouter_key").orEmpty()
-        AiClient.configureKitchenKeys(kKeys, kOr)
+        val migrated = AiModelRouter.migrateLegacyKeysToEntries(rawGemini, orKey, kGemini, kOr)
+        if (migrated.isNotEmpty()) {
+            db.putKv("ai_api_keys_v2", gson.toJson(migrated))
+        }
+        return migrated
+    }
+
+    fun loadAndApplyApiKeys() {
+        val list = getApiKeysLocal()
+        _apiKeys.value = list
+        AiClient.configureApiKeys(list)
+    }
+
+    fun saveApiKeysToFirebase(entries: List<ApiKeyEntry>) {
+        val clean = entries
+            .map { e ->
+                e.copy(
+                    id = e.id.ifBlank { "key_${System.currentTimeMillis()}_${e.apiKey.hashCode()}" },
+                    label = e.label.trim().ifBlank { "${e.provider.displayName} Key" },
+                    apiKey = e.apiKey.trim()
+                )
+            }
+            .filter { it.apiKey.isNotBlank() }
+        val nowIso = Instant.now().toString()
+        db.putKv("ai_api_keys_v2", gson.toJson(clean))
+        // Keep legacy kv mirrors synced for compatibility
+        val gemKeys = AiModelRouter.poolEnabledKeysByProvider(clean, ApiProvider.GEMINI)
+        val orKey = AiModelRouter.poolEnabledKeysByProvider(clean, ApiProvider.OPENROUTER).firstOrNull().orEmpty()
+        db.putKv("user_gemini_keys", gemKeys.joinToString("\n"))
+        db.putKv("user_openrouter_key", orKey)
+        db.putKv("kitchen_gemini_keys", gemKeys.joinToString("\n"))
+        db.putKv("kitchen_openrouter_key", orKey)
+        db.putKv("ai_keys_updated_at", nowIso)
+        _apiKeys.value = clean
+        AiClient.configureApiKeys(clean)
+
+        val vault = FirestoreRestClient.RemoteAiKeyVault(
+            apiKeys = clean,
+            googleKeys = gemKeys,
+            openRouterKey = orKey,
+            kitchenGeminiKeys = gemKeys,
+            kitchenOpenRouterKey = orKey,
+            updatedAt = nowIso
+        )
+        db.enqueueSyncOp("SAVE_AI_KEYS", "ai_keys", gson.toJson(vault))
+        reloadFromLocal()
+        scheduleBackgroundSync()
+    }
+
+    fun addOrUpdateApiKey(entry: ApiKeyEntry) {
+        val cur = getApiKeysLocal().toMutableList()
+        val id = entry.id.ifBlank { "key_${System.currentTimeMillis()}" }
+        val normalized = entry.copy(id = id, apiKey = entry.apiKey.trim(), label = entry.label.trim().ifBlank { "${entry.provider.displayName} Key" })
+        val idx = cur.indexOfFirst { it.id == id }
+        if (idx >= 0) cur[idx] = normalized else cur.add(normalized)
+        saveApiKeysToFirebase(cur)
+    }
+
+    fun deleteApiKey(id: String) {
+        val next = getApiKeysLocal().filterNot { it.id == id }
+        saveApiKeysToFirebase(next)
+    }
+
+    fun toggleApiKeyEnabled(id: String) {
+        val next = getApiKeysLocal().map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
+        saveApiKeysToFirebase(next)
     }
 
     fun getUserGeminiKeysRaw(): String = db.getKv("user_gemini_keys").orEmpty()
@@ -118,15 +203,23 @@ class TijoriRepository(private val appContext: Context) {
     fun getLastKitchenDiagnostic(): String = db.getKv("last_kitchen_diag").orEmpty().ifBlank { AiClient.lastKitchenDiagnostic }
 
     fun saveApiKeys(geminiMultiline: String, openRouterKey: String) {
-        db.putKv("user_gemini_keys", geminiMultiline.trim())
-        db.putKv("user_openrouter_key", openRouterKey.trim())
-        loadAndApplyApiKeys()
+        val migrated = AiModelRouter.migrateLegacyKeysToEntries(
+            geminiMultiline.lines().map { it.trim() }.filter { it.isNotBlank() },
+            openRouterKey.trim()
+        )
+        saveApiKeysToFirebase(migrated)
     }
 
     fun saveKitchenApiKeys(geminiMultiline: String, openRouterKey: String) {
-        db.putKv("kitchen_gemini_keys", geminiMultiline.trim())
-        db.putKv("kitchen_openrouter_key", openRouterKey.trim())
-        loadAndApplyApiKeys()
+        val extra = AiModelRouter.migrateLegacyKeysToEntries(
+            googleKeys = geminiMultiline.lines().map { it.trim() }.filter { it.isNotBlank() },
+            openRouterKey = openRouterKey.trim()
+        )
+        val merged = getApiKeysLocal().toMutableList()
+        for (e in extra) {
+            if (merged.none { it.provider == e.provider && it.apiKey == e.apiKey }) merged.add(e)
+        }
+        saveApiKeysToFirebase(merged)
     }
 
     fun getNoSpendDates(): Set<String> {
@@ -660,8 +753,19 @@ class TijoriRepository(private val appContext: Context) {
                 val remoteVault = FirestoreRestClient.fetchAiKeyVault()
                 if (remoteVault != null) {
                     val localUpdated = db.getKv("ai_keys_updated_at").orEmpty()
-                    val localEmpty = getUserGeminiKeysRaw().isBlank()
+                    val localEmpty = getApiKeysLocal().isEmpty()
                     if (localEmpty || remoteVault.updatedAt > localUpdated) {
+                        val mergedList = remoteVault.apiKeys.ifEmpty {
+                            AiModelRouter.migrateLegacyKeysToEntries(
+                                remoteVault.googleKeys,
+                                remoteVault.openRouterKey,
+                                remoteVault.kitchenGeminiKeys,
+                                remoteVault.kitchenOpenRouterKey
+                            )
+                        }
+                        if (mergedList.isNotEmpty()) {
+                            db.putKv("ai_api_keys_v2", gson.toJson(mergedList))
+                        }
                         if (remoteVault.googleKeys.isNotEmpty()) {
                             db.putKv("user_gemini_keys", remoteVault.googleKeys.joinToString("\n"))
                         }
@@ -927,24 +1031,36 @@ class TijoriRepository(private val appContext: Context) {
         }
     }
 
-    fun addShopItem(name: String, category: String = "Produce", quantityHint: String = "1 pack", reason: String = "Manual", targetZoneId: String = "") {
+    fun addShopItem(
+        name: String,
+        category: String = "Produce",
+        quantityHint: String = "1 pack",
+        reason: String = "Manual",
+        targetZoneId: String = "",
+        estPriceRs: Double = 0.0
+    ) {
         val clean = name.trim()
         if (clean.isBlank()) return
         updateKitchenState { k ->
             if (k.shopItems.any { it.name.equals(clean, ignoreCase = true) && !it.checked }) k
-            else k.copy(
-                shopItems = listOf(
-                    ShopItem(
-                        id = "shop_${System.currentTimeMillis()}_${clean.hashCode()}",
-                        name = clean,
-                        category = category,
-                        quantityHint = quantityHint,
-                        reason = reason,
-                        checked = false,
-                        targetZoneId = targetZoneId
-                    )
-                ) + k.shopItems
-            )
+            else {
+                val est = if (estPriceRs > 0.0) estPriceRs
+                else FoodEconomyEngine.matchPriceStat(clean, k.priceHistory)?.lastPriceRs ?: KitchenEngine.defaultEstPriceRs(clean)
+                k.copy(
+                    shopItems = listOf(
+                        ShopItem(
+                            id = "shop_${System.currentTimeMillis()}_${clean.hashCode()}",
+                            name = clean,
+                            category = category,
+                            quantityHint = quantityHint,
+                            estPriceRs = est,
+                            reason = reason,
+                            checked = false,
+                            targetZoneId = targetZoneId
+                        )
+                    ) + k.shopItems
+                )
+            }
         }
     }
 
@@ -953,50 +1069,49 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     /**
-     * Marks all checked shopping items as restocked into Pantry (filling matching items or empty dabbas).
+     * Done Shopping: moves ticked Buy List items into Pantry using sensible default zones
+     * (including FREEZER), real quantity units, and safe freshness durations, then clears them.
      */
     fun restockCheckedShopItems(): Int {
         val cur = loadKitchenBlobLocal()
         val bought = cur.shopItems.filter { it.checked }
         if (bought.isEmpty()) return 0
-        val defaultZone = cur.zones.firstOrNull()?.id ?: "z_fridge"
         val itemsMut = cur.items.toMutableList()
-        val emptyMut = cur.emptyDabbas.toMutableList()
         val today = todayIso()
 
-        for (s in bought) {
-            val idx = itemsMut.indexOfFirst { it.name.equals(s.name, ignoreCase = true) }
+        for ((iIdx, s) in bought.withIndex()) {
+            val key = KitchenEngine.normalizeBaseItemKey(s.name)
+            val idx = itemsMut.indexOfFirst {
+                it.name.equals(s.name, ignoreCase = true) || (key.length >= 3 && KitchenEngine.normalizeBaseItemKey(it.name) == key)
+            }
+            val zoneForNew = s.targetZoneId.ifBlank { KitchenEngine.pickDefaultZoneId(s.name, s.category, cur.zones) }
+            val zKind = cur.zones.firstOrNull { it.id == zoneForNew }?.kind ?: "FRIDGE"
+            val (qty, unit) = KitchenEngine.parseReceiptQuantityAndUnit("${s.name} ${s.quantityHint}", s.category, zKind)
+            val fresh = KitchenEngine.safeFreshnessDays(s.name, s.category, zKind)
             if (idx >= 0) {
                 val ex = itemsMut[idx]
+                val exKind = cur.zones.firstOrNull { it.id == ex.zoneId }?.kind ?: zKind
                 itemsMut[idx] = ex.copy(
                     fillLevel = "FULL",
-                    estimatedPortions = max(4, ex.estimatedPortions),
-                    addedDate = today
+                    estimatedPortions = max(qty, ex.estimatedPortions),
+                    portionUnit = ex.portionUnit.ifBlank { unit },
+                    addedDate = today,
+                    freshDays = KitchenEngine.safeFreshnessDays(ex.name, ex.category, exKind)
                 )
             } else {
-                // Consume an empty dabba if dry item & one is free
-                val freeIdx = if (s.category == "Dry Dabba" || s.category == "Spice") emptyMut.indexOfFirst { true } else -1
-                val zoneForNew = if (freeIdx >= 0) {
-                    val d = emptyMut.removeAt(freeIdx)
-                    d.zoneId
-                } else {
-                    s.targetZoneId.ifBlank {
-                        if (s.category == "Produce" || s.category == "Meat & Eggs" || s.category == "Dairy & Other") "z_fridge" else defaultZone
-                    }
-                }
                 itemsMut.add(
                     0,
                     PantryItem(
-                        id = "pi_${System.currentTimeMillis()}_${s.name.hashCode()}",
+                        id = "pi_${System.currentTimeMillis()}_${iIdx}_${s.name.hashCode()}",
                         zoneId = zoneForNew,
                         name = s.name,
                         category = s.category,
                         fillLevel = "FULL",
-                        estimatedPortions = 4,
-                        portionUnit = "servings",
-                        isPerishable = s.category in listOf("Produce", "Meat & Eggs", "Dairy & Other"),
+                        estimatedPortions = qty,
+                        portionUnit = unit,
+                        isPerishable = s.category in listOf("Produce", "Meat & Eggs", "Dairy & Other") || zKind == "FREEZER",
                         addedDate = today,
-                        freshDays = if (s.category == "Meat & Eggs") 3 else 5
+                        freshDays = fresh
                     )
                 )
             }
@@ -1004,7 +1119,6 @@ class TijoriRepository(private val appContext: Context) {
         updateKitchenState { k ->
             k.copy(
                 items = itemsMut,
-                emptyDabbas = emptyMut,
                 shopItems = k.shopItems.filterNot { it.checked }
             )
         }
@@ -1022,8 +1136,8 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     /**
-     * Finance -> Kitchen bridge (v2.5): restocks grocery line items, infers Kitchen categories,
-     * clears matching Smart Shop entries, and records learned prices in priceHistory.
+     * Finance -> Kitchen bridge: restocks grocery line items with real parsed qty/units,
+     * safe FREEZER/FRIDGE freshness days, clears matched Buy List rows, and records learned prices.
      */
     fun restockFromGroceryItems(
         items: List<Pair<String, Double>>,
@@ -1040,11 +1154,15 @@ class TijoriRepository(private val appContext: Context) {
         updateKitchenState { k ->
             val itemsMut = k.items.toMutableList()
             val shopMut = k.shopItems.toMutableList()
-            val fallbackZone = k.zones.firstOrNull()?.id ?: "z_fridge"
             for ((idxCounter, pair) in clean.withIndex()) {
                 val (nm, px) = pair
                 val guessedCat = FoodEconomyEngine.guessKitchenCategory(nm)
                 val targetKey = FoodEconomyEngine.normalizeItemKey(nm)
+                val zoneForNew = KitchenEngine.pickDefaultZoneId(nm, guessedCat, k.zones)
+                val zKind = k.zones.firstOrNull { it.id == zoneForNew }?.kind ?: "DRY"
+                val (parsedQty, parsedUnit) = KitchenEngine.parseReceiptQuantityAndUnit(nm, guessedCat, zKind)
+                val freshDays = KitchenEngine.safeFreshnessDays(nm, guessedCat, zKind)
+
                 val idx = itemsMut.indexOfFirst {
                     it.name.equals(nm, ignoreCase = true) ||
                         nm.contains(it.name, ignoreCase = true) ||
@@ -1052,13 +1170,15 @@ class TijoriRepository(private val appContext: Context) {
                 }
                 if (idx >= 0) {
                     val ex = itemsMut[idx]
-                    itemsMut[idx] = ex.copy(fillLevel = "FULL", estimatedPortions = max(4, ex.estimatedPortions), addedDate = date)
+                    val exKind = k.zones.firstOrNull { it.id == ex.zoneId }?.kind ?: zKind
+                    itemsMut[idx] = ex.copy(
+                        fillLevel = "FULL",
+                        estimatedPortions = max(parsedQty, ex.estimatedPortions),
+                        portionUnit = if (ex.portionUnit.isBlank() || ex.portionUnit == "servings") parsedUnit else ex.portionUnit,
+                        addedDate = date,
+                        freshDays = KitchenEngine.safeFreshnessDays(ex.name, ex.category, exKind)
+                    )
                 } else {
-                    val zoneForNew = if (guessedCat == "Produce" || guessedCat == "Meat & Eggs" || guessedCat == "Dairy & Other") {
-                        k.zones.find { it.kind == "FRIDGE" }?.id ?: fallbackZone
-                    } else {
-                        k.zones.find { it.kind == "DRY" || it.kind == "SPICE" }?.id ?: fallbackZone
-                    }
                     itemsMut.add(
                         0,
                         PantryItem(
@@ -1067,10 +1187,11 @@ class TijoriRepository(private val appContext: Context) {
                             name = nm,
                             category = guessedCat,
                             fillLevel = "FULL",
-                            estimatedPortions = 4,
-                            isPerishable = guessedCat in listOf("Produce", "Meat & Eggs", "Dairy & Other"),
+                            estimatedPortions = parsedQty,
+                            portionUnit = parsedUnit,
+                            isPerishable = guessedCat in listOf("Produce", "Meat & Eggs", "Dairy & Other") || zKind == "FREEZER",
                             addedDate = date,
-                            freshDays = if (guessedCat == "Meat & Eggs") 3 else if (guessedCat == "Produce") 5 else 30
+                            freshDays = freshDays
                         )
                     )
                 }
@@ -1463,6 +1584,146 @@ class TijoriRepository(private val appContext: Context) {
         audioMimeType: String = "audio/mp4"
     ): String = withContext(Dispatchers.IO) {
         KitchenAiClient.askChefVoiceQuestion(meal, question, audioB64, audioMimeType)
+    }
+
+    /**
+     * Logs a meal (Tonight card / Saved dish / Cook Mode) AND automatically deducts matching Active ingredients.
+     * Returns the list of deducted pantry item names.
+     */
+    fun logTonightMealAndDeduct(meal: MealSlotPlan, ateOutside: Boolean = false): List<String> {
+        snapshotKitchenForUndo()
+        val deductedNames = mutableListOf<String>()
+        val nowMs = System.currentTimeMillis()
+        updateKitchenState { k ->
+            val props = if (ateOutside) emptyList() else {
+                KitchenEngine.computeAutoDeductions(k, meal.title, meal.usesPantryNames, meal.ingredients)
+            }
+            val (afterDeduct, applied) = KitchenEngine.applyDeductionsToBlob(k, props, nowMs)
+            deductedNames.addAll(applied)
+            val log = MealLog(
+                id = "meal_$nowMs",
+                date = todayIso(),
+                slot = KitchenEngine.normalizeSlot(meal.slot),
+                title = meal.title.ifBlank { "Home Meal" },
+                kcal = meal.kcal,
+                proteinG = meal.proteinG,
+                ateOutside = ateOutside,
+                feedback = if (applied.isNotEmpty()) "Auto-deducted: ${applied.joinToString(", ")}" else "Logged",
+                deductedItems = applied
+            )
+            afterDeduct.copy(mealLogs = listOf(log) + afterDeduct.mealLogs.take(120))
+        }
+        return deductedNames
+    }
+
+    /**
+     * Offline [Cooked] handler for the Tonight home-screen widget.
+     */
+    fun logTonightWidgetCookedOffline(): Pair<String, List<String>> {
+        val cur = loadKitchenBlobLocal()
+        val tw = KitchenEngine.mapTonightWidgetState(cur, todayIso())
+        val meal = MealSlotPlan(
+            slot = tw.slot,
+            title = tw.dishTitle,
+            cookMinutes = tw.cookMinutes,
+            gearBadge = tw.gearBadges,
+            kcal = tw.kcal,
+            proteinG = tw.proteinG,
+            ingredients = tw.ingredients,
+            usesPantryNames = tw.usesPantryNames
+        )
+        val deducted = logTonightMealAndDeduct(meal, ateOutside = false)
+        return tw.dishTitle to deducted
+    }
+
+    /**
+     * Offline [Another] rotation handler for the Tonight home-screen widget (zero API calls).
+     */
+    fun bumpWidgetDishIndex() {
+        updateKitchenState { k ->
+            val next = k.widgetDishIndex + 1
+            k.copy(widgetDishIndex = next)
+        }
+    }
+
+    /**
+     * Splits bulk chicken/meat into N solo Freezer packs (~200g/pack) in the real FREEZER zone (60-day freshness).
+     */
+    fun splitIntoFreezerPacks(itemId: String, packCount: Int, gramsPerPack: Int = 200) {
+        val count = packCount.coerceIn(1, 20)
+        val grams = gramsPerPack.coerceIn(80, 1000)
+        snapshotKitchenForUndo()
+        updateKitchenState { k ->
+            var nextZones = k.zones
+            var freezerZone = nextZones.firstOrNull { it.kind == "FREEZER" }
+            if (freezerZone == null) {
+                freezerZone = KitchenZone(id = "z_freezer", name = "Freezer", kind = "FREEZER")
+                nextZones = listOf(freezerZone) + nextZones
+            }
+            val nextItems = k.items.map { item ->
+                if (item.id == itemId) {
+                    val freshDays = KitchenEngine.safeFreshnessDays(item.name, item.category, "FREEZER")
+                    item.copy(
+                        zoneId = freezerZone.id,
+                        fillLevel = "FULL",
+                        estimatedPortions = count,
+                        portionUnit = "packs",
+                        isPerishable = true,
+                        addedDate = todayIso(),
+                        freshDays = freshDays,
+                        note = "$count packs × ~${grams}g each (thaw 1 at 9 PM)"
+                    )
+                } else item
+            }
+            k.copy(zones = nextZones, items = nextItems)
+        }
+    }
+
+    fun saveOrUpdateDish(dish: SavedDish) {
+        updateKitchenState { k ->
+            val id = dish.id.ifBlank { "sd_${System.currentTimeMillis()}" }
+            val clean = dish.copy(
+                id = id,
+                rating = dish.rating.coerceIn(1, 5),
+                gearBadge = KitchenEngine.sanitizeGearBadge(dish.gearBadge)
+            )
+            val idx = k.savedDishes.indexOfFirst { it.id == id }
+            val next = if (idx >= 0) k.savedDishes.toMutableList().apply { this[idx] = clean } else listOf(clean) + k.savedDishes
+            k.copy(savedDishes = next)
+        }
+    }
+
+    fun rateSavedDish(dishId: String, stars: Int) {
+        updateKitchenState { k ->
+            k.copy(savedDishes = k.savedDishes.map { if (it.id == dishId) it.copy(rating = stars.coerceIn(1, 5)) else it })
+        }
+    }
+
+    fun deleteSavedDish(dishId: String) {
+        updateKitchenState { k -> k.copy(savedDishes = k.savedDishes.filterNot { it.id == dishId }) }
+    }
+
+    suspend fun refreshTonightOptionsNow(reason: String): Result<List<MealSlotPlan>> = withContext(Dispatchers.IO) {
+        try {
+            val cur = loadKitchenBlobLocal()
+            val fresh = KitchenAiClient.generateTonightOptions(cur, reason)
+            snapshotKitchenForUndo()
+            updateKitchenState { k ->
+                k.copy(tonightOptions = fresh.take(3), tonightOptionsDate = todayIso(), widgetDishIndex = 0)
+            }
+            Result.success(fresh.take(3))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun planWeeklyShopNow(monthFoodSpendRs: Double): Result<Pair<String, List<ShopItem>>> = withContext(Dispatchers.IO) {
+        try {
+            val cur = loadKitchenBlobLocal()
+            Result.success(KitchenAiClient.planWeeklyShoppingRun(cur, monthFoodSpendRs))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     suspend fun scanPantryPhotoNow(imagePath: String, zoneName: String): Result<List<ScannedPantryItem>> = withContext(Dispatchers.IO) {
@@ -2314,39 +2575,17 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     fun saveFourKeyVaultToFirebase(slots: List<String>, openRouterKey: String) {
-        val cleanGoogle = slots.map { it.trim() }.filter { it.isNotBlank() }.distinct()
-        val cleanOr = openRouterKey.trim()
-        val nowIso = Instant.now().toString()
-        db.putKv("user_gemini_keys", cleanGoogle.joinToString("\n"))
-        db.putKv("user_openrouter_key", cleanOr)
-        db.putKv("ai_keys_updated_at", nowIso)
-        loadAndApplyApiKeys()
-
-        val vault = FirestoreRestClient.RemoteAiKeyVault(
-            googleKeys = cleanGoogle,
-            openRouterKey = cleanOr,
+        val migrated = AiModelRouter.migrateLegacyKeysToEntries(
+            googleKeys = slots,
+            openRouterKey = openRouterKey,
             kitchenGeminiKeys = getKitchenGeminiKeysRaw().lines().map { it.trim() }.filter { it.isNotBlank() },
-            kitchenOpenRouterKey = getKitchenOpenRouterKey(),
-            updatedAt = nowIso
+            kitchenOpenRouterKey = getKitchenOpenRouterKey()
         )
-        db.enqueueSyncOp("SAVE_AI_KEYS", "ai_keys", gson.toJson(vault))
-        reloadFromLocal()
-        scheduleBackgroundSync()
+        saveApiKeysToFirebase(migrated)
     }
 
     fun saveKitchenKeysWithFirebase(geminiMultiline: String, openRouterKey: String) {
         saveKitchenApiKeys(geminiMultiline, openRouterKey)
-        val nowIso = Instant.now().toString()
-        db.putKv("ai_keys_updated_at", nowIso)
-        val vault = FirestoreRestClient.RemoteAiKeyVault(
-            googleKeys = getGoogleKeySlots().filter { it.isNotBlank() },
-            openRouterKey = getUserOpenRouterKey(),
-            kitchenGeminiKeys = geminiMultiline.lines().map { it.trim() }.filter { it.isNotBlank() },
-            kitchenOpenRouterKey = openRouterKey.trim(),
-            updatedAt = nowIso
-        )
-        db.enqueueSyncOp("SAVE_AI_KEYS", "ai_keys", gson.toJson(vault))
-        scheduleBackgroundSync()
     }
 
     private fun saveCaReportLocal(periodType: String, doc: CaReportDoc) {

@@ -174,14 +174,17 @@ object KitchenInventoryCodec {
                 val name = str(o, "name")
                 if (name.isBlank()) return@forEachIndexed
                 val zId = resolveOrCreateZone(str(o, "zoneId"), str(o, "zone"), required = true)
+                val zKind = zoneLookupPool.firstOrNull { it.id == zId }?.kind ?: "DRY"
                 val id = str(o, "id").ifBlank { "pi_${slug(name)}_${idx + 1}" }
                 val category = normalizeCategory(str(o, "category"))
                 val fillLevel = normalizeFillLevel(str(o, "fillLevel").ifBlank { str(o, "fill") })
-                val portions = intVal(o, "estimatedPortions", 4).coerceAtLeast(0)
-                val portionUnit = str(o, "portionUnit").ifBlank { "servings" }
-                val isPerishable = boolVal(o, "isPerishable", category in setOf("Produce", "Meat & Eggs", "Dairy & Other"))
+                val (defQty, defUnit) = KitchenEngine.defaultQtyForItem(name, category, zKind)
+                val portions = optInt(o, "estimatedPortions")?.coerceAtLeast(0) ?: defQty
+                val portionUnit = str(o, "portionUnit").ifBlank { defUnit }
+                val isPerishable = boolVal(o, "isPerishable", category in setOf("Produce", "Meat & Eggs", "Dairy & Other") || zKind == "FREEZER")
                 val addedDate = str(o, "addedDate").takeIf { it.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) } ?: today
-                val freshDays = intVal(o, "freshDays", if (isPerishable) 5 else 90).coerceAtLeast(1)
+                val defFresh = KitchenEngine.safeFreshnessDays(name, category, zKind)
+                val freshDays = optInt(o, "freshDays")?.coerceAtLeast(1) ?: defFresh
                 val dabbaSize = normalizeDabbaSize(str(o, "dabbaSize"))
                 val photoPath = str(o, "photoPath")
                 val note = str(o, "note")
@@ -633,14 +636,15 @@ object KitchenInventoryCodec {
 
     fun normalizeZoneKind(rawKind: String, zoneName: String): String {
         val k = rawKind.trim().uppercase(Locale.US)
-        if (k in setOf("FRIDGE", "DRY", "SPICE", "COUNTER")) return k
+        if (k in KitchenDefaults.ZONE_KINDS) return k
         return inferZoneKind(zoneName)
     }
 
     fun inferZoneKind(zoneName: String): String {
         val l = zoneName.lowercase(Locale.US)
         return when {
-            l.contains("fridge") || l.contains("freezer") || l.contains("chill") -> "FRIDGE"
+            l.contains("freezer") || l.contains("deep freeze") || l.contains("ice box") || l.contains("frozen") -> "FREEZER"
+            l.contains("fridge") || l.contains("chill") -> "FRIDGE"
             l.contains("spice") || l.contains("masala") -> "SPICE"
             l.contains("counter") || l.contains("slab") || l.contains("table") -> "COUNTER"
             else -> "DRY"

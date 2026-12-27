@@ -82,37 +82,24 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- 1x1 Borderless Quick Money Icon Widget -->
+        <!-- 4x1 Action-First Quick Bar Widget (Expense | Meal | Voice) -->
         <receiver
-            android:name=".widget.FloatingAddWidget"
+            android:name=".widget.QuickBarWidget"
             android:exported="true"
-            android:label="@string/widget_floating_add_name">
+            android:label="@string/widget_quick_bar_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
-                android:resource="@xml/widget_floating_add_info" />
+                android:resource="@xml/widget_quick_bar_info" />
         </receiver>
 
-        <!-- 1x1 Borderless Quick Meal Icon Widget -->
-        <receiver
-            android:name=".widget.FloatingMealWidget"
-            android:exported="true"
-            android:label="@string/widget_floating_meal_name">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_floating_meal_info" />
-        </receiver>
-
-        <!-- 4x2 Scrollable Smoked-Glass Finance Widget -->
+        <!-- 4x2 Money Widget (Yours after dues + Rent & Card + Privacy toggle) -->
         <receiver
             android:name=".widget.SmartRadarWidget"
             android:exported="true"
-            android:label="@string/widget_smart_radar_name">
+            android:label="@string/widget_money_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
@@ -121,20 +108,20 @@
                 android:resource="@xml/widget_smart_radar_info" />
         </receiver>
 
-        <!-- 4x2 Scrollable Smoked-Glass Chef Widget -->
+        <!-- 4x2 Tonight Widget (Dish + Use first + Cooked / Another / Ask) -->
         <receiver
-            android:name=".widget.ChefRecipeWidget"
+            android:name=".widget.TonightWidget"
             android:exported="true"
-            android:label="@string/widget_chef_recipe_name">
+            android:label="@string/widget_tonight_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
-                android:resource="@xml/widget_chef_recipe_info" />
+                android:resource="@xml/widget_tonight_info" />
         </receiver>
 
-        <!-- 4x2 Scrollable Smoked-Glass Shop Widget -->
+        <!-- 4x2 Buy List Widget (Tick items + Done Shopping) -->
         <receiver
             android:name=".widget.ShoppingListWidget"
             android:exported="true"

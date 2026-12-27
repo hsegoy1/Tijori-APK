@@ -370,7 +370,7 @@ fun KitchenCookModeScreen(
                     Button(
                         onClick = {
                             TijoriHaptics.confirm(view)
-                            vm.quickLogPlannedMeal(meal)
+                            vm.logTonightMeal(meal, ateOutside = false)
                             onClose()
                         },
                         shape = RoundedCornerShape(999.dp),
@@ -379,7 +379,7 @@ fun KitchenCookModeScreen(
                     ) {
                         Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("Done · Log Meal", fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text("Done · Log & Deduct", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                 }
             }

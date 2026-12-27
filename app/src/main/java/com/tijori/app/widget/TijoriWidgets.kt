@@ -23,31 +23,34 @@ import com.tijori.app.data.LocalDb
 import com.tijori.app.data.QueuedReceipt
 import com.tijori.app.data.RentLedger
 import com.tijori.app.data.todayIso
-import java.time.LocalTime
-import java.util.Locale
 
-class FloatingAddWidget : AppWidgetProvider() {
-    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        for (id in appWidgetIds) WidgetUpdater.updateFloatingAdd(context, appWidgetManager, id)
-    }
-}
-
-class FloatingMealWidget : AppWidgetProvider() {
-    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        for (id in appWidgetIds) WidgetUpdater.updateFloatingMeal(context, appWidgetManager, id)
-    }
-}
-
+/**
+ * 4 Consolidated Action-First Widgets:
+ *  1) SmartRadarWidget ("Money" 4x2) — Yours after dues, Rent + Card together, [+ Expense], [Hide/Show]
+ *  2) TonightWidget ("Tonight" 4x2) — Dish · prep min, Use first (expiring > prep), [Cooked], [Another], [Ask]
+ *  3) QuickBarWidget ("Quick Bar" 4x1) — [Expense] · [Meal] · [Voice]
+ *  4) ShoppingListWidget ("Buy List" 4x2) — Ticking items + [Done Shopping]
+ */
 class SmartRadarWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        for (id in appWidgetIds) WidgetUpdater.updateSmartRadar(context, appWidgetManager, id)
+        val db = LocalDb(context)
+        val entries = db.getAllEntries()
+        val rent = db.loadRentLedger() ?: RentLedger()
+        val hidden = db.getKv("privacy_hidden") == "1"
+        for (id in appWidgetIds) WidgetUpdater.updateMoney(context, appWidgetManager, id, entries, rent, hidden)
     }
 }
 
-class ChefRecipeWidget : AppWidgetProvider() {
+class TonightWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         val k = WidgetUpdater.loadKitchenFromDb(context)
-        for (id in appWidgetIds) WidgetUpdater.updateChefRecipe(context, appWidgetManager, id, k)
+        for (id in appWidgetIds) WidgetUpdater.updateTonight(context, appWidgetManager, id, k)
+    }
+}
+
+class QuickBarWidget : AppWidgetProvider() {
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        for (id in appWidgetIds) WidgetUpdater.updateQuickBar(context, appWidgetManager, id)
     }
 }
 
@@ -74,19 +77,26 @@ object WidgetUpdater {
         return KitchenStateBlob(zones = KitchenDefaults.defaultZones())
     }
 
-    /**
-     * Refreshes only Kitchen widgets (Kitchen Glance & Buy List) from SQLite without touching Finance widgets.
-     */
     fun refreshKitchenWidgets(context: Context) {
         val mgr = AppWidgetManager.getInstance(context)
         val kitchen = loadKitchenFromDb(context)
 
-        val chefIds = mgr.getAppWidgetIds(ComponentName(context, ChefRecipeWidget::class.java))
-        for (id in chefIds) updateChefRecipe(context, mgr, id, kitchen)
+        val tonightIds = mgr.getAppWidgetIds(ComponentName(context, TonightWidget::class.java))
+        for (id in tonightIds) updateTonight(context, mgr, id, kitchen)
 
         val shopIds = mgr.getAppWidgetIds(ComponentName(context, ShoppingListWidget::class.java))
         for (id in shopIds) updateShoppingList(context, mgr, id, kitchen)
         if (shopIds.isNotEmpty()) mgr.notifyAppWidgetViewDataChanged(shopIds, R.id.lv_shop_items)
+    }
+
+    fun refreshMoneyWidgets(context: Context) {
+        val mgr = AppWidgetManager.getInstance(context)
+        val db = LocalDb(context)
+        val entries = db.getAllEntries()
+        val rent = db.loadRentLedger() ?: RentLedger()
+        val hidden = db.getKv("privacy_hidden") == "1"
+        val ids = mgr.getAppWidgetIds(ComponentName(context, SmartRadarWidget::class.java))
+        for (id in ids) updateMoney(context, mgr, id, entries, rent, hidden)
     }
 
     fun updateAll(
@@ -99,145 +109,157 @@ object WidgetUpdater {
         kitchen: KitchenStateBlob
     ) {
         val mgr = AppWidgetManager.getInstance(context)
+        val hidden = LocalDb(context).getKv("privacy_hidden") == "1"
 
-        for (id in mgr.getAppWidgetIds(ComponentName(context, FloatingAddWidget::class.java))) {
-            updateFloatingAdd(context, mgr, id)
-        }
-        for (id in mgr.getAppWidgetIds(ComponentName(context, FloatingMealWidget::class.java))) {
-            updateFloatingMeal(context, mgr, id)
-        }
+        val moneyIds = mgr.getAppWidgetIds(ComponentName(context, SmartRadarWidget::class.java))
+        for (id in moneyIds) updateMoney(context, mgr, id, entries, rentLedger, hidden)
 
-        val radarIds = mgr.getAppWidgetIds(ComponentName(context, SmartRadarWidget::class.java))
-        for (id in radarIds) updateSmartRadar(context, mgr, id)
-        if (radarIds.isNotEmpty()) mgr.notifyAppWidgetViewDataChanged(radarIds, R.id.lv_radar_panels)
+        val quickIds = mgr.getAppWidgetIds(ComponentName(context, QuickBarWidget::class.java))
+        for (id in quickIds) updateQuickBar(context, mgr, id)
 
-        val chefIds = mgr.getAppWidgetIds(ComponentName(context, ChefRecipeWidget::class.java))
-        for (id in chefIds) updateChefRecipe(context, mgr, id, kitchen)
+        val tonightIds = mgr.getAppWidgetIds(ComponentName(context, TonightWidget::class.java))
+        for (id in tonightIds) updateTonight(context, mgr, id, kitchen)
 
         val shopIds = mgr.getAppWidgetIds(ComponentName(context, ShoppingListWidget::class.java))
         for (id in shopIds) updateShoppingList(context, mgr, id, kitchen)
         if (shopIds.isNotEmpty()) mgr.notifyAppWidgetViewDataChanged(shopIds, R.id.lv_shop_items)
     }
 
-    fun updateFloatingAdd(context: Context, mgr: AppWidgetManager, widgetId: Int) {
-        val views = RemoteViews(context.packageName, R.layout.widget_floating_add)
-        val i = Intent(context, QuickOverlayActivity::class.java).apply {
+    fun updateMoney(
+        context: Context,
+        mgr: AppWidgetManager,
+        widgetId: Int,
+        entries: List<Entry>,
+        rentLedger: RentLedger,
+        hidden: Boolean
+    ) {
+        val views = RemoteViews(context.packageName, R.layout.widget_smart_radar)
+        val state = KitchenEngine.mapMoneyWidgetState(entries, rentLedger, hidden)
+
+        views.setTextViewText(R.id.tv_money_free, state.yoursAfterDuesText)
+        views.setTextViewText(R.id.tv_money_rent, state.rentText)
+        views.setTextViewText(R.id.tv_money_card, state.cardText)
+        views.setViewVisibility(R.id.tv_money_privacy_tag, if (state.hidden) View.VISIBLE else View.GONE)
+        views.setTextViewText(R.id.btn_money_privacy, state.privacyButtonLabel)
+
+        val barBmp = if (state.hidden) {
+            WidgetChartBitmaps.renderTijoriShelf(0.0, 0.0, 0.0, widthPx = 560, heightPx = 18)
+        } else {
+            WidgetChartBitmaps.renderTijoriShelf(state.freeCash, state.unpaidRent, state.cardDue, widthPx = 560, heightPx = 18)
+        }
+        views.setImageViewBitmap(R.id.iv_money_bar, barBmp)
+
+        val expIntent = Intent(context, QuickOverlayActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(QuickOverlayActivity.EXTRA_MODE, QuickOverlayActivity.MODE_ENTRY)
         }
-        val pi = PendingIntent.getActivity(context, 4001, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        views.setOnClickPendingIntent(R.id.fab_widget_root, pi)
+        views.setOnClickPendingIntent(
+            R.id.btn_money_expense,
+            PendingIntent.getActivity(context, 4101 + widgetId, expIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        )
+
+        val toggleIntent = Intent(context, QuickHabitReceiver::class.java).apply {
+            action = QuickHabitReceiver.ACTION_TOGGLE_PRIVACY
+        }
+        views.setOnClickPendingIntent(
+            R.id.btn_money_privacy,
+            PendingIntent.getBroadcast(context, 4110 + widgetId, toggleIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        )
+
+        views.setOnClickPendingIntent(R.id.tv_money_free, mainAppIntent(context, 4120 + widgetId, MainActivity.ACTION_OPEN_INSIGHTS))
+        views.setOnClickPendingIntent(R.id.tv_money_kicker, mainAppIntent(context, 4121 + widgetId, MainActivity.ACTION_OPEN_INSIGHTS))
+        views.setOnClickPendingIntent(R.id.tv_money_rent, mainAppIntent(context, 4122 + widgetId, MainActivity.ACTION_OPEN_RENT))
+        views.setOnClickPendingIntent(R.id.tv_money_card, mainAppIntent(context, 4123 + widgetId, MainActivity.ACTION_OPEN_PAY_CC))
+
         mgr.updateAppWidget(widgetId, views)
     }
 
-    fun updateFloatingMeal(context: Context, mgr: AppWidgetManager, widgetId: Int) {
-        val views = RemoteViews(context.packageName, R.layout.widget_floating_meal)
-        val i = Intent(context, QuickMealOverlayActivity::class.java).apply {
+    fun updateTonight(context: Context, mgr: AppWidgetManager, widgetId: Int, kitchen: KitchenStateBlob) {
+        val views = RemoteViews(context.packageName, R.layout.widget_tonight)
+        val state = KitchenEngine.mapTonightWidgetState(kitchen, todayIso())
+
+        views.setTextViewText(R.id.tv_tonight_dish, state.headerLine)
+        views.setTextViewText(R.id.tv_tonight_gear, state.gearBadges.take(2).joinToString(" · "))
+        if (state.useFirstLine.isNotBlank()) {
+            views.setTextViewText(R.id.tv_tonight_use_first, state.useFirstLine)
+            views.setInt(
+                R.id.tv_tonight_use_first,
+                "setBackgroundResource",
+                if (state.useFirstUrgent) R.drawable.widget_chip_urgent else R.drawable.widget_chip_amber
+            )
+            views.setViewVisibility(R.id.tv_tonight_use_first, View.VISIBLE)
+        } else {
+            views.setViewVisibility(R.id.tv_tonight_use_first, View.GONE)
+        }
+
+        // Body tap opens Tonight tab
+        views.setOnClickPendingIntent(R.id.tonight_body, mainAppIntent(context, 4201 + widgetId, MainActivity.ACTION_OPEN_KITCHEN_TONIGHT))
+
+        // [Cooked] -> offline log + auto-deduct Active ingredients + Undo toast/notif
+        val cookedIntent = Intent(context, QuickHabitReceiver::class.java).apply {
+            action = QuickHabitReceiver.ACTION_TONIGHT_COOKED
+        }
+        views.setOnClickPendingIntent(
+            R.id.btn_tonight_cooked,
+            PendingIntent.getBroadcast(context, 4210 + widgetId, cookedIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        )
+
+        // [Another] -> offline rotation cycle (zero API wait!)
+        val anotherIntent = Intent(context, QuickHabitReceiver::class.java).apply {
+            action = QuickHabitReceiver.ACTION_TONIGHT_ANOTHER
+        }
+        views.setOnClickPendingIntent(
+            R.id.btn_tonight_another,
+            PendingIntent.getBroadcast(context, 4220 + widgetId, anotherIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        )
+
+        // [Ask] -> deep-link directly to Kitchen -> Chat tab
+        views.setOnClickPendingIntent(
+            R.id.btn_tonight_ask,
+            mainAppIntent(context, 4230 + widgetId, MainActivity.ACTION_OPEN_KITCHEN_CHAT)
+        )
+
+        mgr.updateAppWidget(widgetId, views)
+    }
+
+    fun updateQuickBar(context: Context, mgr: AppWidgetManager, widgetId: Int) {
+        val views = RemoteViews(context.packageName, R.layout.widget_quick_bar)
+
+        val expIntent = Intent(context, QuickOverlayActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(QuickOverlayActivity.EXTRA_MODE, QuickOverlayActivity.MODE_ENTRY)
+        }
+        views.setOnClickPendingIntent(
+            R.id.btn_qb_expense,
+            PendingIntent.getActivity(context, 4401 + widgetId, expIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        )
+
+        val mealIntent = Intent(context, QuickMealOverlayActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val pi = PendingIntent.getActivity(context, 4002, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        views.setOnClickPendingIntent(R.id.fab_meal_root, pi)
-        mgr.updateAppWidget(widgetId, views)
-    }
-
-    fun updateSmartRadar(context: Context, mgr: AppWidgetManager, widgetId: Int) {
-        val views = RemoteViews(context.packageName, R.layout.widget_smart_radar)
-        val svcIntent = Intent(context, WidgetListService::class.java).apply {
-            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
-            putExtra(WidgetListService.EXTRA_WIDGET_KIND, WidgetListService.KIND_RADAR)
-            data = Uri.parse("tijori://widget/radar/$widgetId")
-        }
-        views.setRemoteAdapter(R.id.lv_radar_panels, svcIntent)
-        views.setEmptyView(R.id.lv_radar_panels, R.id.tv_radar_empty)
-
-        // Template PendingIntent (MUTABLE required by Android for ListView fill-in intents!)
-        val templateIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val templatePi = PendingIntent.getActivity(
-            context,
-            4110,
-            templateIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        views.setOnClickPendingIntent(
+            R.id.btn_qb_meal,
+            PendingIntent.getActivity(context, 4410 + widgetId, mealIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         )
-        views.setPendingIntentTemplate(R.id.lv_radar_panels, templatePi)
-        views.setOnClickPendingIntent(R.id.tv_radar_empty, mainAppIntent(context, 4111, MainActivity.ACTION_OPEN_INSIGHTS))
 
-        mgr.updateAppWidget(widgetId, views)
-    }
-
-    /**
-     * Direct non-ListView Kitchen Glance Widget (4x2 resizable):
-     * shows kcal left, protein progress, optional urgent prep-ahead/expiring badge,
-     * time-aware Up Next focus meal (max 2 gearBadge tags), and 3 deep-link action pills.
-     * Never exposes any Finance balance data.
-     */
-    fun updateChefRecipe(context: Context, mgr: AppWidgetManager, widgetId: Int, kitchen: KitchenStateBlob) {
-        val views = RemoteViews(context.packageName, R.layout.widget_chef_recipe)
-        val now = LocalTime.now()
-        val state = KitchenEngine.mapKitchenWidgetState(kitchen, todayIso(), now.hour, now.minute)
-
-        views.setTextViewText(R.id.tv_kc_kcal, "${state.kcalLeft} kcal left")
-        views.setTextViewText(R.id.tv_kc_protein, "${state.proteinEaten}/${state.proteinTarget}g P")
-        views.setProgressBar(R.id.pb_kc_protein, 100, state.proteinPct, false)
-
-        if (state.alertBadge.isNotBlank()) {
-            views.setTextViewText(R.id.tv_kc_alert, state.alertBadge)
-            views.setViewVisibility(R.id.tv_kc_alert, View.VISIBLE)
-        } else {
-            views.setViewVisibility(R.id.tv_kc_alert, View.GONE)
-        }
-
-        val slotLabel = state.upNextSlot.uppercase(Locale.US)
-        views.setTextViewText(R.id.tv_kc_slot, if (state.hasPlan) "$slotLabel · UP NEXT" else "$slotLabel · READY")
-        views.setTextViewText(R.id.tv_kc_macro, state.upNextMeta)
-        views.setTextViewText(R.id.tv_kc_title, state.upNextTitle)
-
-        if (state.gearBadges.isNotEmpty()) {
-            views.setTextViewText(R.id.tv_kc_gear, state.gearBadges.take(2).joinToString(" · "))
-            views.setViewVisibility(R.id.tv_kc_gear, View.VISIBLE)
-        } else {
-            views.setViewVisibility(R.id.tv_kc_gear, View.GONE)
-        }
-
-        // Body tap opens Cook Mode (or Chef tab if no plan yet)
-        val cookPi = mainAppIntent(
-            context = context,
-            reqCode = 4211 + widgetId,
-            action = if (state.hasPlan) MainActivity.ACTION_OPEN_KITCHEN_COOK else MainActivity.ACTION_OPEN_KITCHEN_CHEF,
-            extraKey = MainActivity.EXTRA_MEAL_SLOT,
-            extraStr = state.upNextSlotKey
-        )
-        views.setOnClickPendingIntent(R.id.kc_meal_body, cookPi)
-        views.setOnClickPendingIntent(R.id.btn_kc_cook, cookPi)
-
-        // Mic / Chat -> Kitchen Chat tab with voice auto-start extra
-        val chatIntent = Intent(context, MainActivity::class.java).apply {
+        val voiceIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_ACTION, MainActivity.ACTION_OPEN_KITCHEN_CHAT)
             putExtra(MainActivity.EXTRA_START_VOICE, true)
         }
-        val chatPi = PendingIntent.getActivity(
-            context,
-            4220 + widgetId,
-            chatIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        views.setOnClickPendingIntent(
+            R.id.btn_qb_voice,
+            PendingIntent.getActivity(context, 4420 + widgetId, voiceIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         )
-        views.setOnClickPendingIntent(R.id.btn_kc_chat, chatPi)
-
-        // Quick Log -> Kitchen Today tab (My Usuals / log section)
-        val logPi = mainAppIntent(context, 4230 + widgetId, MainActivity.ACTION_OPEN_KITCHEN_TODAY)
-        views.setOnClickPendingIntent(R.id.btn_kc_log, logPi)
 
         mgr.updateAppWidget(widgetId, views)
     }
 
     fun updateShoppingList(context: Context, mgr: AppWidgetManager, widgetId: Int, kitchen: KitchenStateBlob) {
         val views = RemoteViews(context.packageName, R.layout.widget_shop_list)
-        val unchecked = kitchen.shopItems.count { !it.checked }
-        val emptyDabbas = kitchen.emptyDabbas.size
-        val headerTxt = if (unchecked > 0) "Buy List · $unchecked left · $emptyDabbas empty" else "Buy List · $emptyDabbas empty dabbas"
-        views.setTextViewText(R.id.tv_shop_header, headerTxt)
+        val state = KitchenEngine.mapBuyListWidgetState(kitchen)
+        views.setTextViewText(R.id.tv_shop_header, state.headerLine)
+        views.setTextViewText(R.id.btn_shop_done, state.doneButtonLabel)
 
         val svcIntent = Intent(context, WidgetListService::class.java).apply {
             putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
@@ -259,7 +281,14 @@ object WidgetUpdater {
         views.setPendingIntentTemplate(R.id.lv_shop_items, togglePi)
         views.setOnClickPendingIntent(R.id.tv_shop_empty, mainAppIntent(context, 4311, MainActivity.ACTION_OPEN_KITCHEN_PANTRY_BUY))
         views.setOnClickPendingIntent(R.id.tv_shop_header, mainAppIntent(context, 4312, MainActivity.ACTION_OPEN_KITCHEN_PANTRY_BUY))
-        views.setOnClickPendingIntent(R.id.btn_shop_restock, mainAppIntent(context, 4313, MainActivity.ACTION_OPEN_KITCHEN_PANTRY_BUY))
+
+        val doneIntent = Intent(context, QuickHabitReceiver::class.java).apply {
+            action = QuickHabitReceiver.ACTION_DONE_SHOPPING
+        }
+        views.setOnClickPendingIntent(
+            R.id.btn_shop_done,
+            PendingIntent.getBroadcast(context, 4320 + widgetId, doneIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        )
 
         mgr.updateAppWidget(widgetId, views)
     }

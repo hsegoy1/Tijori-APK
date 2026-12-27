@@ -61,7 +61,7 @@ import kotlinx.coroutines.withContext
 
 enum class AppSpace { Finance, Kitchen }
 enum class AppTab { Home, Ledger, RentPeople, Insights }
-enum class KitchenTab { Today, Chat, Chef, Pantry }
+enum class KitchenTab { Tonight, Chat, Saved, Pantry }
 
 class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val repo = TijoriRepository.get(app)
@@ -80,6 +80,7 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val caArchive: StateFlow<List<CaReportDoc>> = repo.caArchive
     val merchantAliases: StateFlow<Map<String, MerchantAlias>> = repo.merchantAliases
     val watermarks: StateFlow<Map<String, AccountWatermark>> = repo.watermarks
+    val apiKeys: StateFlow<List<ApiKeyEntry>> = repo.apiKeys
 
     private val _autoDeleteStatements = MutableStateFlow(repo.isAutoDeleteStatementsEnabled())
     val autoDeleteStatements: StateFlow<Boolean> = _autoDeleteStatements.asStateFlow()
@@ -122,11 +123,20 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     private val _activeSpace = MutableStateFlow(if (repo.getActiveSpace() == "KITCHEN") AppSpace.Kitchen else AppSpace.Finance)
     val activeSpace: StateFlow<AppSpace> = _activeSpace.asStateFlow()
 
-    private val _kitchenTab = MutableStateFlow(KitchenTab.Today)
+    private val _kitchenTab = MutableStateFlow(KitchenTab.Tonight)
     val kitchenTab: StateFlow<KitchenTab> = _kitchenTab.asStateFlow()
 
-    private val _pantrySubTab = MutableStateFlow(0) // 0=Stock, 1=Buy List, 2=Vada
+    private val _pantrySubTab = MutableStateFlow(0) // 0=Active, 1=Buy List, 2=Staples & Gear
     val pantrySubTab: StateFlow<Int> = _pantrySubTab.asStateFlow()
+
+    private val _isRefreshingTonight = MutableStateFlow(false)
+    val isRefreshingTonight: StateFlow<Boolean> = _isRefreshingTonight.asStateFlow()
+
+    private val _isPlanningWeeklyShop = MutableStateFlow(false)
+    val isPlanningWeeklyShop: StateFlow<Boolean> = _isPlanningWeeklyShop.asStateFlow()
+
+    private val _weeklyShopPlan = MutableStateFlow<Pair<String, List<ShopItem>>?>(null)
+    val weeklyShopPlan: StateFlow<Pair<String, List<ShopItem>>?> = _weeklyShopPlan.asStateFlow()
 
     private val _activeCookMeal = MutableStateFlow<MealSlotPlan?>(null)
     val activeCookMeal: StateFlow<MealSlotPlan?> = _activeCookMeal.asStateFlow()
@@ -629,6 +639,21 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         showMessage("Kitchen AI keys saved & synced")
     }
 
+    fun addOrUpdateApiKey(entry: ApiKeyEntry) {
+        val isNew = _apiKeys.value.none { it.id == entry.id }
+        repo.addOrUpdateApiKey(entry)
+        showMessage(if (isNew) "API key added & synced" else "API key updated & synced")
+    }
+
+    fun deleteApiKey(id: String) {
+        repo.deleteApiKey(id)
+        showMessage("API key removed")
+    }
+
+    fun toggleApiKeyEnabled(id: String) {
+        repo.toggleApiKeyEnabled(id)
+    }
+
     fun updateKitchenProfile(heightCm: Int, weightKg: Double, kcalTarget: Int, proteinTarget: Int) {
         repo.updateKitchenState { k ->
             k.copy(
@@ -791,7 +816,7 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         repo.updateKitchenState { k ->
             k.copy(profile = k.profile.copy(mappingCompleted = true))
         }
-        _kitchenTab.value = KitchenTab.Today
+        _kitchenTab.value = KitchenTab.Tonight
         showMessage("Kitchen launched! Generating your 4-day meal plan…")
         generateFourDayMealPlan()
     }
@@ -915,7 +940,7 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
                 fatG = plan.fatG,
                 fiberG = plan.fiberG,
                 ateOutside = false,
-                feedback = plan.visceralFatWhy
+                feedback = ""
             ),
             deductions = deds
         )
@@ -959,7 +984,7 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             repo.setActiveSpace("KITCHEN")
             _activeCookMeal.value = target
         } else {
-            selectKitchenTab(KitchenTab.Chef)
+            selectKitchenTab(KitchenTab.Saved)
         }
     }
 
@@ -991,14 +1016,65 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         repo.applyKitchenChatAction(messageId, action)
         showKitchenUndoMessage(
             when (action.type) {
-                "LOG_MEAL" -> "Logged ${action.mealTitle} (${action.kcal} kcal)"
+                "LOG_MEAL" -> if (!action.ateOutside && action.usesPantryNames.isNotEmpty()) {
+                    "Logged ${action.mealTitle} · deducted active stock"
+                } else "Logged ${action.mealTitle} (${action.kcal} kcal)"
                 "UPDATE_PANTRY" -> "Pantry updated"
                 "ADD_SHOP_ITEMS" -> "Added to Buy List"
-                "SWAP_MEAL" -> "Updated meal plan"
+                "SWAP_TONIGHT", "SWAP_MEAL" -> "Updated Tonight option"
                 else -> "Applied"
             }
         )
     }
+
+    fun logTonightMeal(meal: MealSlotPlan, ateOutside: Boolean = false) {
+        val deducted = repo.logTonightMealAndDeduct(meal, ateOutside)
+        val suffix = if (deducted.isNotEmpty()) " · deducted ${deducted.joinToString(", ")}" else ""
+        showKitchenUndoMessage("Cooked ${meal.title}$suffix")
+    }
+
+    fun refreshTonightOptions(reason: String = "What should I cook tonight?") {
+        if (_isRefreshingTonight.value) return
+        viewModelScope.launch {
+            _isRefreshingTonight.value = true
+            val res = repo.refreshTonightOptionsNow(reason)
+            _isRefreshingTonight.value = false
+            res.onSuccess { showKitchenUndoMessage("Refreshed Tonight's 3 options ✓") }
+            res.onFailure { e -> showMessage(e.message ?: "Showing offline saved options") }
+        }
+    }
+
+    fun splitIntoFreezerPacks(itemId: String, packCount: Int, gramsPerPack: Int = 200) {
+        repo.splitIntoFreezerPacks(itemId, packCount, gramsPerPack)
+        showKitchenUndoMessage("Split into $packCount Freezer packs (~${gramsPerPack}g each) ✓")
+    }
+
+    fun saveOrUpdateDish(dish: SavedDish) {
+        repo.saveOrUpdateDish(dish)
+        showMessage("Saved ${dish.title} ✓")
+    }
+
+    fun rateSavedDish(dishId: String, stars: Int) {
+        repo.rateSavedDish(dishId, stars)
+    }
+
+    fun deleteSavedDish(dishId: String) {
+        repo.deleteSavedDish(dishId)
+        showMessage("Removed from Saved")
+    }
+
+    fun planWeeklyShop(monthFoodSpendRs: Double) {
+        if (_isPlanningWeeklyShop.value) return
+        viewModelScope.launch {
+            _isPlanningWeeklyShop.value = true
+            val res = repo.planWeeklyShopNow(monthFoodSpendRs)
+            _isPlanningWeeklyShop.value = false
+            res.onSuccess { pair -> _weeklyShopPlan.value = pair }
+            res.onFailure { e -> showMessage(e.message ?: "Offline — try again online") }
+        }
+    }
+
+    fun clearWeeklyShopPlan() { _weeklyShopPlan.value = null }
 
     fun clearKitchenChat() {
         repo.clearKitchenChat()
@@ -1065,14 +1141,19 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleShopItemChecked(itemId: String) = repo.toggleShopItemChecked(itemId)
 
-    fun addShopItem(name: String, category: String = "Produce", quantityHint: String = "1 pack", reason: String = "Manual") =
-        repo.addShopItem(name, category, quantityHint, reason)
+    fun addShopItem(
+        name: String,
+        category: String = "Produce",
+        quantityHint: String = "1 pack",
+        reason: String = "Manual",
+        estPriceRs: Double = 0.0
+    ) = repo.addShopItem(name, category, quantityHint, reason, estPriceRs = estPriceRs)
 
     fun deleteShopItem(itemId: String) = repo.deleteShopItem(itemId)
 
     fun restockCheckedShopItems(): Int {
         val n = repo.restockCheckedShopItems()
-        if (n > 0) showMessage("Restocked $n item(s) into Pantry ✓")
+        if (n > 0) showMessage("Moved $n item(s) into Pantry ✓")
         return n
     }
 

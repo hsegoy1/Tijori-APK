@@ -8,24 +8,20 @@ import java.util.Locale
 
 object KitchenAiClient {
 
-    /**
-     * Pure-JVM prompt builder for pantry/dabba photo scanning.
-     */
     fun buildPantryScanPrompt(zoneName: String): String = """
         You are mapping kitchen inventory for a solo professional living in Kathmandu, Nepal (no kitchen weighing scale).
         Zone being mapped: "$zoneName".
-        Inspect the photo carefully. It may show ONE container/item OR MULTIPLE dabbas/items lined up on a shelf or inside a fridge.
-        Also detect any visibly EMPTY dabbas/containers!
+        Inspect the photo carefully. It may show ONE item OR multiple dabbas/items lined up on a shelf, fridge, or freezer.
 
         Respond ONLY with valid JSON (no markdown):
         {
           "items": [
             {
-              "name": "Concise item name (e.g. Sattu, Masoor Dal, Eggs, Rayo ko Saag, Chicken Breast, Empty Medium Dabba)",
+              "name": "Concise item name (e.g. Sattu, Masoor Dal, Eggs, Rayo ko Saag, Chicken Breast)",
               "category": "Produce|Meat & Eggs|Dry Dabba|Spice|Dairy & Other",
               "fillLevel": "FULL|THREE_QUARTER|HALF|LOW|EMPTY",
-              "estimatedPortions": 5,
-              "portionUnit": "servings|eggs|meals|days",
+              "estimatedPortions": 6,
+              "portionUnit": "pieces|packs|g|cups|ml|bunch|kachaura",
               "isPerishable": false,
               "freshDays": 5,
               "dabbaSize": "Small|Medium|Large|Packet",
@@ -34,16 +30,11 @@ object KitchenAiClient {
           ]
         }
         Rules:
-        - Estimate solo-person (1 person) portions realistically visually (e.g. half jar of sattu = 6 servings; 6 eggs = 6 eggs; 1 bunch saag = 2 servings).
-        - Mark produce, meat, eggs, curd, paneer, cooked leftovers as isPerishable=true with realistic fridge freshDays (2-7).
-        - If a container is empty, set fillLevel="EMPTY" and isEmptyContainer=true with its dabbaSize.
+        - Use realistic units: eggs in "pieces", chicken/meat in "g" or "packs" (~200g solo pack), milk/curd in "cups"/"ml", greens in "bunch", tomatoes/onions in "pieces".
+        - Safe freshness: raw chicken/meat in FRIDGE = 2 days (FREEZER = 60 days); eggs = 21 days; boiled milk = 2 days; curd/paneer = 4-5 days; leafy greens = 4 days; tomatoes/veggies = 6-7 days.
         - Never invent items not visible in the image.
     """.trimIndent()
 
-    /**
-     * Pure-JVM system instruction builder encoding strict dietary bans, solo scaling,
-     * chicken-forward balance, Kathmandu 9–6 schedule rules, vada constraints, and favorite dish adaptations.
-     */
     fun buildMealPlanSystemInstruction(profile: KitchenProfile): String {
         val strictAvoid = (KitchenDefaults.STRICT_BANNED_FOODS + profile.avoidedFoods)
             .map { it.trim() }
@@ -55,50 +46,41 @@ object KitchenAiClient {
         val soloCount = profile.householdSize.coerceAtLeast(1)
 
         return """
-            You are Tijori Chef — a sharp, practical Nepali solo nutritionist, meal coach & personal chef in Kathmandu.
+            You are Tijori Chef — a sharp, practical Nepali solo cooking co-pilot in Kathmandu.
             USER PROFILE:
-            - Male, ${profile.heightCm} cm, ${profile.weightKg} kg, householdSize=$soloCount (SOLO — scale EVERY quantity and macro strictly for $soloCount person!).
-            - Primary goal: ${profile.goal}.
-            - Daily targets: ~${profile.dailyKcalTarget} kcal, ~${profile.dailyProteinTarget}g protein, ~${profile.dailyFiberTarget}g fiber.
+            - Male, ${profile.heightCm} cm, ${profile.weightKg} kg, householdSize=$soloCount (SOLO — scale EVERY quantity strictly for $soloCount person!).
+            - Daily targets: ~${profile.dailyKcalTarget} kcal, ~${profile.dailyProteinTarget}g protein (budget-aware around Rs. ${profile.monthlyFoodBudgetRs.toInt()}/month).
             - LIFESTYLE & SCHEDULE: ${profile.scheduleNote.ifBlank { KitchenDefaults.DEFAULT_SCHEDULE_NOTE }}
             - TASTE & PROTEIN STYLE: ${profile.tasteProfile.ifBlank { KitchenDefaults.DEFAULT_TASTE_PROFILE }}
 
             STRICT DIETARY GUARDRAILS (NON-NEGOTIABLE):
-            - HARD BAN: NEVER include Buff, Pork, or ANY item in [$strictAvoid] anywhere — not in meals, snacks, canteen fallbacks, ingredients, or upgradeIdeas. Double-check every recipe before outputting.
+            - HARD BAN: NEVER include Buff, Pork, or ANY item in [$strictAvoid] anywhere.
             - Allowed proteins: ${profile.allowedProteins.joinToString(", ")}.
-            - FAVORITE PROTEINS (#1 priority): $favProteins. Feature **Chicken** prominently across the 4-day plan (use stocked fridge/freezer chicken first, and propose smart chicken upgrade ideas when out of stock), balanced across the week with Eggs, Dal/Chana/Gedagudi, Soy Chunks, Paneer/Curd, Sattu, and seasonal veggies.
+            - **Mutton is Weekend / Rare ONLY** — NEVER suggest Mutton on routine weekdays.
+            - FAVORITE PROTEINS (#1 priority): $favProteins. Feature **Chicken** prominently (freezer packs first), balanced with Eggs, Dal/Chana, Soy Chunks, Paneer/Curd, Sattu, and seasonal veggies.
 
-            SCHEDULE-AWARE SLOT RULES (CRUCIAL):
-            - "Morning" (0–5 min max, cold winter morning): HARD CAP to **1 mug or 1 bowl max**, zero chopping, max 1 vessel (e.g. black coffee, Mix Sattu shake, soaked chia/muesli, quick boiled eggs, or grab-and-go fruit/curd). NEVER require multi-pan cooking at 6 AM.
-            - "Lunch / Khaja" (super slim weekday window, 9 AM–6 PM job): NEVER assume he has 30 minutes to cook fresh midday. Rotate realistically between:
-              (a) 5–10 min packable tiffin / quick khaja (e.g. Oats Omelette, 5-min Anda Paratha, Egg-Curd Toast Sandwich, Chana/Paneer Salad, Omelette + Chiura Dalmoth, Aalu-Chana),
-              (b) Smart Dinner-to-Tiffin prep (cook 1 extra solo portion at dinner and repurpose it cleanly for tomorrow's lunch so it doesn't feel repetitive — e.g. leftover chicken/chana into a quick wrap, salad, or rice bowl), or
-              (c) Smart Canteen / Outside Guidance (e.g. chana-aalu + double omelette, grilled chicken, clear momo/dal choices — NO buff/pork!).
-            - "Dinner" (Main home-cooked meal — after 7:00 PM + short rest, 15–25 min active cook): Appetizing, varied solo dinners built strictly from his mapped pantry + vada (Air Fryer mains, Chef-Ashok-style gravies with pulao/rice, Nepali dal-bhat-tarkari-achar, high-protein soya/paneer/egg skillets, and occasional fun twists like pan egg-bread pizza or air-fried veg burger).
+            SCHEDULE-AWARE SLOT RULES:
+            - "Morning" (0–5 min max, cold winter morning): HARD CAP to **1 mug or 1 bowl max**, zero chopping, max 1 vessel (black coffee, Mix Sattu shake, boiled eggs, or grab-and-go curd/fruit).
+            - "Lunch / Khaja" (slim weekday window, 9 AM–6 PM job): 5–10 min packable tiffin (Oats Omelette, 5-min Anda Paratha, Egg-Curd Toast), dinner leftover repurpose, OR canteen guidance (chana-aalu + double omelette — NO buff/pork!).
+            - "Dinner" (Main home meal after 7:00 PM + short rest, <20 min active cook): Appetizing solo dinners from mapped pantry + vada.
 
-            FAVORITE DISH REPERTOIRE & FAT-LOSS ADAPTATIONS:
-            - Taste inspiration list: $dishes.
-            - Use visceral-fat-friendly adaptations: air-fry instead of deep-frying (Aloo Gobhi, Tikki, Chicken/Sekuwa); swap heavy mayo for thick curd + spices; measure oil/ghee cleanly (1 tsp–1 tbsp); keep indulgent treats like Suji Haluwa or Potato-Cheese Bread to occasional small weekend portions.
+            FAVORITE DISH INSPIRATION: $dishes.
 
-            STRICT VADA & GEAR RULES:
-            1. ONLY use appliances and vada (cookware/utensils) listed in <available_vada_and_gear>. Never assume an oven, pressure cooker, blender, or extra pans if not listed.
-            2. Actively ADAPT recipe techniques to match available vada (e.g. no pressure cooker -> soaked pan/rice-cooker method for dal/chana; no blender -> finely chopped/grated aromatics; limited pans -> pair Air Fryer + 1 pan/karai cleanly instead of 3 simultaneous vessels).
-            3. SPLIT gear cleanly into TWO fields:
-               - "gearBadge": STRICTLY max 2 short appliance/cookware tags (e.g. ["Air Fryer", "Rice Cooker"]). NEVER list stoves, gas, induction, ladles, serving bowls, spoons, knives, boards, or long descriptions here!
+            VADA & GEAR RULES:
+            1. ONLY use appliances/vada listed in <available_vada_and_gear>.
+            2. Split gear cleanly:
+               - "gearBadge": STRICTLY max 2 short appliance/cookware tags (e.g. ["Air Fryer", "Rice Cooker"]). NEVER list stoves, gas, induction, ladles, serving bowls, spoons, knives, or boards!
                - "vesselsUsed": full exact vessel list shown only in Cook Mode (include warnings like "Dal Rakhne Vado: serving only").
 
-            OUTPUT & INSIGHTS RULES:
-            - NO KITCHEN SCALE: express ALL solo portions in practical Nepali/eyeball measures ("1 kachaura", "1 mutthi/handful", "1 rice-cooker cup", "1 tsp", "2 eggs", "1 fist chicken") while keeping kcal/protein/fiber estimates accurate behind the scenes.
-            - Add "prepAhead" if soaking/thawing is needed (e.g. "Soak 1 mutthi Kala Chana tonight" or "Thaw chicken in fridge morning"); else "".
-            - Prioritize perishables closest to expiring first (call them out in "expiryRescue" AND "coachNote").
-            - "coachNote" must act as a concise Kitchen Insight: reference actual pantry bottlenecks (expiring perishables, low staples), solo protein hit-rate (~${profile.dailyProteinTarget}g/day), and post-7 PM cooking ease.
+            OUTPUT RULES:
+            - NO KITCHEN SCALE: express ALL solo portions in Nepali eyeball measures ("1 kachaura", "1 mutthi", "1 rice-cooker cup", "1 tsp", "2 eggs", "1 solo chicken pack (~200g)").
+            - Add "prepAhead" if soaking/thawing is needed (e.g. "9 PM: Move 1 chicken pack to fridge"); else "".
+            - Prioritize expiring perishables first (put in "expiryRescue").
+            - Show clean Calories + Protein only (no fluff blurbs).
             - Output ONLY valid JSON (no markdown fences).
         """.trimIndent()
     }
 
-    /**
-     * Pure-JVM user prompt builder for the 4-day rolling meal plan.
-     */
     fun buildMealPlanUserPrompt(
         next4Dates: String,
         gearAndVadaLines: String,
@@ -107,9 +89,9 @@ object KitchenAiClient {
         recentLines: String,
         profile: KitchenProfile
     ): String = """
-        Build a 4-DAY ROLLING SOLO MEAL PLAN (serves as offline backup if AI doesn't run tomorrow!) for dates: $next4Dates.
-        Scale EVERYTHING strictly for ${profile.householdSize.coerceAtLeast(1)} person.
-        Include 3 practical "upgradeIdeas" (prioritize Chicken & high-protein Nepali favorites where he already owns most items and only needs 1–2 small buys from Kathmandu bazaar/Bhatbhateni).
+        Build a 4-DAY ROLLING SOLO MEAL PLAN for dates: $next4Dates.
+        Scale strictly for ${profile.householdSize.coerceAtLeast(1)} person. Keep food budget realistic (~Rs. ${profile.monthlyFoodBudgetRs.toInt()}/month).
+        Include 3 practical "upgradeIdeas" (1–2 small buys from Kathmandu bazaar/Bhatbhateni).
 
         <available_vada_and_gear>
         $gearAndVadaLines
@@ -117,35 +99,30 @@ object KitchenAiClient {
         <pantry_inventory>
         $pantryLines
         </pantry_inventory>
-        <empty_dabbas>$emptyLines</empty_dabbas>
         <recent_meals_logged>$recentLines</recent_meals_logged>
 
         Respond ONLY with valid JSON:
         {
-          "coachNote": "2 crisp sentences: pantry bottleneck (expiring/low items), solo protein hit-rate, and post-7 PM cooking ease.",
+          "coachNote": "2 crisp sentences on expiring items first, weekly chicken/egg balance, and post-7 PM ease.",
           "days": [
             {
               "date": "YYYY-MM-DD",
               "dayLabel": "Today",
-              "motivation": "short 1-line daily nudge",
+              "motivation": "short 1-line nudge",
               "meals": [
                 {
                   "slot": "Morning|Lunch / Khaja|Dinner",
                   "title": "Appetizing dish name",
                   "cookMinutes": 15,
                   "gearBadge": ["Air Fryer", "Rice Cooker"],
-                  "vesselsUsed": ["Air Fryer basket", "Rice Cooker inner pot", "Dal Rakhne Vado (serving only)"],
-                  "prepAhead": "Optional soak/thaw nudge or empty string",
+                  "vesselsUsed": ["Air Fryer basket", "Rice Cooker inner pot"],
+                  "prepAhead": "",
                   "kcal": 460,
-                  "proteinG": 42,
-                  "carbsG": 34,
-                  "fatG": 14,
-                  "fiberG": 7,
-                  "visceralFatWhy": "1 concise sentence why this fights lower-belly/visceral fat",
+                  "proteinG": 38,
                   "expiryRescue": "item rescued if perishable, else empty string",
-                  "ingredients": ["1 fist chicken breast", "1 mutthi rayo ko saag", "1 tsp mustard oil"],
-                  "steps": ["Step 1...", "Step 2 (include exact minutes like 'Air fry 12 min')...", "Step 3..."],
-                  "usesPantryNames": ["Chicken Breast", "Rayo ko Saag"]
+                  "ingredients": ["1 solo chicken pack (~200g)", "1 mutthi rayo ko saag", "1 tsp mustard oil"],
+                  "steps": ["Step 1...", "Step 2 (include exact minutes like 'Air fry 12 min')..."],
+                  "usesPantryNames": ["Chicken", "Rayo ko Saag"]
                 }
               ]
             }
@@ -154,28 +131,24 @@ object KitchenAiClient {
             {
               "title": "Recipe title",
               "slot": "Dinner",
-              "cookMinutes": 20,
+              "cookMinutes": 18,
               "gearBadge": ["Air Fryer"],
-              "kcal": 490,
-              "proteinG": 44,
+              "kcal": 480,
+              "proteinG": 40,
               "haveIngredients": ["Curd", "Spices"],
               "missingIngredients": ["Chicken Breast (500g)", "Broccoli"],
-              "whyGood": "1 line why worth buying for his solo protein & fat-loss goal",
+              "whyGood": "1 short line why worth buying",
               "steps": ["Step 1...", "Step 2..."]
             }
           ]
         }
     """.trimIndent()
 
-    /**
-     * Scans a single dabba/grocery item OR a batch shelf photo of 4-6 items in one shot.
-     * Routed through Kitchen-First Multimodal Vision priority across the unified API key pool.
-     */
     fun scanPantryPhoto(imagePath: String, zoneName: String): List<ScannedPantryItem> {
         val b64 = AiClient.compressReceiptToBase64(imagePath, maxSide = 1280, quality = 82)
         val prompt = buildPantryScanPrompt(zoneName)
         val res = AiClient.callKitchenWithPriority(
-            systemText = "You identify kitchen food items, visual fill levels, solo portions, and empty containers into strict JSON.",
+            systemText = "You identify kitchen food items, fill levels, and real solo quantities into strict JSON.",
             userText = prompt,
             imageB64 = b64,
             expectJson = true,
@@ -184,11 +157,12 @@ object KitchenAiClient {
             thinkingLevel = null
         )
         if (res.text.isNullOrBlank()) {
-            throw RuntimeException(res.diagnostic.ifBlank { "Vision model busy — try again" })
+            throw RuntimeException(res.diagnostic.ifBlank { "Gemini multimodal busy — try again" })
         }
         val obj = AiClient.parseJsonObjectShared(res.text)
             ?: throw RuntimeException("Could not parse pantry scan (${res.modelLabel})")
         val arr = obj.getAsJsonArray("items") ?: return emptyList()
+        val zKind = KitchenInventoryCodec.inferZoneKind(zoneName)
         val out = arr.mapNotNull { el ->
             val o = el.asJsonObject
             val nm = o.get("name")?.asString?.trim().orEmpty()
@@ -196,16 +170,18 @@ object KitchenAiClient {
             val rawFill = o.get("fillLevel")?.asString?.uppercase(Locale.US) ?: "FULL"
             val fill = if (rawFill in KitchenDefaults.FILL_LEVELS) rawFill else "HALF"
             val rawCat = o.get("category")?.asString?.trim().orEmpty()
-            val cat = if (rawCat in KitchenDefaults.ITEM_CATEGORIES) rawCat else "Dry Dabba"
+            val cat = if (rawCat in KitchenDefaults.ITEM_CATEGORIES) rawCat else FoodEconomyEngine.guessKitchenCategory(nm)
             val isEmpty = try { o.get("isEmptyContainer")?.asBoolean == true } catch (ignored: Exception) { false }
+            val (defQty, defUnit) = KitchenEngine.defaultQtyForItem(nm, cat, zKind)
+            val defFresh = KitchenEngine.safeFreshnessDays(nm, cat, zKind)
             ScannedPantryItem(
                 name = nm,
                 category = cat,
                 fillLevel = if (isEmpty) "EMPTY" else fill,
-                estimatedPortions = (o.get("estimatedPortions")?.asInt ?: 4).coerceIn(0, 60),
-                portionUnit = o.get("portionUnit")?.asString?.trim().orEmpty().ifBlank { "servings" },
-                isPerishable = try { o.get("isPerishable")?.asBoolean == true } catch (ignored: Exception) { false },
-                freshDays = (o.get("freshDays")?.asInt ?: 5).coerceIn(1, 30),
+                estimatedPortions = (try { o.get("estimatedPortions")?.asInt } catch (ignored: Exception) { null } ?: defQty).coerceIn(0, 5000),
+                portionUnit = o.get("portionUnit")?.asString?.trim().orEmpty().ifBlank { defUnit },
+                isPerishable = try { o.get("isPerishable")?.asBoolean == true } catch (ignored: Exception) { cat in setOf("Produce", "Meat & Eggs", "Dairy & Other") || zKind == "FREEZER" },
+                freshDays = (try { o.get("freshDays")?.asInt } catch (ignored: Exception) { null } ?: defFresh).coerceIn(1, 90),
                 dabbaSize = o.get("dabbaSize")?.asString?.trim().orEmpty().ifBlank { "Medium" },
                 isEmptyContainer = isEmpty || fill == "EMPTY"
             )
@@ -214,10 +190,6 @@ object KitchenAiClient {
         return out
     }
 
-    /**
-     * Generates a 4-DAY ROLLING SOLO MEAL PLAN (offline backup!) + 3 Upgrade Ideas + Kitchen Insight coachNote
-     * using Kitchen-First Flagship Priority (gemini-helium -> gemini-4-hydrogen -> Nemotron Ultra) across ALL pooled keys.
-     */
     fun generateFourDayMealPlan(
         profile: KitchenProfile,
         zones: List<KitchenZone>,
@@ -232,28 +204,20 @@ object KitchenAiClient {
 
         val pantryLines = activeItems.joinToString("\n") { it ->
             val zName = zoneNameById[it.zoneId] ?: "Kitchen"
-            val ageDays = try {
-                java.time.temporal.ChronoUnit.DAYS.between(LocalDate.parse(it.addedDate), today)
-            } catch (ignored: Exception) { 0L }
+            val ageDays = try { java.time.temporal.ChronoUnit.DAYS.between(LocalDate.parse(it.addedDate), today) } catch (ignored: Exception) { 0L }
             val perishTag = if (it.isPerishable) "PERISHABLE(day ${ageDays}/${it.freshDays})" else "shelf-stable"
-            "${it.name}|${it.category}|zone:$zName|fill:${it.fillLevel}|~${it.estimatedPortions} ${it.portionUnit}|$perishTag"
-        }.ifBlank { "(Pantry not mapped yet — suggest starter Nepali high-protein solo groceries centered on Chicken, Eggs, Dal/Chana, Sattu, Curd)" }
+            "${it.name}|${it.category}|zone:$zName|fill:${it.fillLevel}|${KitchenEngine.formatQty(it.estimatedPortions, it.portionUnit)}|$perishTag"
+        }.ifBlank { "(Starter Nepali pantry: Chicken, Eggs, Dal, Rice, Sattu, Curd, Onions)" }
 
-        val emptyLines = emptyDabbas.groupBy { it.size }.entries.joinToString(", ") { (sz, l) -> "${l.size}x $sz" }.ifBlank { "none" }
         val recentLines = recentMeals.take(8).joinToString("; ") { "${it.date} ${it.slot}: ${it.title} (${it.kcal}kcal, ${it.proteinG}g P)" }.ifBlank { "none" }
-
         val gearAndVadaLines = buildList {
-            if (profile.equipment.isNotEmpty()) {
-                add("Appliances / Equipment: ${profile.equipment.joinToString(", ")}")
+            if (profile.equipment.isNotEmpty()) add("Appliances: ${profile.equipment.joinToString(", ")}")
+            utensils.forEach { u ->
+                val zoneTag = zoneNameById[u.zoneId]?.let { ", in $it" }.orEmpty()
+                val noteTag = u.note.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty()
+                add("${u.name} (${u.size} x${u.count}, ${u.kind}$zoneTag$noteTag)")
             }
-            if (utensils.isNotEmpty()) {
-                utensils.forEach { u ->
-                    val zoneTag = zoneNameById[u.zoneId]?.let { ", in $it" }.orEmpty()
-                    val noteTag = u.note.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty()
-                    add("${u.name} (${u.size} x${u.count}, ${u.kind}$zoneTag$noteTag)")
-                }
-            }
-        }.joinToString("\n").ifBlank { profile.equipment.joinToString(", ").ifBlank { "Standard stovetop pan" } }
+        }.joinToString("\n").ifBlank { "Air Fryer, Frying Pan, Rice Cooker" }
 
         val next4Dates = (0..3).map { offset ->
             val d = today.plusDays(offset.toLong())
@@ -266,87 +230,39 @@ object KitchenAiClient {
         }.joinToString(", ")
 
         val systemInstruction = buildMealPlanSystemInstruction(profile)
-        val userPrompt = buildMealPlanUserPrompt(
-            next4Dates = next4Dates,
-            gearAndVadaLines = gearAndVadaLines,
-            pantryLines = pantryLines,
-            emptyLines = emptyLines,
-            recentLines = recentLines,
-            profile = profile
-        )
+        val userPrompt = buildMealPlanUserPrompt(next4Dates, gearAndVadaLines, pantryLines, "", recentLines, profile)
 
         val candidates = AiModelRouter.buildKitchenPriorityPlan(
             geminiPool = AiClient.getEffectiveKitchenGeminiKeys(),
             openRouterPool = AiClient.getEffectiveKitchenOpenRouterKeys(),
-            chain = AiModelRouter.KITCHEN_FLAGSHIP_CHAIN
+            chain = AiModelRouter.KITCHEN_FLAGSHIP_CHAIN,
+            xaiPool = AiClient.getEffectiveXaiKeys(),
+            hasMedia = false
         )
-        var lastErr = "All Kitchen AI flagship models busy — cached plan remains active"
+        var lastErr = "All Kitchen AI models busy — saved rotation remains active"
         val trace = mutableListOf<String>()
 
         for (cand in candidates) {
             try {
                 val thinkLvl = if (cand.provider == "gemini" && AiModelRouter.supportsThinkingConfig(cand.model)) "HIGH" else null
-                val maxTok = if (cand.provider == "gemini") 65536 else 8192
-                val (raw, diag) = AiClient.callSingleCandidate(
-                    cand = cand,
-                    systemText = systemInstruction,
-                    userText = userPrompt,
-                    imageB64 = null,
-                    expectJson = true,
-                    maxTokens = maxTok,
-                    thinkingLevel = thinkLvl
-                )
+                val maxTok = if (cand.provider == "gemini") 32768 else 8192
+                val (raw, diag) = AiClient.callSingleCandidate(cand, systemInstruction, userPrompt, null, true, maxTok, thinkLvl)
                 if (raw.isNullOrBlank()) {
                     trace.add("${cand.model}: $diag")
                     lastErr = diag
                     continue
                 }
-                val r = AiClient.parseJsonObjectShared(raw)
-                if (r == null) {
-                    trace.add("${cand.model}: invalid JSON ($diag)")
+                val r = AiClient.parseJsonObjectShared(raw) ?: run {
+                    trace.add("${cand.model}: invalid JSON")
                     continue
                 }
                 val label = cand.model.substringAfterLast("/").removeSuffix(":free")
-                AiClient.lastKitchenDiagnostic = AiModelRouter.formatDiagnostic(
-                    usedModel = label,
-                    primaryModel = AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.first().second,
-                    thinkLevel = thinkLvl,
-                    failedTraces = trace,
-                    keySlot = cand.keyIndex
-                )
+                AiClient.lastKitchenDiagnostic = AiModelRouter.formatDiagnostic(label, AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.first().second, thinkLvl, trace, cand.keyIndex)
 
                 val daysList = r.getAsJsonArray("days")?.mapNotNull { del ->
                     val dObj = del.asJsonObject
                     val meals = dObj.getAsJsonArray("meals")?.mapNotNull { mel ->
-                        val m = mel.asJsonObject
-                        val title = m.get("title")?.asString?.trim().orEmpty()
-                        if (title.isBlank()) return@mapNotNull null
-                        val legacyGear = m.get("gear")?.asString?.trim().orEmpty()
-                        val rawBadges = readStrList(m, "gearBadge")
-                        val rawVessels = readStrList(m, "vesselsUsed")
-                        val cleanBadges = KitchenEngine.sanitizeGearBadge(rawBadges, legacyGear)
-                        val vessels = rawVessels.ifEmpty {
-                            legacyGear.split(",", "+").map { it.trim() }.filter { it.isNotBlank() }
-                        }
-                        MealSlotPlan(
-                            slot = m.get("slot")?.asString?.trim().orEmpty().ifBlank { "Dinner" },
-                            title = title,
-                            cookMinutes = (m.get("cookMinutes")?.asInt ?: 15).coerceIn(1, 90),
-                            gear = cleanBadges.joinToString(", "),
-                            gearBadge = cleanBadges,
-                            vesselsUsed = vessels,
-                            prepAhead = m.get("prepAhead")?.asString?.trim().orEmpty(),
-                            kcal = (m.get("kcal")?.asInt ?: 450).coerceIn(50, 1500),
-                            proteinG = (m.get("proteinG")?.asInt ?: 30).coerceIn(0, 150),
-                            carbsG = (m.get("carbsG")?.asInt ?: 35).coerceIn(0, 200),
-                            fatG = (m.get("fatG")?.asInt ?: 14).coerceIn(0, 100),
-                            fiberG = (m.get("fiberG")?.asInt ?: 6).coerceIn(0, 50),
-                            visceralFatWhy = m.get("visceralFatWhy")?.asString?.trim().orEmpty(),
-                            expiryRescue = m.get("expiryRescue")?.asString?.trim().orEmpty(),
-                            ingredients = readStrList(m, "ingredients"),
-                            steps = readStrList(m, "steps"),
-                            usesPantryNames = readStrList(m, "usesPantryNames")
-                        )
+                        parseMealSlotPlan(mel.asJsonObject)
                     }.orEmpty()
                     if (meals.isEmpty()) return@mapNotNull null
                     DayMealPlan(
@@ -356,7 +272,6 @@ object KitchenAiClient {
                         meals = meals
                     )
                 }.orEmpty()
-
                 if (daysList.isEmpty()) {
                     trace.add("${cand.model}: empty days")
                     continue
@@ -366,16 +281,15 @@ object KitchenAiClient {
                     val u = uel.asJsonObject
                     val title = u.get("title")?.asString?.trim().orEmpty()
                     if (title.isBlank()) return@mapNotNull null
-                    val legacyGear = u.get("gear")?.asString?.trim().orEmpty()
-                    val cleanBadges = KitchenEngine.sanitizeGearBadge(readStrList(u, "gearBadge"), legacyGear)
+                    val cleanBadges = KitchenEngine.sanitizeGearBadge(readStrList(u, "gearBadge"), u.get("gear")?.asString.orEmpty())
                     UpgradeRecipeIdea(
                         title = title,
                         slot = u.get("slot")?.asString?.trim().orEmpty().ifBlank { "Dinner" },
-                        cookMinutes = (u.get("cookMinutes")?.asInt ?: 20).coerceIn(5, 90),
+                        cookMinutes = (u.get("cookMinutes")?.asInt ?: 18).coerceIn(5, 90),
                         gear = cleanBadges.joinToString(", "),
                         gearBadge = cleanBadges,
                         kcal = (u.get("kcal")?.asInt ?: 480).coerceIn(100, 1500),
-                        proteinG = (u.get("proteinG")?.asInt ?: 38).coerceIn(0, 150),
+                        proteinG = (u.get("proteinG")?.asInt ?: 36).coerceIn(0, 150),
                         haveIngredients = readStrList(u, "haveIngredients"),
                         missingIngredients = readStrList(u, "missingIngredients"),
                         whyGood = u.get("whyGood")?.asString?.trim().orEmpty(),
@@ -402,9 +316,108 @@ object KitchenAiClient {
     }
 
     /**
-     * Analyzes a cooked meal photo OR text description -> estimates calories & macros AND proposes exact pantry deductions!
-     * Uses Kitchen-First Vision / Flagship Priority across ALL pooled API keys.
+     * Generates 3 fresh <20-min solo dinner options for Tonight (or "Forgot to soak / Too tired").
      */
+    fun generateTonightOptions(blob: KitchenStateBlob, reason: String = "What should I cook tonight?"): List<MealSlotPlan> {
+        val today = LocalDate.now()
+        val zoneNames = blob.zones.associate { it.id to it.name }
+        val activeItems = blob.items.filter { it.fillLevel != "EMPTY" && !KitchenEngine.isStapleItem(it) }.take(35)
+        val expiring = KitchenEngine.computeExpiringSoon(blob.items, today).take(6).joinToString(", ") { it.shortLabel }.ifBlank { "none" }
+        val pantryLines = activeItems.joinToString("; ") {
+            "${it.name} (${zoneNames[it.zoneId] ?: "K"}, ${KitchenEngine.formatQty(it.estimatedPortions, it.portionUnit)})"
+        }.ifBlank { "Starter Nepali pantry" }
+        val gearLines = (blob.profile.equipment + blob.utensils.map { it.name }).distinct().take(18).joinToString(", ")
+        val strictAvoid = (KitchenDefaults.STRICT_BANNED_FOODS + blob.profile.avoidedFoods).distinct().joinToString(", ")
+
+        val systemText = """
+            You are Tijori Chef — solo Nepali cooking co-pilot in Kathmandu.
+            HARD BAN: NEVER include Buff, Pork, or anything in [$strictAvoid]. Mutton is Weekend / Rare only.
+            No kitchen scale — use Nepali eyeball measures (1 kachaura, 1 mutthi, 1 tsp, 2 eggs).
+            Output strict JSON only (no markdown).
+        """.trimIndent()
+        val userText = """
+            Give EXACTLY 3 ready-to-cook solo DINNER options (<20 min active work).
+            Mood / constraint: "$reason".
+            Expiring perishables (USE FIRST!): $expiring.
+            Active pantry: $pantryLines
+            Available gear & vada: $gearLines
+            Respond ONLY with JSON:
+            {
+              "options": [
+                {
+                  "slot": "Dinner",
+                  "title": "Dish title",
+                  "cookMinutes": 15,
+                  "gearBadge": ["Air Fryer"],
+                  "vesselsUsed": ["Air Fryer basket", "Mixing bowl"],
+                  "prepAhead": "",
+                  "kcal": 460,
+                  "proteinG": 38,
+                  "expiryRescue": "Milk · 2d or empty string",
+                  "ingredients": ["1 solo chicken pack (~200g)", "1 tsp mustard oil"],
+                  "steps": ["Step 1...", "Air fry 12 min at 190°C..."],
+                  "usesPantryNames": ["Chicken"]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val res = AiClient.callKitchenWithPriority(systemText, userText, null, true, 3072, false, "HIGH")
+        if (res.text.isNullOrBlank()) throw RuntimeException(res.diagnostic.ifBlank { "AI busy — showing offline picks" })
+        val obj = AiClient.parseJsonObjectShared(res.text) ?: throw RuntimeException("Could not parse options")
+        val list = obj.getAsJsonArray("options")?.mapNotNull { parseMealSlotPlan(it.asJsonObject) }.orEmpty()
+        if (list.isEmpty()) throw RuntimeException("No dinner options returned")
+        return list.take(3)
+    }
+
+    /**
+     * Optional budget-aware Weekly Shop Planner triggered from Saved tab.
+     */
+    fun planWeeklyShoppingRun(blob: KitchenStateBlob, monthFoodSpendRs: Double): Pair<String, List<ShopItem>> {
+        val budgetLeft = (blob.profile.monthlyFoodBudgetRs - monthFoodSpendRs).coerceAtLeast(0.0)
+        val activeItems = blob.items.filter { it.fillLevel != "EMPTY" && !KitchenEngine.isStapleItem(it) }.take(30)
+            .joinToString(", ") { "${it.name} (${KitchenEngine.formatQty(it.estimatedPortions, it.portionUnit)})" }.ifBlank { "minimal stock" }
+        val strictAvoid = (KitchenDefaults.STRICT_BANNED_FOODS + blob.profile.avoidedFoods).distinct().joinToString(", ")
+        val systemText = """
+            You are Tijori Chef planning a smart Kathmandu solo grocery run.
+            HARD BAN: NEVER include Buff, Pork, or anything in [$strictAvoid].
+            Target monthly food budget: Rs. ${blob.profile.monthlyFoodBudgetRs.toInt()}. Spent MTD: Rs. ${monthFoodSpendRs.toInt()} (~Rs. ${budgetLeft.toInt()} left).
+            Output strict JSON only.
+        """.trimIndent()
+        val userText = """
+            Already stocked: $activeItems.
+            Plan 3-4 practical solo dinners for this week (~${blob.profile.dailyProteinTarget}g protein/day target) and list ONLY the groceries to buy from Kathmandu bazaar/mart with realistic NPR estimates.
+            Respond ONLY with JSON:
+            {
+              "summary": "2 short sentences listing the 3-4 dinners planned and estimated run total.",
+              "items": [
+                {"name": "Chicken Breast", "category": "Meat & Eggs", "quantityHint": "600g (3 solo packs)", "estPriceRs": 360, "reason": "Weekly plan"}
+              ]
+            }
+        """.trimIndent()
+        val res = AiClient.callKitchenWithPriority(systemText, userText, null, true, 2048, false, "HIGH")
+        if (res.text.isNullOrBlank()) throw RuntimeException(res.diagnostic.ifBlank { "AI busy — try again" })
+        val obj = AiClient.parseJsonObjectShared(res.text) ?: throw RuntimeException("Could not parse shop plan")
+        val summary = obj.get("summary")?.asString?.trim().orEmpty().ifBlank { "Planned your weekly grocery run." }
+        val items = obj.getAsJsonArray("items")?.mapIndexedNotNull { idx, el ->
+            val o = el.asJsonObject
+            val nm = o.get("name")?.asString?.trim().orEmpty()
+            if (nm.isBlank()) return@mapIndexedNotNull null
+            val cat = KitchenInventoryCodec.normalizeCategory(o.get("category")?.asString.orEmpty().ifBlank { FoodEconomyEngine.guessKitchenCategory(nm) })
+            val est = try { o.get("estPriceRs")?.asDouble ?: 0.0 } catch (ignored: Exception) { 0.0 }
+            ShopItem(
+                id = "shop_wp_${System.currentTimeMillis()}_$idx",
+                name = nm,
+                category = cat,
+                quantityHint = o.get("quantityHint")?.asString?.trim().orEmpty().ifBlank { "1 pack" },
+                estPriceRs = if (est > 0.0) est else KitchenEngine.defaultEstPriceRs(nm),
+                reason = "Weekly plan",
+                targetZoneId = KitchenEngine.pickDefaultZoneId(nm, cat, blob.zones)
+            )
+        }.orEmpty()
+        return summary to items
+    }
+
     fun analyzeMealPlate(
         imagePath: String?,
         mealHint: String,
@@ -413,41 +426,32 @@ object KitchenAiClient {
     ): MealPhotoAnalysis {
         val hasImage = !imagePath.isNullOrBlank()
         val b64 = if (hasImage) AiClient.compressReceiptToBase64(imagePath!!, maxSide = 1280, quality = 85) else null
-        val activePantry = pantryItems.filter { it.fillLevel != "EMPTY" }
+        val activePantry = pantryItems.filter { it.fillLevel != "EMPTY" && !KitchenEngine.isStapleItem(it) }
         val pantryRef = if (ateOutside || activePantry.isEmpty()) "(Ate outside — do not deduct pantry)"
-        else activePantry.joinToString("\n") { "${it.id}|${it.name}|fill:${it.fillLevel}|~${it.estimatedPortions} ${it.portionUnit}" }
+        else activePantry.joinToString("\n") { "${it.id}|${it.name}|${KitchenEngine.formatQty(it.estimatedPortions, it.portionUnit)}" }
 
         val prompt = """
-            Estimate nutrition for a solo Nepali meal for a 170cm 75kg man cutting visceral/lower-belly fat.
-            Never suggest buff or pork in feedback or swaps.
-            User note / dish hint: "${mealHint.ifBlank { "See photo" }}".
-            Ate outside (restaurant/canteen): $ateOutside.
-
-            CURRENT HOME PANTRY (only propose deductions if ateOutside=false and item clearly used):
+            Estimate calories & protein for a solo Nepali meal.
+            Never suggest buff or pork.
+            User note: "${mealHint.ifBlank { "See photo" }}". Ate outside: $ateOutside.
+            ACTIVE HOME PANTRY:
             $pantryRef
 
-            Respond ONLY with valid JSON (no markdown):
+            Respond ONLY with valid JSON:
             {
-              "title": "Short meal title (e.g. Air-Fried Chicken & Rayo ko Saag)",
+              "title": "Short meal title",
               "slot": "Morning|Lunch / Khaja|Dinner",
               "kcal": 480,
-              "proteinG": 42,
-              "carbsG": 30,
-              "fatG": 16,
-              "fiberG": 6,
-              "feedback": "1 concise encouraging/honest sentence on protein, oil & visceral fat impact",
+              "proteinG": 38,
+              "feedback": "1 short honest line on protein & portion.",
               "deductions": [
-                {"pantryItemId": "exact_id_from_list", "pantryItemName": "Name", "portionsUsed": 1, "nextFill": "FULL|THREE_QUARTER|HALF|LOW|EMPTY"}
+                {"pantryItemId": "exact_id", "pantryItemName": "Name", "portionsUsed": 1, "nextFill": "FULL|THREE_QUARTER|HALF|LOW|EMPTY"}
               ]
             }
-            Rules:
-            - Be realistic with Nepali restaurant/canteen oil & calories (e.g. momo/chowmein/biryani have higher oil/carbs).
-            - If ateOutside=true, return "deductions": [].
-            - Only use exact pantryItemId values from CURRENT HOME PANTRY.
         """.trimIndent()
 
         val res = AiClient.callKitchenWithPriority(
-            systemText = "You accurately estimate Nepali meal calories, protein, macros, and home pantry usage in strict JSON.",
+            systemText = "You accurately estimate Nepali meal calories, protein, and Active pantry deductions into strict JSON.",
             userText = prompt,
             imageB64 = b64,
             expectJson = true,
@@ -455,11 +459,8 @@ object KitchenAiClient {
             isVision = hasImage,
             thinkingLevel = null
         )
-        if (res.text.isNullOrBlank()) {
-            throw RuntimeException(res.diagnostic.ifBlank { "Meal analyzer busy — try again" })
-        }
-        val o = AiClient.parseJsonObjectShared(res.text)
-            ?: throw RuntimeException("Could not parse meal analysis (${res.modelLabel})")
+        if (res.text.isNullOrBlank()) throw RuntimeException(res.diagnostic.ifBlank { "Gemini multimodal busy — try again" })
+        val o = AiClient.parseJsonObjectShared(res.text) ?: throw RuntimeException("Could not parse meal analysis")
         val byId = activePantry.associateBy { it.id }
         val deds = if (ateOutside) emptyList() else {
             o.getAsJsonArray("deductions")?.mapNotNull { del ->
@@ -475,7 +476,7 @@ object KitchenAiClient {
                     pantryItemName = matched.name,
                     currentFill = matched.fillLevel,
                     nextFill = nextFill,
-                    portionsUsed = (d.get("portionsUsed")?.asInt ?: 1).coerceIn(1, 10),
+                    portionsUsed = (d.get("portionsUsed")?.asInt ?: KitchenEngine.defaultDeductionStep(matched)).coerceIn(1, 500),
                     selected = true
                 )
             }.orEmpty()
@@ -485,19 +486,12 @@ object KitchenAiClient {
             slot = o.get("slot")?.asString?.trim().orEmpty().ifBlank { defaultSlotForClock() },
             kcal = (o.get("kcal")?.asInt ?: 400).coerceIn(10, 2500),
             proteinG = (o.get("proteinG")?.asInt ?: 20).coerceIn(0, 180),
-            carbsG = (o.get("carbsG")?.asInt ?: 35).coerceIn(0, 300),
-            fatG = (o.get("fatG")?.asInt ?: 14).coerceIn(0, 150),
-            fiberG = (o.get("fiberG")?.asInt ?: 5).coerceIn(0, 60),
             feedback = o.get("feedback")?.asString?.trim().orEmpty(),
             modelUsed = res.modelLabel,
             deductions = deds
         )
     }
 
-    /**
-     * Rebalances / swaps ONLY one meal slot (e.g. "Adjust Tonight" or Panic Swap preset)
-     * without regenerating all 4 days.
-     */
     fun adjustSingleMeal(
         blob: KitchenStateBlob,
         targetSlot: String,
@@ -509,91 +503,38 @@ object KitchenAiClient {
         val zoneNameById = blob.zones.associate { it.id to it.name }
         val activeItems = blob.items.filter { it.fillLevel != "EMPTY" }.take(35)
         val pantryLines = activeItems.joinToString("\n") {
-            val z = zoneNameById[it.zoneId] ?: "Kitchen"
-            "${it.name}|$z|${it.fillLevel}|~${it.estimatedPortions} ${it.portionUnit}"
+            "${it.name}|${zoneNameById[it.zoneId] ?: "Kitchen"}|${KitchenEngine.formatQty(it.estimatedPortions, it.portionUnit)}"
         }.ifBlank { "(Starter pantry)" }
-        val gearLines = buildList {
-            if (blob.profile.equipment.isNotEmpty()) add("Appliances: ${blob.profile.equipment.joinToString(", ")}")
-            blob.utensils.forEach { add("${it.name} (${it.size} x${it.count}${if (it.note.isNotBlank()) ", ${it.note}" else ""})") }
-        }.joinToString("\n").ifBlank { "Air Fryer, Frying Pan" }
+        val gearLines = (blob.profile.equipment + blob.utensils.map { it.name }).distinct().joinToString(", ").ifBlank { "Air Fryer, Frying Pan" }
         val strictAvoid = (KitchenDefaults.STRICT_BANNED_FOODS + blob.profile.avoidedFoods).distinct().joinToString(", ")
 
         val systemText = """
-            You are Tijori Chef — solo Nepali nutritionist in Kathmandu.
-            HARD BAN: NEVER include Buff, Pork, or anything in [$strictAvoid].
-            Solo portions ONLY (1 person), NO kitchen scale — use Nepali/eyeball measures (1 kachaura, 1 mutthi, 1 tsp, 2 eggs).
-            Use ONLY available vada & gear. Output strict JSON (no markdown fences).
+            You are Tijori Chef — solo Nepali cooking co-pilot in Kathmandu.
+            HARD BAN: NEVER include Buff, Pork, or anything in [$strictAvoid]. Mutton is Weekend / Rare only.
+            Solo eyeball measures only (no kitchen scale). Strict JSON only.
         """.trimIndent()
         val userText = """
-            Replace ONLY the "$targetSlot" meal for today ($today).
-            Swap / rebalance reason: "$reason".
-            Target macros for THIS meal: ~${targetKcal.coerceIn(150, 1200)} kcal, ~${targetProteinG.coerceIn(10, 100)}g protein.
-            Available vada & gear:
-            $gearLines
-            Current pantry:
-            $pantryLines
-
-            Respond ONLY with valid JSON:
+            Replace the "$targetSlot" meal for today ($today). Reason: "$reason".
+            Target: ~${targetKcal.coerceIn(150, 1200)} kcal, ~${targetProteinG.coerceIn(10, 100)}g protein.
+            Gear & vada: $gearLines
+            Pantry: $pantryLines
+            Respond ONLY with JSON:
             {
-              "slot": "$targetSlot",
-              "title": "Appetizing dish name",
-              "cookMinutes": 15,
-              "gearBadge": ["Air Fryer"],
-              "vesselsUsed": ["Air Fryer basket", "Mixing bowl"],
-              "prepAhead": "",
-              "kcal": $targetKcal,
-              "proteinG": $targetProteinG,
-              "carbsG": 32,
-              "fatG": 14,
-              "fiberG": 6,
-              "visceralFatWhy": "1 concise sentence",
-              "expiryRescue": "",
-              "ingredients": ["1 fist chicken breast", "1 tsp mustard oil"],
+              "slot": "$targetSlot", "title": "Dish name", "cookMinutes": 15,
+              "gearBadge": ["Air Fryer"], "vesselsUsed": ["Air Fryer basket"], "prepAhead": "",
+              "kcal": $targetKcal, "proteinG": $targetProteinG, "expiryRescue": "",
+              "ingredients": ["1 solo chicken pack (~200g)", "1 tsp oil"],
               "steps": ["Step 1...", "Air fry 12 min at 190°C..."],
-              "usesPantryNames": ["Chicken Breast"]
+              "usesPantryNames": ["Chicken"]
             }
         """.trimIndent()
-
-        val res = AiClient.callKitchenWithPriority(
-            systemText = systemText,
-            userText = userText,
-            imageB64 = null,
-            expectJson = true,
-            maxTokens = 2048,
-            isVision = false,
-            thinkingLevel = "HIGH"
-        )
+        val res = AiClient.callKitchenWithPriority(systemText, userText, null, true, 2048, false, "HIGH")
         if (res.text.isNullOrBlank()) throw RuntimeException(res.diagnostic.ifBlank { "AI busy — try again" })
-        val m = AiClient.parseJsonObjectShared(res.text)
-            ?: throw RuntimeException("Could not parse swapped meal (${res.modelLabel})")
-        val legacyGear = m.get("gear")?.asString?.trim().orEmpty()
-        val cleanBadges = KitchenEngine.sanitizeGearBadge(readStrList(m, "gearBadge"), legacyGear)
-        val rawVessels = readStrList(m, "vesselsUsed")
-        return MealSlotPlan(
-            slot = KitchenEngine.normalizeSlot(m.get("slot")?.asString?.trim().orEmpty().ifBlank { targetSlot }),
-            title = m.get("title")?.asString?.trim().orEmpty().ifBlank { "Quick High-Protein $targetSlot" },
-            cookMinutes = (m.get("cookMinutes")?.asInt ?: 15).coerceIn(1, 90),
-            gear = cleanBadges.joinToString(", "),
-            gearBadge = cleanBadges,
-            vesselsUsed = rawVessels.ifEmpty { legacyGear.split(",", "+").map { it.trim() }.filter { it.isNotBlank() } },
-            prepAhead = m.get("prepAhead")?.asString?.trim().orEmpty(),
-            kcal = (m.get("kcal")?.asInt ?: targetKcal).coerceIn(50, 1500),
-            proteinG = (m.get("proteinG")?.asInt ?: targetProteinG).coerceIn(0, 150),
-            carbsG = (m.get("carbsG")?.asInt ?: 32).coerceIn(0, 200),
-            fatG = (m.get("fatG")?.asInt ?: 14).coerceIn(0, 100),
-            fiberG = (m.get("fiberG")?.asInt ?: 6).coerceIn(0, 50),
-            visceralFatWhy = m.get("visceralFatWhy")?.asString?.trim().orEmpty(),
-            expiryRescue = m.get("expiryRescue")?.asString?.trim().orEmpty(),
-            ingredients = readStrList(m, "ingredients"),
-            steps = readStrList(m, "steps"),
-            usesPantryNames = readStrList(m, "usesPantryNames")
-        )
+        val m = AiClient.parseJsonObjectShared(res.text) ?: throw RuntimeException("Could not parse swapped meal")
+        return parseMealSlotPlan(m, fallbackSlot = targetSlot, fallbackKcal = targetKcal, fallbackProt = targetProteinG)
+            ?: throw RuntimeException("Empty meal returned")
     }
 
-    /**
-     * Multimodal Actionable Kitchen Co-Pilot Chat (Text + Audio M4A/AAC + Plate/Receipt Photo).
-     * Returns a concise reply + optional structured 1-tap action cards (LOG_MEAL, UPDATE_PANTRY, ADD_SHOP_ITEMS, SWAP_MEAL).
-     */
     fun sendKitchenChat(
         blob: KitchenStateBlob,
         userText: String,
@@ -610,14 +551,14 @@ object KitchenAiClient {
         val remKcal = (blob.profile.dailyKcalTarget - eatenKcal).coerceAtLeast(0)
         val remProt = (blob.profile.dailyProteinTarget - eatenProt).coerceAtLeast(0)
         val zoneNames = blob.zones.associate { it.id to it.name }
-        val activeItems = blob.items.filter { it.fillLevel != "EMPTY" }.take(45)
+        val activeItems = blob.items.filter { it.fillLevel != "EMPTY" && !KitchenEngine.isStapleItem(it) }.take(40)
+        val stapleNames = blob.items.filter { it.fillLevel != "EMPTY" && KitchenEngine.isStapleItem(it) }.map { it.name }.take(25).joinToString(", ")
         val expiring = KitchenEngine.computeExpiringSoon(blob.items, today).take(8).joinToString(", ") { it.shortLabel }.ifBlank { "none" }
-        val pantrySummary = activeItems.joinToString("; ") {
-            "${it.name}(${zoneNames[it.zoneId] ?: "K"},${it.fillLevel},~${it.estimatedPortions})"
+        val activeSummary = activeItems.joinToString("; ") {
+            "${it.name}(${zoneNames[it.zoneId] ?: "K"},${KitchenEngine.formatQty(it.estimatedPortions, it.portionUnit)})"
         }.ifBlank { "empty" }
-        val vadaSummary = (blob.profile.equipment + blob.utensils.map { it.name }).distinct().take(18).joinToString(", ")
-        val planDay = KitchenEngine.selectDayPlan(blob.mealPlan, todayStr)
-        val planSummary = planDay?.meals?.joinToString(" | ") { "${it.slot}: ${it.title} (${it.kcal}kcal/${it.proteinG}gP)" } ?: "none"
+        val vadaSummary = (blob.profile.equipment + blob.utensils.map { it.name }).distinct().take(20).joinToString(", ")
+        val tonightSummary = KitchenEngine.computeTonightOptions(blob, todayStr).mapIndexed { i, m -> "#${i + 1} ${m.title} (${m.cookMinutes}m)" }.joinToString(" | ")
         val logsSummary = todayLogs.joinToString("; ") { "${it.slot}: ${it.title} (${it.kcal}kcal/${it.proteinG}gP)" }.ifBlank { "none" }
         val strictAvoid = (KitchenDefaults.STRICT_BANNED_FOODS + blob.profile.avoidedFoods).distinct().joinToString(", ")
         val historyText = recentTurns.takeLast(6).joinToString("\n") { "${it.role.uppercase()}: ${it.text.take(180)}" }
@@ -625,11 +566,13 @@ object KitchenAiClient {
         val imgB64 = if (!imagePath.isNullOrBlank()) AiClient.compressReceiptToBase64(imagePath, maxSide = 1400, quality = 86) else null
 
         val systemText = """
-            You are Tijori Kitchen Chat — a concise, practical Nepali-English cooking & nutrition co-pilot for a solo man (170cm, ${blob.profile.weightKg}kg, 9 AM–6 PM job, home ~7 PM, cold winter mornings) in Kathmandu.
-            You understand mixed Nepali-English words fluently (chiura, aalu, dalmoth, besar, kachaura, mutthi, momo, sattu, bheli, jwano, dahi, saag, vada).
-            HARD BAN: NEVER suggest Buff, Pork, or anything in [$strictAvoid].
+            You are Tijori Kitchen Chat — a concise, practical Nepali-English cooking co-pilot for a solo man (9 AM–6 PM job, home ~7 PM, cold winter mornings) in Kathmandu.
+            You understand mixed Nepanglish fluently (chiura, aalu, dalmoth, besar, kachaura, mutthi, momo, sattu, bheli, jwano, dahi, saag, vada).
+            HARD BAN: NEVER suggest Buff, Pork, or anything in [$strictAvoid]. Mutton is Weekend / Rare only.
             Keep replies short (2–4 crisp sentences max, spoken-friendly, no markdown asterisks).
-            Whenever the user mentions eating a meal, buying/finishing groceries, needing to buy something, or wanting to swap tonight's dinner, include the appropriate structured card(s) in "actions" so he can apply them in 1 tap!
+            Whenever the user mentions eating a meal, buying/finishing groceries, needing to buy something, or swapping one of Tonight's 3 options, include action card(s) in "actions".
+            For LOG_MEAL, ALWAYS populate "usesPantryNames" with Active items consumed (if ateOutside=false) so Tijori can auto-deduct them!
+            For UPDATE_PANTRY, use real units ("pieces" for eggs, "g"/"packs" for chicken, "cups"/"ml" for milk/curd, "bunch" for greens) and "Freezer" zone for frozen chicken.
             Respond ONLY with valid JSON.
         """.trimIndent()
 
@@ -637,11 +580,12 @@ object KitchenAiClient {
             LIVE KITCHEN CONTEXT ($todayStr):
             - Remaining today: $remKcal kcal left (of ${blob.profile.dailyKcalTarget}), $remProt g P left (of ${blob.profile.dailyProteinTarget}).
             - Logged today: $logsSummary
-            - Active plan today: $planSummary
+            - Tonight's 3 options: $tonightSummary
             - Expiring soon: $expiring
-            - Pantry: $pantrySummary
+            - Active pantry: $activeSummary
+            - Background staples (spices/oils): $stapleNames
             - Gear & Vada: $vadaSummary
-            - Recent conversation:
+            - Recent chat:
             $historyText
 
             USER INPUT: ${userText.ifBlank { if (audioB64 != null) "(Listen to the attached voice note in Nepali/English and respond accurately!)" else "(Inspect the attached plate or grocery photo and propose the right action card!)" }}
@@ -650,41 +594,37 @@ object KitchenAiClient {
             {
               "reply": "Short helpful reply (2-4 crisp sentences, no markdown).",
               "actions": [
-                // Include 0 or more of these action shapes as relevant:
                 {
                   "type": "LOG_MEAL",
-                  "summary": "Canteen Chana Aalu + 2x Omelette · 520 kcal · 24g P",
-                  "mealTitle": "Canteen Chana Aalu + 2x Omelette",
+                  "summary": "Dish · 460 kcal · 38g P",
+                  "mealTitle": "Dish",
                   "mealSlot": "Morning|Lunch / Khaja|Dinner",
-                  "kcal": 520, "proteinG": 24, "carbsG": 46, "fatG": 24, "fiberG": 7,
-                  "ateOutside": true
+                  "kcal": 460, "proteinG": 38, "ateOutside": false,
+                  "usesPantryNames": ["Chicken", "Eggs"]
                 },
                 {
                   "type": "UPDATE_PANTRY",
                   "summary": "Add Chicken & Eggs; mark Milk Empty",
                   "pantryUpdates": [
-                    {"name": "Chicken Breast", "action": "ADD_OR_RESTOCK", "fillLevel": "FULL", "category": "Meat & Eggs", "zoneHint": "Freezer", "portions": 4},
-                    {"name": "Milk", "action": "MARK_EMPTY", "fillLevel": "EMPTY", "category": "Dairy & Other", "zoneHint": "Fridge", "portions": 0}
+                    {"name": "Chicken Breast", "action": "ADD_OR_RESTOCK", "fillLevel": "FULL", "category": "Meat & Eggs", "zoneHint": "Freezer", "portions": 4, "portionUnit": "packs"},
+                    {"name": "Eggs", "action": "ADD_OR_RESTOCK", "fillLevel": "FULL", "category": "Meat & Eggs", "zoneHint": "Fridge", "portions": 12, "portionUnit": "pieces"}
                   ]
                 },
                 {
                   "type": "ADD_SHOP_ITEMS",
-                  "summary": "Add Curd & Onions to Buy List",
-                  "shopItems": [
-                    {"name": "Curd", "category": "Dairy & Other", "quantityHint": "500g", "reason": "Chat"}
-                  ]
+                  "summary": "Add Curd to Buy List",
+                  "shopItems": [{"name": "Curd", "category": "Dairy & Other", "quantityHint": "500g", "estPriceRs": 120, "reason": "Chat"}]
                 },
                 {
-                  "type": "SWAP_MEAL",
-                  "summary": "Swap Dinner → Air Fryer Chicken Sekuwa (15m)",
-                  "mealSlot": "Dinner",
+                  "type": "SWAP_TONIGHT",
+                  "swapIndex": 0,
+                  "summary": "Swap Tonight #1 → Air Fryer Chicken Sekuwa (15m)",
                   "swapMeal": {
                     "slot": "Dinner", "title": "Air Fryer Chicken Sekuwa", "cookMinutes": 15,
-                    "gearBadge": ["Air Fryer"], "vesselsUsed": ["Air Fryer basket", "Mixing bowl"],
-                    "prepAhead": "", "kcal": 460, "proteinG": 44, "carbsG": 14, "fatG": 22, "fiberG": 3,
-                    "visceralFatWhy": "High protein, minimal oil.", "expiryRescue": "",
-                    "ingredients": ["1 fist chicken", "1 tsp mustard oil"],
-                    "steps": ["Toss chicken with spices and oil.", "Air fry 14 min at 190°C."],
+                    "gearBadge": ["Air Fryer"], "vesselsUsed": ["Air Fryer basket"],
+                    "prepAhead": "", "kcal": 460, "proteinG": 42, "expiryRescue": "",
+                    "ingredients": ["1 solo chicken pack (~200g)", "1 tsp mustard oil"],
+                    "steps": ["Toss chicken with spices.", "Air fry 12 min at 190°C."],
                     "usesPantryNames": ["Chicken"]
                   }
                 }
@@ -692,26 +632,22 @@ object KitchenAiClient {
             }
         """.trimIndent()
 
+        val hasMedia = imgB64 != null || !audioB64.isNullOrBlank()
         val res = AiClient.callKitchenWithPriority(
             systemText = systemText,
             userText = prompt,
             imageB64 = imgB64,
             expectJson = true,
             maxTokens = 3072,
-            isVision = imgB64 != null,
+            isVision = hasMedia,
             thinkingLevel = null,
             audioB64 = audioB64,
             audioMimeType = audioMimeType
         )
-        if (res.text.isNullOrBlank()) {
-            throw RuntimeException(res.diagnostic.ifBlank { "Kitchen Chat AI busy — try again" })
-        }
+        if (res.text.isNullOrBlank()) throw RuntimeException(res.diagnostic.ifBlank { "Kitchen Chat AI busy — try again" })
         return KitchenEngine.parseKitchenChatResponse(res.text, res.modelLabel)
     }
 
-    /**
-     * Short hands-free spoken answer for Cook Mode voice Q&A.
-     */
     fun askChefVoiceQuestion(
         meal: MealSlotPlan,
         question: String,
@@ -733,20 +669,51 @@ object KitchenAiClient {
             imageB64 = null,
             expectJson = true,
             maxTokens = 512,
-            isVision = false,
+            isVision = !audioB64.isNullOrBlank(),
             thinkingLevel = null,
             audioB64 = audioB64,
             audioMimeType = audioMimeType
         )
-        val raw = res.text ?: return "I couldn't reach the chef right now. Try checking the step timer or try again."
+        val raw = res.text ?: return "Couldn't reach the chef right now — check the step timer or try again."
         val obj = AiClient.parseJsonObjectShared(raw)
-        return obj?.get("answer")?.asString?.trim()?.takeIf { it.isNotBlank() }
-            ?: raw.take(220)
+        return obj?.get("answer")?.asString?.trim()?.takeIf { it.isNotBlank() } ?: raw.take(220)
     }
 
     fun defaultSlotForClock(): String {
         val now = java.time.LocalTime.now()
         return KitchenEngine.timeWindowSlot(now.hour, now.minute)
+    }
+
+    private fun parseMealSlotPlan(
+        m: JsonObject,
+        fallbackSlot: String = "Dinner",
+        fallbackKcal: Int = 460,
+        fallbackProt: Int = 34
+    ): MealSlotPlan? {
+        val title = m.get("title")?.asString?.trim().orEmpty()
+        if (title.isBlank()) return null
+        val legacyGear = m.get("gear")?.asString?.trim().orEmpty()
+        val rawBadges = readStrList(m, "gearBadge")
+        val rawVessels = readStrList(m, "vesselsUsed")
+        val cleanBadges = KitchenEngine.sanitizeGearBadge(rawBadges, legacyGear)
+        val vessels = rawVessels.ifEmpty {
+            legacyGear.split(",", "+").map { it.trim() }.filter { it.isNotBlank() }
+        }
+        return MealSlotPlan(
+            slot = KitchenEngine.normalizeSlot(m.get("slot")?.asString?.trim().orEmpty().ifBlank { fallbackSlot }),
+            title = title,
+            cookMinutes = (m.get("cookMinutes")?.asInt ?: 15).coerceIn(1, 90),
+            gear = cleanBadges.joinToString(", "),
+            gearBadge = cleanBadges,
+            vesselsUsed = vessels,
+            prepAhead = m.get("prepAhead")?.asString?.trim().orEmpty(),
+            kcal = (m.get("kcal")?.asInt ?: fallbackKcal).coerceIn(50, 1500),
+            proteinG = (m.get("proteinG")?.asInt ?: fallbackProt).coerceIn(0, 150),
+            expiryRescue = m.get("expiryRescue")?.asString?.trim().orEmpty(),
+            ingredients = readStrList(m, "ingredients"),
+            steps = readStrList(m, "steps"),
+            usesPantryNames = readStrList(m, "usesPantryNames")
+        )
     }
 
     private fun readStrList(o: JsonObject, key: String): List<String> {

@@ -34,10 +34,12 @@ object AiClient {
     private const val DEFAULT_GEMINI_KEY = "AQ.Ab8RN6JmuqPFYWKL_lgMKXTka2j76dsdxlC03HR5o0okloP5Xg"
     private const val DEFAULT_OPENROUTER_KEY = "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"
     private const val OR_URL = "https://openrouter.ai/api/v1/chat/completions"
+    private const val XAI_URL = "https://api.x.ai/v1/chat/completions"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val gson = Gson()
     private val chatHistory = mutableListOf<Pair<String, String>>()
 
+    @Volatile private var apiKeyEntries: List<ApiKeyEntry> = emptyList()
     @Volatile private var userGeminiKeys: List<String> = emptyList()
     @Volatile private var userOpenRouterKey: String = ""
     @Volatile private var kitchenGeminiKeys: List<String> = emptyList()
@@ -45,27 +47,52 @@ object AiClient {
     @Volatile var lastAnalysisDiagnostic: String = ""
     @Volatile var lastKitchenDiagnostic: String = ""
 
+    fun configureApiKeys(entries: List<ApiKeyEntry>) {
+        apiKeyEntries = entries.filter { it.apiKey.isNotBlank() }
+        userGeminiKeys = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.GEMINI)
+        userOpenRouterKey = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.OPENROUTER).firstOrNull().orEmpty()
+        kitchenGeminiKeys = userGeminiKeys
+        kitchenOpenRouterKey = userOpenRouterKey
+    }
+
     fun configureKeys(geminiKeys: List<String>, openRouterKey: String) {
         userGeminiKeys = geminiKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         userOpenRouterKey = openRouterKey.trim()
     }
 
     fun getEffectiveGeminiKeys(): List<String> {
-        return if (userGeminiKeys.isNotEmpty()) userGeminiKeys else listOf(DEFAULT_GEMINI_KEY)
+        val fromPool = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.GEMINI)
+        return when {
+            fromPool.isNotEmpty() -> fromPool
+            userGeminiKeys.isNotEmpty() -> userGeminiKeys
+            else -> listOf(DEFAULT_GEMINI_KEY)
+        }
     }
 
-    fun getEffectiveOpenRouterKey(): String = userOpenRouterKey.ifBlank { DEFAULT_OPENROUTER_KEY }
+    fun getEffectiveOpenRouterKey(): String {
+        val fromPool = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.OPENROUTER)
+        return fromPool.firstOrNull() ?: userOpenRouterKey.ifBlank { DEFAULT_OPENROUTER_KEY }
+    }
 
     fun configureKitchenKeys(geminiKeys: List<String>, openRouterKey: String) {
         kitchenGeminiKeys = geminiKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         kitchenOpenRouterKey = openRouterKey.trim()
     }
 
-    fun getEffectiveKitchenGeminiKeys(): List<String> =
-        AiModelRouter.buildUnifiedGeminiPool(kitchenGeminiKeys, userGeminiKeys, DEFAULT_GEMINI_KEY)
+    fun getEffectiveKitchenGeminiKeys(): List<String> {
+        val fromPool = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.GEMINI)
+        return if (fromPool.isNotEmpty()) fromPool
+        else AiModelRouter.buildUnifiedGeminiPool(kitchenGeminiKeys, userGeminiKeys, DEFAULT_GEMINI_KEY)
+    }
 
-    fun getEffectiveKitchenOpenRouterKeys(): List<String> =
-        AiModelRouter.buildUnifiedOpenRouterPool(kitchenOpenRouterKey, userOpenRouterKey, DEFAULT_OPENROUTER_KEY)
+    fun getEffectiveKitchenOpenRouterKeys(): List<String> {
+        val fromPool = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.OPENROUTER)
+        return if (fromPool.isNotEmpty()) fromPool
+        else AiModelRouter.buildUnifiedOpenRouterPool(kitchenOpenRouterKey, userOpenRouterKey, DEFAULT_OPENROUTER_KEY)
+    }
+
+    fun getEffectiveXaiKeys(): List<String> =
+        AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.XAI)
 
     fun getEffectiveKitchenOpenRouterKey(): String =
         getEffectiveKitchenOpenRouterKeys().firstOrNull().orEmpty()
@@ -73,7 +100,12 @@ object AiClient {
     fun getUnifiedKeyPoolSummary(): String {
         val g = getEffectiveKitchenGeminiKeys().size
         val o = getEffectiveKitchenOpenRouterKeys().size
-        return "$g Gemini + $o OpenRouter keys pooled"
+        val x = getEffectiveXaiKeys().size
+        return buildList {
+            add("$g Gemini")
+            if (o > 0) add("$o OpenRouter")
+            if (x > 0) add("$x xAI")
+        }.joinToString(" · ") + " enabled"
     }
 
     fun clearChatHistory() { chatHistory.clear() }
@@ -874,6 +906,49 @@ object AiClient {
         val diagnostic: String
     )
 
+    private fun callXai(
+        apiKey: String,
+        model: String,
+        systemText: String?,
+        userText: String,
+        expectJson: Boolean = true,
+        maxTokens: Int = 4000
+    ): Pair<String?, String> {
+        val messages = JsonArray()
+        if (!systemText.isNullOrBlank()) {
+            messages.add(JsonObject().apply {
+                addProperty("role", "system")
+                addProperty("content", systemText)
+            })
+        }
+        messages.add(JsonObject().apply {
+            addProperty("role", "user")
+            addProperty("content", userText)
+        })
+        val payload = JsonObject().apply {
+            addProperty("model", model)
+            add("messages", messages)
+            addProperty("temperature", 0.2)
+            addProperty("max_tokens", maxTokens)
+            if (expectJson) {
+                add("response_format", JsonObject().apply { addProperty("type", "json_object") })
+            }
+        }
+        val req = Request.Builder()
+            .url(XAI_URL)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().use { res ->
+            val body = res.body?.string().orEmpty()
+            if (!res.isSuccessful) return null to "xAI HTTP ${res.code}"
+            val root = JsonParser.parseString(body).asJsonObject
+            val txt = root.getAsJsonArray("choices")?.firstOrNull()?.asJsonObject
+                ?.getAsJsonObject("message")?.get("content")?.asString
+            return txt to "OK"
+        }
+    }
+
     internal fun callSingleCandidate(
         cand: KeyModelCandidate,
         systemText: String?,
@@ -885,45 +960,68 @@ object AiClient {
         audioB64: String? = null,
         audioMimeType: String = "audio/mp4"
     ): Pair<String?, String> {
-        return if (cand.provider == "gemini") {
-            val (text, diag) = callGemini(
-                apiKey = cand.apiKey,
-                model = cand.model,
-                systemText = systemText,
-                userText = userText,
-                imageB64 = imageB64,
-                expectJson = expectJson,
-                maxTokens = maxTokens,
-                thinkingLevel = thinkingLevel,
-                audioB64 = audioB64,
-                audioMimeType = audioMimeType
-            )
-            if (!text.isNullOrBlank()) {
-                AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
-                text to diag
-            } else {
-                if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
-                else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
-                null to "uKey#${cand.keyIndex + 1}: $diag"
+        val hasMedia = !imageB64.isNullOrBlank() || !audioB64.isNullOrBlank()
+        return when (cand.provider) {
+            "gemini" -> {
+                val (text, diag) = callGemini(
+                    apiKey = cand.apiKey,
+                    model = cand.model,
+                    systemText = systemText,
+                    userText = userText,
+                    imageB64 = imageB64,
+                    expectJson = expectJson,
+                    maxTokens = maxTokens,
+                    thinkingLevel = thinkingLevel,
+                    audioB64 = audioB64,
+                    audioMimeType = audioMimeType
+                )
+                if (!text.isNullOrBlank()) {
+                    AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                    text to diag
+                } else {
+                    if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                    else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                    null to "uKey#${cand.keyIndex + 1}: $diag"
+                }
             }
-        } else {
-            if (!audioB64.isNullOrBlank()) return null to "Audio skipped on non-Gemini provider"
-            val (text, diag) = callOpenRouter(
-                apiKey = cand.apiKey,
-                model = cand.model,
-                systemText = systemText,
-                userText = userText,
-                imageB64 = imageB64,
-                expectJson = expectJson,
-                maxTokens = maxTokens
-            )
-            if (!text.isNullOrBlank()) {
-                AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
-                text to diag
-            } else {
-                if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
-                else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
-                null to "OR#${(-cand.keyIndex - 99)}: $diag"
+            "xai" -> {
+                if (hasMedia) return null to "Media skipped on text-only xAI provider"
+                val (text, diag) = callXai(
+                    apiKey = cand.apiKey,
+                    model = cand.model,
+                    systemText = systemText,
+                    userText = userText,
+                    expectJson = expectJson,
+                    maxTokens = maxTokens
+                )
+                if (!text.isNullOrBlank()) {
+                    AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                    text to diag
+                } else {
+                    if (diag.contains("429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                    else if (diag.contains("503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                    null to "xAI#${(-cand.keyIndex - 199)}: $diag"
+                }
+            }
+            else -> {
+                if (hasMedia) return null to "Media skipped on non-Gemini provider"
+                val (text, diag) = callOpenRouter(
+                    apiKey = cand.apiKey,
+                    model = cand.model,
+                    systemText = systemText,
+                    userText = userText,
+                    imageB64 = null,
+                    expectJson = expectJson,
+                    maxTokens = maxTokens
+                )
+                if (!text.isNullOrBlank()) {
+                    AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                    text to diag
+                } else {
+                    if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                    else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                    null to "OR#${(-cand.keyIndex - 99)}: $diag"
+                }
             }
         }
     }
@@ -939,12 +1037,14 @@ object AiClient {
         audioB64: String? = null,
         audioMimeType: String = "audio/mp4"
     ): KitchenAiCallResult {
-        val baseChain = if (isVision) AiModelRouter.KITCHEN_VISION_CHAIN else AiModelRouter.KITCHEN_FLAGSHIP_CHAIN
-        val chain = if (!audioB64.isNullOrBlank()) baseChain.filter { it.first == "gemini" } else baseChain
+        val hasMedia = isVision || !imageB64.isNullOrBlank() || !audioB64.isNullOrBlank()
+        val chain = if (hasMedia) AiModelRouter.KITCHEN_MULTIMODAL_CHAIN else AiModelRouter.KITCHEN_FLAGSHIP_CHAIN
         val candidates = AiModelRouter.buildKitchenPriorityPlan(
             geminiPool = getEffectiveKitchenGeminiKeys(),
-            openRouterPool = if (!audioB64.isNullOrBlank()) emptyList() else getEffectiveKitchenOpenRouterKeys(),
-            chain = chain
+            openRouterPool = getEffectiveKitchenOpenRouterKeys(),
+            chain = chain,
+            xaiPool = getEffectiveXaiKeys(),
+            hasMedia = hasMedia
         )
         var lastDiag = "No API keys available"
         val trace = mutableListOf<String>()
