@@ -67,25 +67,23 @@ object AiModelRouter {
 
     /**
      * Fast interactive Kitchen Chat Multimodal Chain (image(s) or audio attached):
-     * Strictly Gemini-only, prioritizes fast low-latency multimodal models over slow heavyweight defaults.
+     * Strictly Gemini-only free-tier capable models (no paid-only gemini-4-neon).
      */
     val KITCHEN_CHAT_MULTIMODAL_CHAIN: List<Pair<String, String>> = listOf(
         "gemini" to "gemini-4-hydrogen",
+        "gemini" to "gemini-helium",
         "gemini" to "gemini-3.5-flash-lite",
-        "gemini" to "gemini-4-neon",
-        "gemini" to "gemini-3.1-flash-lite",
-        "gemini" to "gemini-helium"
+        "gemini" to "gemini-3.1-flash-lite"
     )
 
     /**
-     * Fast interactive Kitchen Chat Text Chain: snappy low-latency replies with smart fallback.
+     * Fast interactive Kitchen Chat Text Chain: free-tier capable models only (no paid-only gemini-4-neon).
      */
     val KITCHEN_CHAT_TEXT_CHAIN: List<Pair<String, String>> = listOf(
         "gemini" to "gemini-4-hydrogen",
+        "gemini" to "gemini-helium",
         "gemini" to "gemini-3.5-flash-lite",
         "gemini" to "gemini-3.1-flash-lite",
-        "gemini" to "gemini-4-neon",
-        "gemini" to "gemini-helium",
         "openrouter" to "google/gemma-4-31b-it:free",
         "xai" to "grok-3-mini"
     )
@@ -112,11 +110,90 @@ object AiModelRouter {
     private val dailyUsageCounts = ConcurrentHashMap<String, Int>()
     private val cooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val workingGatewayByKey = ConcurrentHashMap<String, String>()
+    @Volatile private var lastWorkingText: Triple<String, String, String>? = null       // (provider, keyId, model)
+    @Volatile private var lastWorkingMultimodal: Triple<String, String, String>? = null // (provider, keyId, model)
+    @Volatile private var onPersistState: ((String) -> Unit)? = null
+
+    fun attachPersistenceListener(listener: (String) -> Unit) {
+        onPersistState = listener
+    }
+
+    fun keyIdFor(apiKey: String): String {
+        val clean = apiKey.trim()
+        return if (clean.length <= 8) clean.hashCode().toString() else clean.takeLast(8)
+    }
+
+    fun recordLastWorking(isMultimodal: Boolean, provider: String, apiKey: String, model: String) {
+        if (provider.isBlank() || apiKey.isBlank() || model.isBlank()) return
+        val entry = Triple(provider, keyIdFor(apiKey), model)
+        if (isMultimodal) lastWorkingMultimodal = entry else lastWorkingText = entry
+        persistNow()
+    }
+
+    fun getLastWorking(isMultimodal: Boolean): Triple<String, String, String>? =
+        if (isMultimodal) lastWorkingMultimodal else lastWorkingText
+
+    fun exportPersistentStateJson(nowMs: Long = System.currentTimeMillis()): String {
+        val root = com.google.gson.JsonObject()
+        val cds = com.google.gson.JsonObject()
+        cooldownUntilMs.forEach { (k, until) ->
+            if (until > nowMs) cds.addProperty(k, until)
+        }
+        root.add("cooldowns", cds)
+        val gws = com.google.gson.JsonObject()
+        workingGatewayByKey.forEach { (k, v) -> gws.addProperty(k, v) }
+        root.add("gateways", gws)
+        lastWorkingText?.let { (p, k, m) ->
+            root.add("lastText", com.google.gson.JsonObject().apply {
+                addProperty("p", p); addProperty("k", k); addProperty("m", m)
+            })
+        }
+        lastWorkingMultimodal?.let { (p, k, m) ->
+            root.add("lastMedia", com.google.gson.JsonObject().apply {
+                addProperty("p", p); addProperty("k", k); addProperty("m", m)
+            })
+        }
+        return root.toString()
+    }
+
+    fun importPersistentStateJson(raw: String, nowMs: Long = System.currentTimeMillis()) {
+        if (raw.isBlank()) return
+        try {
+            val root = com.google.gson.JsonParser.parseString(raw).asJsonObject
+            root.getAsJsonObject("cooldowns")?.entrySet()?.forEach { (k, v) ->
+                val until = try { v.asLong } catch (ignored: Exception) { 0L }
+                if (until > nowMs) cooldownUntilMs[k] = until
+            }
+            root.getAsJsonObject("gateways")?.entrySet()?.forEach { (k, v) ->
+                val host = try { v.asString } catch (ignored: Exception) { "" }
+                if (host.isNotBlank()) workingGatewayByKey[k] = host
+            }
+            root.getAsJsonObject("lastText")?.let { o ->
+                val p = o.get("p")?.asString.orEmpty()
+                val k = o.get("k")?.asString.orEmpty()
+                val m = o.get("m")?.asString.orEmpty()
+                if (p.isNotBlank() && k.isNotBlank() && m.isNotBlank()) lastWorkingText = Triple(p, k, m)
+            }
+            root.getAsJsonObject("lastMedia")?.let { o ->
+                val p = o.get("p")?.asString.orEmpty()
+                val k = o.get("k")?.asString.orEmpty()
+                val m = o.get("m")?.asString.orEmpty()
+                if (p.isNotBlank() && k.isNotBlank() && m.isNotBlank()) lastWorkingMultimodal = Triple(p, k, m)
+            }
+        } catch (ignored: Exception) {}
+    }
+
+    private fun persistNow() {
+        try { onPersistState?.invoke(exportPersistentStateJson()) } catch (ignored: Exception) {}
+    }
 
     fun resetBalancerForTest() {
         dailyUsageCounts.clear()
         cooldownUntilMs.clear()
         workingGatewayByKey.clear()
+        lastWorkingText = null
+        lastWorkingMultimodal = null
+        onPersistState = null
     }
 
     private fun usageBucketKey(keyIndex: Int, model: String, dayIso: String): String = "$dayIso|$keyIndex|$model"
@@ -144,6 +221,7 @@ object AiModelRouter {
         cooldownUntilMs[cooldownBucketKey(keyIndex, model)] = nowMs + cooldownDurationMs
         val uk = usageBucketKey(keyIndex, model, dayIso)
         dailyUsageCounts[uk] = (dailyUsageCounts[uk] ?: 0) + 1
+        persistNow()
     }
 
     fun rememberWorkingGateway(apiKey: String, gatewayUrl: String) {
@@ -151,6 +229,7 @@ object AiModelRouter {
         if (clean.isBlank()) return
         val host = if (gatewayUrl.contains("aiplatform.googleapis.com")) "aiplatform" else "devapi"
         workingGatewayByKey[clean.takeLast(12)] = host
+        persistNow()
     }
 
     /**
@@ -314,11 +393,15 @@ object AiModelRouter {
             }
         }
 
+        val lastWin = getLastWorking(hasMedia)
         return candidates.sortedWith(
             compareBy<Pair<Int, KeyModelCandidate>>(
                 { (_, c) ->
                     val cd = cooldownUntilMs[cooldownBucketKey(c.keyIndex, c.model)] ?: 0L
                     if (cd > nowMs) 1 else 0
+                },
+                { (_, c) ->
+                    if (lastWin != null && c.provider == lastWin.first && keyIdFor(c.apiKey) == lastWin.second && c.model == lastWin.third) 0 else 1
                 },
                 { (tierIdx, _) -> tierIdx },
                 { (_, c) -> dailyUsageCounts[usageBucketKey(c.keyIndex, c.model, dayIso)] ?: 0 },
@@ -349,6 +432,12 @@ object AiModelRouter {
     fun supportsThinkingConfig(model: String): Boolean {
         val m = model.trim().lowercase()
         return m.startsWith("gemini-4") || m.startsWith("gemini-helium")
+    }
+
+    fun isSamplingParamsAllowed(model: String): Boolean {
+        val m = model.trim().lowercase()
+        if (m.startsWith("gemini-helium")) return false
+        return !supportsThinkingConfig(model)
     }
 
     fun isDeprecatedGeminiModel(model: String): Boolean {

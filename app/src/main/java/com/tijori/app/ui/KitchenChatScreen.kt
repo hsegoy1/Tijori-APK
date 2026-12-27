@@ -449,14 +449,34 @@ fun KitchenChatScreen(
                                         .map { "${it.pantryItemName} (-${it.portionsUsed})" }
                                 } else emptyList()
                             }
+                            val unmatchedNames = remember(act.id, kitchen.items) {
+                                when (act.type) {
+                                    "LOG_MEAL" -> if (!act.ateOutside && act.usesPantryNames.isNotEmpty()) {
+                                        KitchenEngine.findUnmatchedPantryNames(kitchen, act.usesPantryNames)
+                                    } else emptyList()
+                                    "UPDATE_PANTRY" -> {
+                                        val checks = act.pantryUpdates
+                                            .filter { it.action != "ADD_OR_RESTOCK" }
+                                            .map { it.name }
+                                        if (checks.isNotEmpty()) KitchenEngine.findUnmatchedPantryNames(kitchen, checks) else emptyList()
+                                    }
+                                    else -> emptyList()
+                                }
+                            }
                             KitchenChatActionCard(
                                 action = act,
                                 applied = applied,
                                 deductPreview = deductPreview,
+                                unmatchedNames = unmatchedNames,
                                 onApply = {
                                     TijoriHaptics.confirm(view)
                                     vm.applyKitchenChatAction(msg.id, act)
-                                }
+                                },
+                                onSaveRule = if (act.type == "LOG_MEAL" && act.mealTitle.isNotBlank()) {
+                                    {
+                                        vm.addPreferenceRule("${act.mealTitle} ≈ ${act.kcal} kcal, ${act.proteinG}g P")
+                                    }
+                                } else null
                             )
                         }
                     }
@@ -468,9 +488,9 @@ fun KitchenChatScreen(
                             color = TijoriColors.Surface
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = TijoriColors.KitchenAccent)
                                 Text(
@@ -478,6 +498,23 @@ fun KitchenChatScreen(
                                     fontSize = 12.5.sp,
                                     color = TijoriColors.TextDim
                                 )
+                                Surface(
+                                    onClick = {
+                                        TijoriHaptics.tick(view)
+                                        vm.cancelKitchenChat()
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = TijoriColors.DueSoft,
+                                    modifier = Modifier.border(1.dp, TijoriColors.DueBorder, RoundedCornerShape(999.dp))
+                                ) {
+                                    Text(
+                                        "Cancel",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TijoriColors.Due,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -695,7 +732,9 @@ private fun KitchenChatActionCard(
     action: KitchenChatAction,
     applied: Boolean,
     deductPreview: List<String> = emptyList(),
-    onApply: () -> Unit
+    unmatchedNames: List<String> = emptyList(),
+    onApply: () -> Unit,
+    onSaveRule: (() -> Unit)? = null
 ) {
     val badgeTitle = when (action.type) {
         "LOG_MEAL" -> "LOG MEAL"
@@ -703,6 +742,7 @@ private fun KitchenChatActionCard(
         "ADD_SHOP_ITEMS" -> "BUY LIST"
         "SWAP_TONIGHT" -> "SWAP TONIGHT"
         "SWAP_MEAL" -> "SWAP MEAL"
+        "SAVE_RULE" -> "MEMORY"
         else -> "ACTION"
     }
     val ctaLabel = when {
@@ -711,6 +751,7 @@ private fun KitchenChatActionCard(
         action.type == "UPDATE_PANTRY" -> "Apply"
         action.type == "ADD_SHOP_ITEMS" -> "Add"
         action.type == "SWAP_TONIGHT" || action.type == "SWAP_MEAL" -> "Swap"
+        action.type == "SAVE_RULE" -> "Save"
         else -> "Apply"
     }
 
@@ -726,45 +767,76 @@ private fun KitchenChatActionCard(
                 RoundedCornerShape(16.dp)
             )
     ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(badgeTitle, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = if (applied) TijoriColors.Accent else TijoriColors.KitchenAccent)
-                Text(action.summary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextBright, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (action.type == "LOG_MEAL" && (action.fiberG > 0 || action.ateOutside)) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(badgeTitle, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = if (applied) TijoriColors.Accent else TijoriColors.KitchenAccent)
                     Text(
-                        "${KitchenEngine.shortSlotLabel(action.mealSlot)} · ${action.fiberG}g fiber${if (action.ateOutside) " · Outside" else ""}",
-                        fontSize = 11.sp,
-                        color = TijoriColors.TextDim
-                    )
-                }
-                if (!applied && deductPreview.isNotEmpty()) {
-                    Text(
-                        "Deducts: ${deductPreview.joinToString(", ")}",
-                        fontSize = 10.5.sp,
-                        color = TijoriColors.KitchenAccent,
-                        maxLines = 2,
+                        if (action.type == "SAVE_RULE" && action.ruleText.isNotBlank()) action.ruleText else action.summary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TijoriColors.TextBright,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (action.type == "LOG_MEAL") {
+                        val parts = buildList {
+                            add(KitchenEngine.shortSlotLabel(action.mealSlot))
+                            if (action.fiberG > 0) add("${action.fiberG}g fiber")
+                            if (action.ateOutside) add("Outside")
+                        }
+                        Text(parts.joinToString(" · "), fontSize = 11.sp, color = TijoriColors.TextDim)
+                    }
+                    if (!applied && deductPreview.isNotEmpty()) {
+                        Text(
+                            "Deducts: ${deductPreview.joinToString(", ")}",
+                            fontSize = 10.5.sp,
+                            color = TijoriColors.KitchenAccent,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (!applied && unmatchedNames.isNotEmpty()) {
+                        Text(
+                            "Not matched in pantry: ${unmatchedNames.joinToString(", ")}",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TijoriColors.Due,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Button(
+                    onClick = onApply,
+                    enabled = !applied,
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TijoriColors.KitchenSolid,
+                        contentColor = TijoriColors.Bg,
+                        disabledContainerColor = TijoriColors.AccentSoft,
+                        disabledContentColor = TijoriColors.Accent
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Text(ctaLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 }
             }
-            Button(
-                onClick = onApply,
-                enabled = !applied,
-                shape = RoundedCornerShape(999.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = TijoriColors.KitchenSolid,
-                    contentColor = TijoriColors.Bg,
-                    disabledContainerColor = TijoriColors.AccentSoft,
-                    disabledContentColor = TijoriColors.Accent
-                ),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                modifier = Modifier.height(34.dp)
-            ) {
-                Text(ctaLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            if (onSaveRule != null) {
+                Text(
+                    "Save as rule",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TijoriColors.TextDim,
+                    modifier = Modifier
+                        .clickable { onSaveRule() }
+                        .padding(top = 2.dp)
+                )
             }
         }
     }

@@ -187,9 +187,10 @@ fun KitchenTonightScreen(vm: TijoriViewModel) {
     val groceryDrafts by vm.groceryDrafts.collectAsState()
     val isRefreshing by vm.isRefreshingTonight.collectAsState()
     val canUndo by vm.canUndoKitchen.collectAsState()
+    val queuedSnaps by vm.queuedMealSnaps.collectAsState()
 
-    val today = remember { LocalDate.now() }
-    val todayStr = remember { todayIso() }
+    val todayStr = remember { KitchenEngine.effectiveMealDateIso() }
+    val today = remember(todayStr) { runCatching { LocalDate.parse(todayStr) }.getOrElse { LocalDate.now() } }
     val todayLogs = remember(kitchen.mealLogs, todayStr) { kitchen.mealLogs.filter { it.date == todayStr } }
     val kcalEaten = todayLogs.sumOf { it.kcal }
     val protEaten = todayLogs.sumOf { it.proteinG }
@@ -253,6 +254,49 @@ fun KitchenTonightScreen(vm: TijoriViewModel) {
                     }
                 }
             )
+
+            if (queuedSnaps.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = TijoriColors.Surface,
+                    modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.KitchenBorder.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "${queuedSnaps.size} queued meal photo${if (queuedSnaps.size == 1) "" else "s"} waiting for AI",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TijoriColors.KitchenAccent
+                        )
+                        queuedSnaps.take(3).forEach { snap ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "${snap.hint.ifBlank { "Meal snap" }} · ${snap.status}",
+                                    fontSize = 11.5.sp,
+                                    color = if (snap.status == "FAILED") TijoriColors.Due else TijoriColors.TextDim,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (snap.status == "FAILED") {
+                                        TextButton(onClick = { vm.retryQueuedMealSnap(snap.id) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                            Text("Retry", fontSize = 11.sp, color = TijoriColors.KitchenAccent)
+                                        }
+                                    }
+                                    TextButton(onClick = { vm.removeQueuedMealSnap(snap.id) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                        Text("Remove", fontSize = 11.sp, color = TijoriColors.TextDim)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // 1. Compact Daily Fuel Card (Calories + Protein + Home vs. Outside Spend)
             KitchenHeroSurface(
@@ -1000,6 +1044,9 @@ fun KitchenSavedScreen(vm: TijoriViewModel) {
                 }
             }
         }
+
+        // Editable Standing Rules / Memory (also saved from Kitchen Chat SAVE_RULE cards)
+        KitchenRulesMemoryCard(vm = vm, rules = kitchen.profile.preferenceRules)
     }
 
     if (showAddDialog || editingDish != null) {
@@ -1066,6 +1113,105 @@ fun KitchenSavedScreen(vm: TijoriViewModel) {
                 ) { Text("Save", fontWeight = FontWeight.Bold) }
             },
             dismissButton = { TextButton(onClick = { showAddDialog = false; editingDish = null }) { Text("Cancel", color = TijoriColors.TextDim) } }
+        )
+    }
+}
+
+@Composable
+private fun KitchenRulesMemoryCard(vm: TijoriViewModel, rules: List<PreferenceRule>) {
+    var editingRule by remember { mutableStateOf<PreferenceRule?>(null) }
+    var showAdd by remember { mutableStateOf(false) }
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = TijoriColors.Surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, TijoriColors.CardStroke, RoundedCornerShape(20.dp))
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("AI Memory & Rules", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextBright)
+                    Text(
+                        "Injected into Kitchen Chat & meal plans automatically",
+                        fontSize = 11.sp,
+                        color = TijoriColors.TextDim
+                    )
+                }
+                TextButton(onClick = { showAdd = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                    Text("+ Add", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
+                }
+            }
+            if (rules.isEmpty()) {
+                Text(
+                    "No custom rules yet. Example: \"My morning Sattu shake is 240 kcal & 14g P\" or \"No spicy dinner on weekdays\".",
+                    fontSize = 11.5.sp,
+                    color = TijoriColors.TextDim,
+                    lineHeight = 16.sp
+                )
+            } else {
+                rules.forEach { rule ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(TijoriColors.Bg)
+                            .clickable { editingRule = rule }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                            Text(rule.text, fontSize = 12.5.sp, color = TijoriColors.TextBright, lineHeight = 17.sp)
+                            Text("Updated ${rule.updatedAt}", fontSize = 10.sp, color = TijoriColors.TextDim)
+                        }
+                        IconButton(onClick = { vm.deletePreferenceRule(rule.id) }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Delete rule", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAdd || editingRule != null) {
+        val base = editingRule
+        var txt by remember(base) { mutableStateOf(base?.text.orEmpty()) }
+        AlertDialog(
+            onDismissRequest = { showAdd = false; editingRule = null },
+            containerColor = TijoriColors.Surface,
+            title = { Text(if (base == null) "Add Rule to Memory" else "Edit Rule", color = TijoriColors.TextBright) },
+            text = {
+                OutlinedTextField(
+                    value = txt,
+                    onValueChange = { txt = it },
+                    placeholder = { Text("e.g. No heavy gravy after 8 PM", color = TijoriColors.TextDim) },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (txt.isNotBlank()) {
+                            if (base == null) vm.addPreferenceRule(txt)
+                            else vm.updatePreferenceRule(base.copy(text = txt))
+                            showAdd = false
+                            editingRule = null
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg)
+                ) { Text("Save", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAdd = false; editingRule = null }) { Text("Cancel", color = TijoriColors.TextDim) }
+            }
         )
     }
 }
@@ -2231,6 +2377,12 @@ fun ManualPantryItemSheet(
                         val (defQty, defUnit) = KitchenEngine.defaultQtyForItem(name.trim(), category, zoneKind)
                         val parsedQty = portionsTxt.toIntOrNull()?.takeIf { it > 0 } ?: defQty
                         val safeDays = KitchenEngine.safeFreshnessDays(name.trim(), category, zoneKind)
+                        val initCap = when (fill) {
+                            "LOW" -> maxOf(defQty, parsedQty * 4)
+                            "HALF" -> maxOf(defQty, parsedQty * 2)
+                            "THREE_QUARTER" -> maxOf(defQty, (parsedQty * 4 + 2) / 3)
+                            else -> maxOf(defQty, parsedQty)
+                        }
                         vm.addManualPantryItem(
                             item = PantryItem(
                                 id = "pi_${System.currentTimeMillis()}",
@@ -2239,6 +2391,7 @@ fun ManualPantryItemSheet(
                                 category = category,
                                 fillLevel = fill,
                                 estimatedPortions = parsedQty,
+                                capacity = initCap,
                                 portionUnit = defUnit,
                                 isPerishable = isPerishable || zoneKind == "FREEZER",
                                 addedDate = todayIso(),

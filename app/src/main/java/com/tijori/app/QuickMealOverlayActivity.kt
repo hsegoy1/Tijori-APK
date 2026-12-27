@@ -335,6 +335,43 @@ private fun FloatingMealSnapCard(
 
                 if (!errorMsg.isNullOrBlank()) {
                     Text(errorMsg!!, fontSize = 12.sp, color = TijoriColors.Due)
+                    if (!photoPath.isNullOrBlank()) {
+                        Button(
+                            onClick = {
+                                repo.enqueueOfflineMealSnap(photoPath, hintTxt.trim(), ateOutside)
+                                onSaved("Saved to offline queue — logs automatically when online")
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
+                            modifier = Modifier.fillMaxWidth().height(42.dp)
+                        ) {
+                            Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Save for Later (Offline Queue)", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                        }
+                    }
+                    val usuals = remember { repo.kitchen.value.usualMeals.take(4) }
+                    if (usuals.isNotEmpty()) {
+                        Text("Or log a Usual now:", fontSize = 11.sp, color = TijoriColors.TextDim)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            usuals.take(2).forEach { u ->
+                                OutlinedButton(
+                                    onClick = {
+                                        repo.quickLogUsualMeal(u)
+                                        onSaved("Logged ${u.label} (${u.kcal} kcal)")
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.weight(1f).height(36.dp)
+                                ) {
+                                    Text(u.label, fontSize = 11.sp, color = TijoriColors.TextBright, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 analysis?.let { a ->
@@ -346,9 +383,9 @@ private fun FloatingMealSnapCard(
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("Protein ${a.proteinG}g", style = TabularNumStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Accent)
-                                Text("Carbs ${a.carbsG}g", style = TabularNumStyle.copy(fontSize = 12.sp), color = TijoriColors.TextDim)
-                                Text("Fat ${a.fatG}g", style = TabularNumStyle.copy(fontSize = 12.sp), color = TijoriColors.TextDim)
-                                Text("Fiber ${a.fiberG}g", style = TabularNumStyle.copy(fontSize = 12.sp), color = TijoriColors.TextDim)
+                                if (a.carbsG > 0) Text("Carbs ${a.carbsG}g", style = TabularNumStyle.copy(fontSize = 12.sp), color = TijoriColors.TextDim)
+                                if (a.fatG > 0) Text("Fat ${a.fatG}g", style = TabularNumStyle.copy(fontSize = 12.sp), color = TijoriColors.TextDim)
+                                if (a.fiberG > 0) Text("Fiber ${a.fiberG}g", style = TabularNumStyle.copy(fontSize = 12.sp), color = TijoriColors.TextDim)
                             }
                             if (a.feedback.isNotBlank()) {
                                 Text(a.feedback, fontSize = 12.sp, color = TijoriColors.Text, lineHeight = 17.sp)
@@ -389,7 +426,7 @@ private fun FloatingMealSnapCard(
                                     repo.logMealAndApplyDeductions(
                                         meal = MealLog(
                                             id = "meal_${System.currentTimeMillis()}",
-                                            date = todayIso(),
+                                            date = KitchenEngine.effectiveMealDateIso(),
                                             slot = a.slot,
                                             title = a.title,
                                             kcal = a.kcal,

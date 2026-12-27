@@ -12,6 +12,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.google.gson.Gson
 import com.tijori.app.widget.WidgetUpdater
+import com.tijori.app.worker.MealSnapScanWorker
 import com.tijori.app.worker.ReceiptScanWorker
 import com.tijori.app.worker.SyncWorker
 import kotlinx.coroutines.Dispatchers
@@ -97,9 +98,32 @@ class TijoriRepository(private val appContext: Context) {
     private val _apiKeys = MutableStateFlow<List<ApiKeyEntry>>(emptyList())
     val apiKeys: StateFlow<List<ApiKeyEntry>> = _apiKeys.asStateFlow()
 
+    private val _queuedMealSnaps = MutableStateFlow<List<QueuedMealSnap>>(emptyList())
+    val queuedMealSnaps: StateFlow<List<QueuedMealSnap>> = _queuedMealSnaps.asStateFlow()
+
+    private val _cookTimers = MutableStateFlow<Map<String, CookTimerState>>(emptyMap())
+    val cookTimers: StateFlow<Map<String, CookTimerState>> = _cookTimers.asStateFlow()
+
+    private val routerPrefs by lazy {
+        appContext.getSharedPreferences("tijori_ai_router", Context.MODE_PRIVATE)
+    }
+
     init {
+        try {
+            routerPrefs.getString("router_state_v1", null)?.let { saved ->
+                AiModelRouter.importPersistentStateJson(saved)
+            }
+            AiModelRouter.attachPersistenceListener { json ->
+                try { routerPrefs.edit().putString("router_state_v1", json).apply() } catch (ignored: Exception) {}
+            }
+        } catch (ignored: Exception) {}
         loadAndApplyApiKeys()
         reloadFromLocal()
+        _queuedMealSnaps.value = getQueuedMealSnaps()
+        _cookTimers.value = loadCookTimersLocal()
+        Thread {
+            try { cleanupOrphanedKitchenImages() } catch (ignored: Exception) {}
+        }.start()
     }
 
     fun getApiKeysLocal(): List<ApiKeyEntry> {
@@ -1249,16 +1273,12 @@ class TijoriRepository(private val appContext: Context) {
     fun setPantryItemFill(itemId: String, nextFill: String) {
         updateKitchenState { k ->
             val target = k.items.find { it.id == itemId } ?: return@updateKitchenState k
+            val zoneKind = k.zones.firstOrNull { it.id == target.zoneId }?.kind ?: "DRY"
             val nextItems = k.items.map {
                 if (it.id == itemId) {
-                    val nextPortions = when (nextFill) {
-                        "FULL" -> max(5, it.estimatedPortions)
-                        "THREE_QUARTER" -> max(3, it.estimatedPortions)
-                        "HALF" -> max(2, it.estimatedPortions / 2)
-                        "LOW" -> 1
-                        else -> 0
-                    }
-                    it.copy(fillLevel = nextFill, estimatedPortions = nextPortions)
+                    val cap = KitchenEngine.effectiveCapacity(it, zoneKind)
+                    val nextPortions = KitchenEngine.portionsForFillBand(nextFill, cap)
+                    it.copy(fillLevel = nextFill, estimatedPortions = nextPortions, capacity = cap)
                 } else it
             }
             val nextEmpty = k.emptyDabbas.toMutableList()
@@ -1313,12 +1333,16 @@ class TijoriRepository(private val appContext: Context) {
         updateKitchenState { k ->
             val primary = k.items.find { it.id == primaryItemId } ?: return@updateKitchenState k
             val backup = k.items.find { it.id == backupItemId } ?: return@updateKitchenState k
+            val pKind = k.zones.firstOrNull { it.id == primary.zoneId }?.kind ?: "DRY"
+            val bKind = k.zones.firstOrNull { it.id == backup.zoneId }?.kind ?: "DRY"
+            val pCap = KitchenEngine.effectiveCapacity(primary, pKind)
+            val bCap = KitchenEngine.effectiveCapacity(backup, bKind)
             val nextBackupFill = if (backup.fillLevel == "FULL") "HALF" else "EMPTY"
-            val nextBackupPortions = if (nextBackupFill == "EMPTY") 0 else max(2, backup.estimatedPortions / 2)
+            val nextBackupPortions = KitchenEngine.portionsForFillBand(nextBackupFill, bCap)
             val nextItems = k.items.map {
                 when (it.id) {
-                    primary.id -> it.copy(fillLevel = "FULL", estimatedPortions = max(5, it.estimatedPortions), addedDate = today)
-                    backup.id -> it.copy(fillLevel = nextBackupFill, estimatedPortions = nextBackupPortions)
+                    primary.id -> it.copy(fillLevel = "FULL", estimatedPortions = pCap, capacity = pCap, addedDate = today)
+                    backup.id -> it.copy(fillLevel = nextBackupFill, estimatedPortions = nextBackupPortions, capacity = bCap)
                     else -> it
                 }
             }
@@ -1330,11 +1354,27 @@ class TijoriRepository(private val appContext: Context) {
 
     fun updatePantryItem(updated: PantryItem) {
         updateKitchenState { k ->
-            k.copy(items = k.items.map { if (it.id == updated.id) updated else it })
+            val zKind = k.zones.firstOrNull { it.id == updated.zoneId }?.kind ?: "DRY"
+            val cap = max(updated.capacity, updated.estimatedPortions).takeIf { it > 0 }
+                ?: KitchenEngine.effectiveCapacity(updated, zKind)
+            val syncedFill = KitchenEngine.deriveFillBand(updated.estimatedPortions, cap)
+            val clean = updated.copy(capacity = cap, fillLevel = syncedFill)
+            k.copy(items = k.items.map { if (it.id == updated.id) clean else it })
         }
     }
 
+    private fun retainAndArchiveMeals(existing: List<MealLog>, newMeal: MealLog): List<MealLog> {
+        val combined = listOf(newMeal) + existing
+        if (combined.size > 120) {
+            val overflow = combined.drop(120)
+            appendMealArchive(overflow)
+            return combined.take(120)
+        }
+        return combined
+    }
+
     fun logMealAndApplyDeductions(meal: MealLog, deductions: List<PantryDeductionProposal>) {
+        val effectiveDate = meal.date.takeIf { it.length == 10 && it != todayIso() } ?: KitchenEngine.effectiveMealDateIso()
         updateKitchenState { k ->
             val selectedIds = deductions.filter { it.selected }.associateBy { it.pantryItemId }
             val nextEmpty = k.emptyDabbas.toMutableList()
@@ -1346,8 +1386,13 @@ class TijoriRepository(private val appContext: Context) {
                 // 2-tier anti-drift: never auto-deduct Staples (spices/oils/salt/sugar/tea)
                 if (prop != null && !meal.ateOutside && !KitchenEngine.isStapleItem(item)) {
                     appliedNames.add(item.name)
+                    val zKind = k.zones.firstOrNull { it.id == item.zoneId }?.kind ?: "DRY"
+                    val cap = KitchenEngine.effectiveCapacity(item, zKind)
                     val remPortions = max(0, item.estimatedPortions - prop.portionsUsed)
-                    val nf = if (remPortions == 0) "EMPTY" else prop.nextFill
+                    // Single source of truth: numeric remPortions drives fillLevel whenever numeric stock existed
+                    val nf = if (item.estimatedPortions > 0 || remPortions == 0) {
+                        KitchenEngine.deriveFillBand(remPortions, cap)
+                    } else prop.nextFill
                     val hasBackup = KitchenEngine.detectBackupMatch(item, k.items, k.zones) != null
                     if (nf == "EMPTY" && item.fillLevel != "EMPTY") {
                         if (item.dabbaSize != "Packet") {
@@ -1388,15 +1433,15 @@ class TijoriRepository(private val appContext: Context) {
                             )
                         )
                     }
-                    item.copy(fillLevel = nf, estimatedPortions = remPortions)
+                    item.copy(fillLevel = nf, estimatedPortions = remPortions, capacity = cap)
                 } else item
             }
-            val finalMeal = meal.copy(deductedItems = appliedNames)
+            val finalMeal = meal.copy(date = effectiveDate, deductedItems = appliedNames)
             k.copy(
                 items = nextItems,
                 emptyDabbas = nextEmpty,
                 shopItems = nextShop,
-                mealLogs = listOf(finalMeal) + k.mealLogs.take(120)
+                mealLogs = retainAndArchiveMeals(k.mealLogs, finalMeal)
             )
         }
     }
@@ -1418,22 +1463,36 @@ class TijoriRepository(private val appContext: Context) {
         return true
     }
 
-    fun quickLogUsualMeal(usual: UsualMeal) {
+    fun quickLogUsualMeal(usual: UsualMeal): List<String> {
         snapshotKitchenForUndo()
-        val meal = MealLog(
-            id = "meal_${System.currentTimeMillis()}",
-            date = todayIso(),
-            slot = KitchenEngine.normalizeSlot(usual.slot),
-            title = usual.label,
-            kcal = usual.kcal,
-            proteinG = usual.proteinG,
-            carbsG = usual.carbsG,
-            fatG = usual.fatG,
-            fiberG = usual.fiberG,
-            ateOutside = usual.ateOutside,
-            feedback = "Quick-logged from My Usuals"
-        )
-        updateKitchenState { k -> k.copy(mealLogs = listOf(meal) + k.mealLogs.take(120)) }
+        val nowMs = System.currentTimeMillis()
+        val effectiveDate = KitchenEngine.effectiveMealDateIso()
+        val deductedNames = mutableListOf<String>()
+        updateKitchenState { k ->
+            val (afterDeduct, applied) = if (!usual.ateOutside && usual.usesPantryNames.isNotEmpty()) {
+                val props = KitchenEngine.computeAutoDeductions(k, usual.label, usual.usesPantryNames)
+                KitchenEngine.applyDeductionsToBlob(k, props, nowMs)
+            } else {
+                k to emptyList()
+            }
+            deductedNames.addAll(applied)
+            val meal = MealLog(
+                id = "meal_$nowMs",
+                date = effectiveDate,
+                slot = KitchenEngine.normalizeSlot(usual.slot),
+                title = usual.label,
+                kcal = usual.kcal,
+                proteinG = usual.proteinG,
+                carbsG = usual.carbsG,
+                fatG = usual.fatG,
+                fiberG = usual.fiberG,
+                ateOutside = usual.ateOutside,
+                feedback = if (applied.isNotEmpty()) "Quick-logged · deducted ${applied.joinToString(", ")}" else "Quick-logged from My Usuals",
+                deductedItems = applied
+            )
+            afterDeduct.copy(mealLogs = retainAndArchiveMeals(afterDeduct.mealLogs, meal))
+        }
+        return deductedNames
     }
 
     fun addUsualMeal(usual: UsualMeal) {
@@ -1452,7 +1511,6 @@ class TijoriRepository(private val appContext: Context) {
         snapshotKitchenForUndo()
         updateKitchenState { k ->
             val goneSet = goneIds.toSet()
-            val stillSet = stillHaveIds.toSet()
             val nextEmpty = k.emptyDabbas.toMutableList()
             val nextShop = k.shopItems.toMutableList()
             val nextItems = k.items.map { item ->
@@ -1466,7 +1524,7 @@ class TijoriRepository(private val appContext: Context) {
                         }
                         item.copy(fillLevel = "EMPTY", estimatedPortions = 0)
                     }
-                    in stillSet -> item.copy(addedDate = today)
+                    // Presence confirmation ("Still have") must NOT reset addedDate — keeps real expiry alerts intact!
                     else -> item
                 }
             }
@@ -1482,7 +1540,7 @@ class TijoriRepository(private val appContext: Context) {
     fun applyKitchenChatAction(messageId: String, action: KitchenChatAction) {
         snapshotKitchenForUndo()
         updateKitchenState { k ->
-            val reduced = KitchenEngine.applyChatAction(k, action, todayIso = todayIso())
+            val reduced = KitchenEngine.applyChatAction(k, action, todayIso = KitchenEngine.effectiveMealDateIso())
             val nextHistory = reduced.chatHistory.map { msg ->
                 if (msg.id == messageId && action.id !in msg.appliedActionIds) {
                     msg.copy(appliedActionIds = msg.appliedActionIds + action.id)
@@ -1536,6 +1594,8 @@ class TijoriRepository(private val appContext: Context) {
             )
             updateKitchenState { k -> k.copy(chatHistory = (k.chatHistory + reply).takeLast(40)) }
             Result.success(reply)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             val errMsg = KitchenChatMessage(
                 id = "ke_${System.currentTimeMillis()}",
@@ -1599,6 +1659,7 @@ class TijoriRepository(private val appContext: Context) {
         snapshotKitchenForUndo()
         val deductedNames = mutableListOf<String>()
         val nowMs = System.currentTimeMillis()
+        val effectiveDate = KitchenEngine.effectiveMealDateIso()
         updateKitchenState { k ->
             val props = if (ateOutside) emptyList() else {
                 KitchenEngine.computeAutoDeductions(k, meal.title, meal.usesPantryNames, meal.ingredients)
@@ -1607,7 +1668,7 @@ class TijoriRepository(private val appContext: Context) {
             deductedNames.addAll(applied)
             val log = MealLog(
                 id = "meal_$nowMs",
-                date = todayIso(),
+                date = effectiveDate,
                 slot = KitchenEngine.normalizeSlot(meal.slot),
                 title = meal.title.ifBlank { "Home Meal" },
                 kcal = meal.kcal,
@@ -1616,9 +1677,182 @@ class TijoriRepository(private val appContext: Context) {
                 feedback = if (applied.isNotEmpty()) "Auto-deducted: ${applied.joinToString(", ")}" else "Logged",
                 deductedItems = applied
             )
-            afterDeduct.copy(mealLogs = listOf(log) + afterDeduct.mealLogs.take(120))
+            afterDeduct.copy(mealLogs = retainAndArchiveMeals(afterDeduct.mealLogs, log))
         }
         return deductedNames
+    }
+
+    // ─── Standing Preference Rules / Memory ────────────────────────────
+    fun addPreferenceRule(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        val today = todayIso()
+        updateKitchenState { k ->
+            val exists = k.profile.preferenceRules.any { it.text.equals(clean, ignoreCase = true) }
+            if (exists) k else {
+                val rule = PreferenceRule(
+                    id = "pr_${System.currentTimeMillis()}",
+                    text = clean,
+                    updatedAt = today
+                )
+                k.copy(profile = k.profile.copy(preferenceRules = k.profile.preferenceRules + rule))
+            }
+        }
+    }
+
+    fun updatePreferenceRule(updated: PreferenceRule) {
+        val clean = updated.text.trim()
+        if (clean.isBlank()) return
+        val today = todayIso()
+        updateKitchenState { k ->
+            val next = k.profile.preferenceRules.map {
+                if (it.id == updated.id) it.copy(text = clean, updatedAt = today) else it
+            }
+            k.copy(profile = k.profile.copy(preferenceRules = next))
+        }
+    }
+
+    fun deletePreferenceRule(ruleId: String) {
+        updateKitchenState { k ->
+            val next = k.profile.preferenceRules.filterNot { it.id == ruleId }
+            k.copy(profile = k.profile.copy(preferenceRules = next))
+        }
+    }
+
+    // ─── Offline Meal Snap Queue (mirrors ReceiptScanWorker) ───────────
+    fun getQueuedMealSnaps(): List<QueuedMealSnap> {
+        val raw = db.getKv("queued_meal_snaps_v1") ?: return emptyList()
+        return try {
+            val type = object : com.google.gson.reflect.TypeToken<List<QueuedMealSnap>>() {}.type
+            gson.fromJson<List<QueuedMealSnap>>(raw, type).orEmpty()
+        } catch (ignored: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveQueuedMealSnaps(list: List<QueuedMealSnap>) {
+        db.putKv("queued_meal_snaps_v1", gson.toJson(list))
+        _queuedMealSnaps.value = list
+    }
+
+    fun enqueueOfflineMealSnap(imagePath: String, hint: String, ateOutside: Boolean): QueuedMealSnap {
+        val snap = QueuedMealSnap(
+            id = "msnap_${System.currentTimeMillis()}",
+            imagePath = imagePath,
+            hint = hint.trim(),
+            ateOutside = ateOutside,
+            date = KitchenEngine.effectiveMealDateIso(),
+            status = "PENDING",
+            errorMsg = "",
+            createdAtMs = System.currentTimeMillis()
+        )
+        saveQueuedMealSnaps(listOf(snap) + getQueuedMealSnaps())
+        scheduleMealSnapScanner()
+        return snap
+    }
+
+    fun updateQueuedMealSnap(updated: QueuedMealSnap) {
+        val next = getQueuedMealSnaps().map { if (it.id == updated.id) updated else it }
+        saveQueuedMealSnaps(next)
+    }
+
+    fun removeQueuedMealSnap(id: String) {
+        val next = getQueuedMealSnaps().filterNot { it.id == id }
+        saveQueuedMealSnaps(next)
+    }
+
+    fun retryQueuedMealSnap(id: String) {
+        val next = getQueuedMealSnaps().map {
+            if (it.id == id) it.copy(status = "PENDING", errorMsg = "") else it
+        }
+        saveQueuedMealSnaps(next)
+        scheduleMealSnapScanner()
+    }
+
+    fun scheduleMealSnapScanner() {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val req = OneTimeWorkRequestBuilder<MealSnapScanWorker>()
+            .setConstraints(constraints)
+            .build()
+        WorkManager.getInstance(appContext)
+            .enqueueUniqueWork("tijori_meal_snap_scan", ExistingWorkPolicy.REPLACE, req)
+    }
+
+    // ─── Process-Death-Resilient Cook Mode Timer Storage ───────────────
+    fun loadCookTimersLocal(): Map<String, CookTimerState> {
+        val raw = db.getKv("active_cook_timers_v1") ?: return emptyMap()
+        return try {
+            val type = object : com.google.gson.reflect.TypeToken<Map<String, CookTimerState>>() {}.type
+            gson.fromJson<Map<String, CookTimerState>>(raw, type).orEmpty()
+        } catch (ignored: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveCookTimers(timers: Map<String, CookTimerState>) {
+        db.putKv("active_cook_timers_v1", gson.toJson(timers))
+        _cookTimers.value = timers
+    }
+
+    // ─── Meal Log Archive & Conservative Orphaned Image Cleanup ────────
+    private fun mealArchiveFile(): File = File(appContext.filesDir, "kitchen_meals_archive.json")
+
+    fun loadArchivedMeals(): List<MealLog> {
+        val f = mealArchiveFile()
+        if (!f.exists()) return emptyList()
+        return try {
+            val type = object : com.google.gson.reflect.TypeToken<List<MealLog>>() {}.type
+            gson.fromJson<List<MealLog>>(f.readText(), type).orEmpty()
+        } catch (ignored: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun appendMealArchive(overflow: List<MealLog>) {
+        if (overflow.isEmpty()) return
+        try {
+            val merged = (overflow + loadArchivedMeals())
+                .distinctBy { it.id }
+                .take(1500)
+            mealArchiveFile().writeText(gson.toJson(merged))
+        } catch (ignored: Exception) {}
+    }
+
+    fun cleanupOrphanedKitchenImages(): Int {
+        val cutoffMs = System.currentTimeMillis() - 86_400_000L // keep anything newer than 24h unconditionally
+        val k = loadKitchenBlobLocal()
+        val referenced = HashSet<String>()
+        fun track(path: String?) {
+            if (path.isNullOrBlank()) return
+            referenced.add(path)
+            referenced.add(File(path).name)
+        }
+        k.mealLogs.forEach { track(it.photoPath) }
+        loadArchivedMeals().forEach { track(it.photoPath) }
+        k.chatHistory.forEach { msg -> msg.allImagePaths().forEach { track(it) } }
+        k.items.forEach { track(it.photoPath) }
+        k.zones.forEach { track(it.photoPath) }
+        getQueuedMealSnaps().forEach { track(it.imagePath) }
+        db.getAllReceipts().forEach { track(it.imagePath) }
+
+        var deleted = 0
+        val dirs = listOf("meals", "kitchen", "chat").map { File(appContext.filesDir, it) }
+        for (dir in dirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            dir.listFiles()?.forEach { file ->
+                if (!file.isFile) return@forEach
+                val nm = file.name
+                val isManaged = nm.startsWith("meal_") || nm.startsWith("img_")
+                if (isManaged && file.lastModified() < cutoffMs &&
+                    file.absolutePath !in referenced && nm !in referenced
+                ) {
+                    if (runCatching { file.delete() }.getOrDefault(false)) deleted++
+                }
+            }
+        }
+        return deleted
     }
 
     /**
@@ -1626,7 +1860,7 @@ class TijoriRepository(private val appContext: Context) {
      */
     fun logTonightWidgetCookedOffline(): Pair<String, List<String>> {
         val cur = loadKitchenBlobLocal()
-        val tw = KitchenEngine.mapTonightWidgetState(cur, todayIso())
+        val tw = KitchenEngine.mapTonightWidgetState(cur, KitchenEngine.effectiveMealDateIso())
         val meal = MealSlotPlan(
             slot = tw.slot,
             title = tw.dishTitle,

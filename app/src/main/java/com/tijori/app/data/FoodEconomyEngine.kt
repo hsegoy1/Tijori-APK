@@ -248,7 +248,8 @@ object FoodEconomyEngine {
         entries: List<Entry>,
         kitchen: KitchenStateBlob,
         windowDays: Int = 30,
-        asOfDate: String = todayIso()
+        asOfDate: String = todayIso(),
+        archivedMeals: List<MealLog> = emptyList()
     ): FoodRoiReport {
         val end = runCatching { LocalDate.parse(asOfDate) }.getOrElse { LocalDate.now() }
         val start = end.minusDays((windowDays - 1).coerceAtLeast(1).toLong())
@@ -265,7 +266,8 @@ object FoodEconomyEngine {
         val outsideSpend = outsideEntries.sumOf { it.amount }
         val totalFood = grocerySpend + outsideSpend
 
-        val inWindowMeals = kitchen.mealLogs.filter { m ->
+        val allMeals = if (archivedMeals.isEmpty()) kitchen.mealLogs else (kitchen.mealLogs + archivedMeals).distinctBy { it.id }
+        val inWindowMeals = allMeals.filter { m ->
             val d = runCatching { LocalDate.parse(m.date) }.getOrNull() ?: return@filter false
             !d.isBefore(start) && !d.isAfter(end)
         }

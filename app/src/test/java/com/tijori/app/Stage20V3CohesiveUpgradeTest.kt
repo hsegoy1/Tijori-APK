@@ -285,7 +285,7 @@ class Stage20V3CohesiveUpgradeTest {
             nowMs = now + 5_000L,
             dayIso = "2026-12-27"
         )
-        assertEquals("gemini-3.5-flash-lite", planAfterTimeout.first().model)
+        assertEquals("gemini-helium", planAfterTimeout.first().model)
 
         // Multi-photo message merges legacy single imagePath + imagePaths cleanly
         val msg = com.tijori.app.data.KitchenChatMessage(

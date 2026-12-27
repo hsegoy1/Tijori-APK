@@ -43,8 +43,17 @@ class TijoriApp : Application() {
             ).apply {
                 description = "Quiet evening notification when your scheduled Personal CA & Tally brief is ready"
             }
+            val timersCh = NotificationChannel(
+                CHANNEL_COOK_TIMERS,
+                "Cook Mode Timers",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Alerts when a cooking step timer finishes, even if the app is closed"
+                enableVibration(true)
+            }
             mgr.createNotificationChannel(receiptsCh)
             mgr.createNotificationChannel(insightsCh)
+            mgr.createNotificationChannel(timersCh)
         }
     }
 
@@ -76,5 +85,6 @@ class TijoriApp : Application() {
     companion object {
         const val CHANNEL_RECEIPTS = "tijori_receipts"
         const val CHANNEL_INSIGHTS = "tijori_insights"
+        const val CHANNEL_COOK_TIMERS = "tijori_cook_timers"
     }
 }

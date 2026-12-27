@@ -686,10 +686,12 @@ object AiClient {
         audioB64: String? = null,
         audioMimeType: String = "audio/mp4",
         imageB64List: List<String> = emptyList(),
-        useFastTimeout: Boolean = false
+        useFastTimeout: Boolean = false,
+        clientOverride: OkHttpClient? = null
     ): Pair<String?, String> {
         val endpoints = AiModelRouter.endpointsForGeminiKey(apiKey, model)
         var lastDiag = "Gemini error"
+        val allowSampling = AiModelRouter.isSamplingParamsAllowed(model)
 
         for (url in endpoints) {
             val firstTry = executeGeminiOnce(
@@ -702,12 +704,13 @@ object AiClient {
                 expectJson = expectJson,
                 maxTokens = maxTokens,
                 thinkingLevel = thinkingLevel,
-                includeTemperature = !AiModelRouter.supportsThinkingConfig(model),
+                includeTemperature = allowSampling,
                 responseSchema = responseSchema,
                 audioB64 = audioB64,
                 audioMimeType = audioMimeType,
                 imageB64List = imageB64List,
-                useFastTimeout = useFastTimeout
+                useFastTimeout = useFastTimeout,
+                clientOverride = clientOverride
             )
             if (!firstTry.first.isNullOrBlank()) {
                 AiModelRouter.rememberWorkingGateway(apiKey, url)
@@ -717,7 +720,7 @@ object AiClient {
             val code = firstTry.third
             lastDiag = firstTry.second
 
-            // If thinkingConfig triggered HTTP 400, retry the SAME model once without thinkingConfig before falling back
+            // If thinkingConfig or responseSchema triggered HTTP 400, retry the SAME model once cleanly
             if (AiModelRouter.shouldRetryWithoutThinkingConfig(code, thinkingLevel) || (code == 400 && responseSchema != null)) {
                 val retry = executeGeminiOnce(
                     url = url,
@@ -734,7 +737,8 @@ object AiClient {
                     audioB64 = audioB64,
                     audioMimeType = audioMimeType,
                     imageB64List = imageB64List,
-                    useFastTimeout = useFastTimeout
+                    useFastTimeout = useFastTimeout,
+                    clientOverride = clientOverride
                 )
                 if (!retry.first.isNullOrBlank()) {
                     AiModelRouter.rememberWorkingGateway(apiKey, url)
@@ -764,7 +768,8 @@ object AiClient {
         audioB64: String? = null,
         audioMimeType: String = "audio/mp4",
         imageB64List: List<String> = emptyList(),
-        useFastTimeout: Boolean = false
+        useFastTimeout: Boolean = false,
+        clientOverride: OkHttpClient? = null
     ): Triple<String?, String, Int> {
         val allImages = (imageB64List + listOfNotNull(imageB64)).filter { it.isNotBlank() }
         val parts = JsonArray().apply {
@@ -791,7 +796,9 @@ object AiClient {
             add("parts", parts)
         }
         val genCfg = JsonObject().apply {
-            if (includeTemperature) addProperty("temperature", 0.2)
+            if (includeTemperature && AiModelRouter.isSamplingParamsAllowed(model)) {
+                addProperty("temperature", 0.2)
+            }
             addProperty("maxOutputTokens", maxTokens)
             if (expectJson) {
                 addProperty("responseMimeType", "application/json")
@@ -818,7 +825,7 @@ object AiClient {
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
 
-        val client = if (useFastTimeout) chatHttp else http
+        val client = clientOverride ?: if (useFastTimeout) chatHttp else http
         client.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
@@ -856,7 +863,8 @@ object AiClient {
         imageB64: String?,
         expectJson: Boolean = true,
         maxTokens: Int = 4000,
-        useFastTimeout: Boolean = false
+        useFastTimeout: Boolean = false,
+        clientOverride: OkHttpClient? = null
     ): Pair<String?, String> {
         val messages = JsonArray()
         if (!systemText.isNullOrBlank()) {
@@ -902,7 +910,7 @@ object AiClient {
             .addHeader("X-Title", "Tijori")
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
-        val client = if (useFastTimeout) chatHttp else http
+        val client = clientOverride ?: if (useFastTimeout) chatHttp else http
         client.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) return null to "OR HTTP ${res.code}"
@@ -938,7 +946,8 @@ object AiClient {
         userText: String,
         expectJson: Boolean = true,
         maxTokens: Int = 4000,
-        useFastTimeout: Boolean = false
+        useFastTimeout: Boolean = false,
+        clientOverride: OkHttpClient? = null
     ): Pair<String?, String> {
         val messages = JsonArray()
         if (!systemText.isNullOrBlank()) {
@@ -965,7 +974,7 @@ object AiClient {
             .addHeader("Authorization", "Bearer $apiKey")
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
-        val client = if (useFastTimeout) chatHttp else http
+        val client = clientOverride ?: if (useFastTimeout) chatHttp else http
         client.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) return null to "xAI HTTP ${res.code}"
@@ -987,7 +996,9 @@ object AiClient {
         audioB64: String? = null,
         audioMimeType: String = "audio/mp4",
         imageB64List: List<String> = emptyList(),
-        useFastTimeout: Boolean = false
+        useFastTimeout: Boolean = false,
+        responseSchema: JsonObject? = null,
+        clientOverride: OkHttpClient? = null
     ): Pair<String?, String> {
         val hasMedia = !imageB64.isNullOrBlank() || imageB64List.any { it.isNotBlank() } || !audioB64.isNullOrBlank()
         return try {
@@ -1002,10 +1013,12 @@ object AiClient {
                         expectJson = expectJson,
                         maxTokens = maxTokens,
                         thinkingLevel = thinkingLevel,
+                        responseSchema = responseSchema,
                         audioB64 = audioB64,
                         audioMimeType = audioMimeType,
                         imageB64List = imageB64List,
-                        useFastTimeout = useFastTimeout
+                        useFastTimeout = useFastTimeout,
+                        clientOverride = clientOverride
                     )
                     if (!text.isNullOrBlank()) {
                         AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
@@ -1030,7 +1043,8 @@ object AiClient {
                         userText = userText,
                         expectJson = expectJson,
                         maxTokens = maxTokens,
-                        useFastTimeout = useFastTimeout
+                        useFastTimeout = useFastTimeout,
+                        clientOverride = clientOverride
                     )
                     if (!text.isNullOrBlank()) {
                         AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
@@ -1055,7 +1069,8 @@ object AiClient {
                         imageB64 = null,
                         expectJson = expectJson,
                         maxTokens = maxTokens,
-                        useFastTimeout = useFastTimeout
+                        useFastTimeout = useFastTimeout,
+                        clientOverride = clientOverride
                     )
                     if (!text.isNullOrBlank()) {
                         AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
@@ -1073,7 +1088,11 @@ object AiClient {
             }
         } catch (e: Exception) {
             AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 0)
-            null to "${cand.provider}: ${e.javaClass.simpleName} (${e.message?.take(60).orEmpty()})"
+            val shortTag = when {
+                e.javaClass.simpleName.contains("Timeout") || e.message?.contains("timeout", ignoreCase = true) == true || e.message?.contains("Canceled", ignoreCase = true) == true -> "timeout"
+                else -> e.javaClass.simpleName
+            }
+            null to shortTag
         }
     }
 
@@ -1089,7 +1108,10 @@ object AiClient {
         audioMimeType: String = "audio/mp4",
         imageB64List: List<String> = emptyList(),
         useFastTimeout: Boolean = false,
-        chainOverride: List<Pair<String, String>>? = null
+        chainOverride: List<Pair<String, String>>? = null,
+        responseSchema: JsonObject? = null,
+        totalDeadlineMs: Long? = null,
+        maxAttempts: Int = Int.MAX_VALUE
     ): KitchenAiCallResult {
         val hasMedia = isVision || !imageB64.isNullOrBlank() || imageB64List.any { it.isNotBlank() } || !audioB64.isNullOrBlank()
         val chain = chainOverride ?: if (hasMedia) AiModelRouter.KITCHEN_MULTIMODAL_CHAIN else AiModelRouter.KITCHEN_FLAGSHIP_CHAIN
@@ -1099,10 +1121,23 @@ object AiClient {
             chain = chain,
             xaiPool = getEffectiveXaiKeys(),
             hasMedia = hasMedia
-        )
-        var lastDiag = "No API keys available"
+        ).take(maxAttempts)
+
+        val startMs = System.currentTimeMillis()
+        val deadline = totalDeadlineMs?.let { startMs + it }
         val trace = mutableListOf<String>()
+        var lastDiag = "No API keys available"
+
         for (cand in candidates) {
+            val clientOverride = if (deadline != null) {
+                val left = deadline - System.currentTimeMillis()
+                if (left < 3_000L) break
+                val attemptTimeout = minOf(left, if (hasMedia) 22_000L else 14_000L)
+                chatHttp.newBuilder()
+                    .callTimeout(attemptTimeout, TimeUnit.MILLISECONDS)
+                    .build()
+            } else null
+
             val effThinking = if (cand.provider == "gemini" && AiModelRouter.supportsThinkingConfig(cand.model)) thinkingLevel else null
             val (text, diag) = callSingleCandidate(
                 cand = cand,
@@ -1115,18 +1150,35 @@ object AiClient {
                 audioB64 = audioB64,
                 audioMimeType = audioMimeType,
                 imageB64List = imageB64List,
-                useFastTimeout = useFastTimeout
+                useFastTimeout = useFastTimeout,
+                responseSchema = if (cand.provider == "gemini") responseSchema else null,
+                clientOverride = clientOverride
             )
             if (!text.isNullOrBlank()) {
+                AiModelRouter.recordLastWorking(hasMedia, cand.provider, cand.apiKey, cand.model)
                 val label = cand.model.substringAfterLast("/").removeSuffix(":free")
                 val fmt = AiModelRouter.formatDiagnostic(label, chain.first().second, effThinking, trace, cand.keyIndex)
                 lastKitchenDiagnostic = fmt
                 return KitchenAiCallResult(text = text, modelLabel = label, provider = cand.provider, diagnostic = fmt)
             }
-            trace.add("${cand.model}: $diag")
+            val cleanModel = cand.model.substringAfterLast("/").removeSuffix(":free")
+            val shortErr = when {
+                diag.contains("429") -> "429"
+                diag.contains("404") -> "404"
+                diag.contains("401") || diag.contains("403") -> "auth"
+                diag.contains("503") -> "503"
+                diag.contains("timeout", ignoreCase = true) -> "timeout"
+                else -> diag.take(28)
+            }
+            trace.add("$cleanModel [$shortErr]")
             lastDiag = diag
         }
-        val summary = trace.joinToString(" | ").take(240).ifBlank { lastDiag }
+        val elapsedSec = ((System.currentTimeMillis() - startMs) / 1000L).coerceAtLeast(1L)
+        val summary = if (deadline != null && trace.isNotEmpty()) {
+            "Timed out after ${elapsedSec}s — tried: ${trace.joinToString(", ")}"
+        } else {
+            trace.joinToString(" | ").take(240).ifBlank { lastDiag }
+        }
         lastKitchenDiagnostic = summary
         return KitchenAiCallResult(text = null, modelLabel = "", provider = "", diagnostic = summary)
     }

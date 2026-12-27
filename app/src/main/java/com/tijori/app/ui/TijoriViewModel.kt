@@ -49,13 +49,19 @@ import com.tijori.app.data.FactsBundle
 import com.tijori.app.data.ParsedSmsAlert
 import com.tijori.app.data.ParsedStatement
 import com.tijori.app.data.AiCleanupItem
+import com.tijori.app.data.CookTimerState
 import com.tijori.app.data.GroceryRestockDraft
 import com.tijori.app.data.PlateDraft
+import com.tijori.app.data.PreferenceRule
+import com.tijori.app.data.QueuedMealSnap
 import com.tijori.app.data.RecurringBill
 import com.tijori.app.data.StatementRow
 import com.tijori.app.data.TallySessionResult
 import com.tijori.app.data.todayIso
+import com.tijori.app.worker.CookTimerScheduler
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -146,6 +152,10 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _isKitchenChatSending = MutableStateFlow(false)
     val isKitchenChatSending: StateFlow<Boolean> = _isKitchenChatSending.asStateFlow()
+    private var activeKitchenChatJob: Job? = null
+
+    val queuedMealSnaps: StateFlow<List<QueuedMealSnap>> = repo.queuedMealSnaps
+    val cookTimers: StateFlow<Map<String, CookTimerState>> = repo.cookTimers
 
     private val _kitchenChatAutoVoice = MutableStateFlow(false)
     val kitchenChatAutoVoice: StateFlow<Boolean> = _kitchenChatAutoVoice.asStateFlow()
@@ -921,36 +931,9 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun quickLogPlannedMeal(plan: MealSlotPlan) {
-        val k = kitchen.value
-        val deds = plan.usesPantryNames.mapNotNull { nm ->
-            k.items.firstOrNull { it.fillLevel != "EMPTY" && (it.name.equals(nm, ignoreCase = true) || nm.contains(it.name, ignoreCase = true)) }?.let { item ->
-                PantryDeductionProposal(
-                    pantryItemId = item.id,
-                    pantryItemName = item.name,
-                    currentFill = item.fillLevel,
-                    nextFill = com.tijori.app.data.KitchenDefaults.stepDownFill(item.fillLevel),
-                    portionsUsed = 1,
-                    selected = true
-                )
-            }
-        }
-        repo.logMealAndApplyDeductions(
-            meal = MealLog(
-                id = "meal_${System.currentTimeMillis()}",
-                date = todayIso(),
-                slot = plan.slot,
-                title = plan.title,
-                kcal = plan.kcal,
-                proteinG = plan.proteinG,
-                carbsG = plan.carbsG,
-                fatG = plan.fatG,
-                fiberG = plan.fiberG,
-                ateOutside = false,
-                feedback = ""
-            ),
-            deductions = deds
-        )
-        showMessage("Marked eaten (${plan.kcal} kcal · ${plan.proteinG}g P)")
+        val deducted = repo.logTonightMealAndDeduct(plan, ateOutside = false)
+        val suffix = if (deducted.isNotEmpty()) " · deducted ${deducted.joinToString(", ")}" else ""
+        showKitchenUndoMessage("Marked eaten (${plan.kcal} kcal · ${plan.proteinG}g P)$suffix")
     }
 
     fun deleteMealLog(mealId: String) = repo.deleteMealLog(mealId)
@@ -998,6 +981,68 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         _activeCookMeal.value = null
     }
 
+    // ─── Process-Death-Resilient Cook Mode Timers ──────────────────────
+    fun startOrResumeCookTimer(
+        timerKey: String,
+        mealTitle: String,
+        stepLabel: String,
+        durationSec: Int
+    ) {
+        val cur = cookTimers.value.toMutableMap()
+        val existing = cur[timerKey]
+        val remainingSec = when {
+            existing != null && !existing.isRunning && existing.pausedRemainingSec > 0 -> existing.pausedRemainingSec
+            else -> durationSec.coerceAtLeast(1)
+        }
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+        val endElapsed = nowElapsed + remainingSec * 1000L
+        val endWall = nowWall + remainingSec * 1000L
+        val state = CookTimerState(
+            key = timerKey,
+            mealTitle = mealTitle,
+            stepLabel = stepLabel,
+            durationSec = durationSec.coerceAtLeast(1),
+            endAtElapsedMs = endElapsed,
+            endAtWallMs = endWall,
+            pausedRemainingSec = 0,
+            isRunning = true
+        )
+        cur[timerKey] = state
+        repo.saveCookTimers(cur)
+        CookTimerScheduler.scheduleTimerAlarm(getApplication(), timerKey, mealTitle, stepLabel, endWall)
+    }
+
+    fun pauseCookTimer(timerKey: String) {
+        val cur = cookTimers.value.toMutableMap()
+        val existing = cur[timerKey] ?: return
+        val remMs = (existing.endAtWallMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        val remSec = ((remMs + 999L) / 1000L).toInt()
+        CookTimerScheduler.cancelTimerAlarm(getApplication(), timerKey)
+        if (remSec <= 0) {
+            cur.remove(timerKey)
+        } else {
+            cur[timerKey] = existing.copy(isRunning = false, pausedRemainingSec = remSec, endAtElapsedMs = 0L, endAtWallMs = 0L)
+        }
+        repo.saveCookTimers(cur)
+    }
+
+    fun resetCookTimer(timerKey: String) {
+        CookTimerScheduler.cancelTimerAlarm(getApplication(), timerKey)
+        val cur = cookTimers.value.toMutableMap()
+        if (cur.remove(timerKey) != null) {
+            repo.saveCookTimers(cur)
+        }
+    }
+
+    fun finishCookTimerSilently(timerKey: String) {
+        CookTimerScheduler.cancelTimerAlarm(getApplication(), timerKey)
+        val cur = cookTimers.value.toMutableMap()
+        if (cur.remove(timerKey) != null) {
+            repo.saveCookTimers(cur)
+        }
+    }
+
     fun openFridgeCheckSheet() { _showFridgeCheckSheet.value = true }
     fun closeFridgeCheckSheet() { _showFridgeCheckSheet.value = false }
 
@@ -1021,6 +1066,14 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         _pendingChatPhotos.value = emptyList()
     }
 
+    fun cancelKitchenChat() {
+        val job = activeKitchenChatJob
+        activeKitchenChatJob = null
+        job?.cancel()
+        _isKitchenChatSending.value = false
+        showMessage("Cancelled")
+    }
+
     fun sendKitchenChat(
         userText: String,
         audioB64: String? = null,
@@ -1032,13 +1085,20 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         if (_isKitchenChatSending.value) return
         val combinedPaths = (imagePaths + listOfNotNull(imagePath)).filter { it.isNotBlank() }.distinct().take(6)
         _pendingChatPhotos.value = emptyList()
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             _isKitchenChatSending.value = true
-            val res = repo.sendKitchenChatMessage(userText, audioB64, audioMimeType, imagePath = null, imagePaths = combinedPaths)
-            _isKitchenChatSending.value = false
-            res.onSuccess { msg -> onReplyReady?.invoke(msg.text) }
-            res.onFailure { e -> showMessage(e.message ?: "Offline — Kitchen Chat needs internet") }
+            try {
+                val res = repo.sendKitchenChatMessage(userText, audioB64, audioMimeType, imagePath = null, imagePaths = combinedPaths)
+                res.onSuccess { msg -> onReplyReady?.invoke(msg.text) }
+                res.onFailure { e -> showMessage(e.message ?: "Offline — Kitchen Chat needs internet") }
+            } catch (ignored: kotlinx.coroutines.CancellationException) {
+                // User cancelled in-flight chat request
+            } finally {
+                _isKitchenChatSending.value = false
+                activeKitchenChatJob = null
+            }
         }
+        activeKitchenChatJob = job
     }
 
     fun applyKitchenChatAction(messageId: String, action: KitchenChatAction) {
@@ -1050,10 +1110,36 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
                 } else "Logged ${action.mealTitle} (${action.kcal} kcal)"
                 "UPDATE_PANTRY" -> "Pantry updated"
                 "ADD_SHOP_ITEMS" -> "Added to Buy List"
-                "SWAP_TONIGHT", "SWAP_MEAL" -> "Updated Tonight option"
+                "SWAP_TONIGHT", "SWAP_MEAL" -> "Updated meal plan"
+                "SAVE_RULE" -> "Saved rule to Memory ✓"
                 else -> "Applied"
             }
         )
+    }
+
+    fun addPreferenceRule(text: String) {
+        repo.addPreferenceRule(text)
+        showMessage("Rule saved to Memory ✓")
+    }
+
+    fun updatePreferenceRule(rule: PreferenceRule) {
+        repo.updatePreferenceRule(rule)
+        showMessage("Rule updated ✓")
+    }
+
+    fun deletePreferenceRule(ruleId: String) {
+        repo.deletePreferenceRule(ruleId)
+        showMessage("Rule removed")
+    }
+
+    fun retryQueuedMealSnap(id: String) {
+        repo.retryQueuedMealSnap(id)
+        showMessage("Retrying queued meal scan…")
+    }
+
+    fun removeQueuedMealSnap(id: String) {
+        repo.removeQueuedMealSnap(id)
+        showMessage("Removed queued meal photo")
     }
 
     fun logTonightMeal(meal: MealSlotPlan, ateOutside: Boolean = false) {
@@ -1128,8 +1214,9 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun quickLogUsualMeal(usual: UsualMeal) {
-        repo.quickLogUsualMeal(usual)
-        showKitchenUndoMessage("Logged ${usual.label} (${usual.kcal} kcal)")
+        val deducted = repo.quickLogUsualMeal(usual)
+        val suffix = if (deducted.isNotEmpty()) " · deducted ${deducted.joinToString(", ")}" else ""
+        showKitchenUndoMessage("Logged ${usual.label} (${usual.kcal} kcal)$suffix")
     }
 
     fun addUsualMeal(usual: UsualMeal) {

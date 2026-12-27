@@ -102,6 +102,26 @@ class KitchenVoiceHelper(private val context: Context) {
         f?.delete()
     }
 
+    private fun hasDevanagari(text: String): Boolean = text.any { ch -> ch in '\u0900'..'\u097F' }
+
+    private fun pickLocaleForText(text: String): Locale {
+        val engine = tts ?: return Locale.US
+        val candidates = if (hasDevanagari(text)) {
+            listOf(Locale("ne", "NP"), Locale("hi", "IN"), Locale("en", "IN"), Locale.US)
+        } else {
+            listOf(Locale("en", "IN"), Locale.US)
+        }
+        for (loc in candidates) {
+            val res = try {
+                engine.isLanguageAvailable(loc)
+            } catch (ignored: Exception) {
+                TextToSpeech.LANG_NOT_SUPPORTED
+            }
+            if (res >= TextToSpeech.LANG_AVAILABLE) return loc
+        }
+        return Locale.US
+    }
+
     private fun ensureTts(onReady: () -> Unit) {
         if (ttsReady && tts != null) {
             onReady()
@@ -112,7 +132,7 @@ class KitchenVoiceHelper(private val context: Context) {
             ttsReady = status == TextToSpeech.SUCCESS
             if (ttsReady) {
                 try {
-                    tts?.language = Locale.US
+                    tts?.language = pickLocaleForText("hello")
                     tts?.setSpeechRate(1.05f)
                     tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) { _isSpeaking.value = true }
@@ -133,6 +153,7 @@ class KitchenVoiceHelper(private val context: Context) {
         if (clean.isBlank()) return
         ensureTts {
             try {
+                try { tts?.language = pickLocaleForText(clean) } catch (ignored: Exception) {}
                 _isSpeaking.value = true
                 tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "kchef_${System.currentTimeMillis()}")
             } catch (ignored: Exception) {

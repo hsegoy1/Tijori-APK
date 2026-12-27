@@ -69,30 +69,29 @@ fun KitchenCookModeScreen(
 
     BackHandler { onClose() }
 
+    val cookTimers by vm.cookTimers.collectAsState()
     val doneSteps = remember(meal.title) { mutableStateListOf<Int>() }
-    val activeTimers = remember(meal.title) { mutableStateMapOf<String, Int>() } // "stepIdx_sec" -> remainingSec
-    val runningTimers = remember(meal.title) { mutableStateMapOf<String, Boolean>() }
+    var nowWallMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var nowElapsedMs by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
+    val exactAllowed = remember { com.tijori.app.worker.CookTimerScheduler.canScheduleExact(context) }
 
-    // Live 1-second timer tick with gentle chime + vibration on completion
-    LaunchedEffect(runningTimers.values.toList()) {
-        while (runningTimers.values.any { it }) {
-            delay(1000L)
-            val keys = runningTimers.filter { it.value }.keys.toList()
-            for (k in keys) {
-                val left = (activeTimers[k] ?: 0) - 1
-                if (left <= 0) {
-                    activeTimers[k] = 0
-                    runningTimers[k] = false
-                    TijoriHaptics.confirm(view)
-                    try {
-                        val notifUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                        RingtoneManager.getRingtone(context, notifUri)?.play()
-                    } catch (ignored: Exception) {}
-                    vm.showMessage("Timer done!")
-                } else {
-                    activeTimers[k] = left
-                }
+    val mealPrefix = remember(meal.title) { "${meal.title.hashCode()}_" }
+    val hasActiveMealTimer = cookTimers.values.any { it.key.startsWith(mealPrefix) && it.isRunning }
+
+    // Live wall-clock tick — survives backgrounding and process death!
+    LaunchedEffect(hasActiveMealTimer) {
+        while (hasActiveMealTimer) {
+            nowWallMs = System.currentTimeMillis()
+            nowElapsedMs = android.os.SystemClock.elapsedRealtime()
+            val finished = cookTimers.values.filter {
+                it.key.startsWith(mealPrefix) && it.isRunning && it.endAtWallMs <= nowWallMs
             }
+            for (t in finished) {
+                TijoriHaptics.confirm(view)
+                vm.finishCookTimerSilently(t.key)
+                vm.showMessage("Timer done: ${t.stepLabel}")
+            }
+            delay(500L)
         }
     }
 
@@ -227,7 +226,37 @@ fun KitchenCookModeScreen(
                     }
                 }
 
-                // Step-by-step Cards with Checkboxes + Inline Countdown Timers
+                if (!exactAllowed && hasActiveMealTimer && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    Surface(
+                        onClick = {
+                            onSuppressRelock()
+                            try {
+                                val intent = Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+                                context.startActivity(intent)
+                            } catch (ignored: Exception) {}
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = TijoriColors.KitchenSoft,
+                        modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.KitchenBorder, RoundedCornerShape(12.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = TijoriColors.KitchenAccent, modifier = Modifier.size(16.dp))
+                            Text(
+                                "Allow Alarms & Reminders for exact background timer alerts.",
+                                fontSize = 11.5.sp,
+                                color = TijoriColors.TextBright,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text("Enable", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
+                        }
+                    }
+                }
+
+                // Step-by-step Cards with Checkboxes + Inline Persisted Countdown Timers
                 Text("STEPS (${doneSteps.size}/${meal.steps.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TijoriColors.TextDim)
                 meal.steps.forEachIndexed { idx, step ->
                     val checked = idx in doneSteps
@@ -266,19 +295,37 @@ fun KitchenCookModeScreen(
                                 )
                             }
                             if (timers.isNotEmpty()) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                     timers.forEach { secs ->
-                                        val key = "${idx}_$secs"
-                                        val remaining = activeTimers[key] ?: secs
-                                        val running = runningTimers[key] == true
+                                        val key = "${mealPrefix}${idx}_$secs"
+                                        val tState = cookTimers[key]
+                                        val running = tState?.isRunning == true
+                                        val remaining = when {
+                                            tState == null -> secs
+                                            running -> {
+                                                val wallLeft = ((tState.endAtWallMs - nowWallMs).coerceAtLeast(0L) + 999L) / 1000L
+                                                val elLeft = if (tState.endAtElapsedMs > 0L) {
+                                                    val diff = tState.endAtElapsedMs - nowElapsedMs
+                                                    if (diff in -5000L..(secs * 1000L + 60_000L)) ((diff.coerceAtLeast(0L) + 999L) / 1000L) else wallLeft
+                                                } else wallLeft
+                                                elLeft.toInt().coerceAtLeast(0)
+                                            }
+                                            tState.pausedRemainingSec > 0 -> tState.pausedRemainingSec
+                                            else -> secs
+                                        }
+                                        val hasPaused = tState != null && !running && tState.pausedRemainingSec > 0
                                         Surface(
                                             onClick = {
                                                 TijoriHaptics.tick(view)
                                                 if (running) {
-                                                    runningTimers[key] = false
+                                                    vm.pauseCookTimer(key)
                                                 } else {
-                                                    if ((activeTimers[key] ?: 0) <= 0) activeTimers[key] = secs
-                                                    runningTimers[key] = true
+                                                    vm.startOrResumeCookTimer(
+                                                        timerKey = key,
+                                                        mealTitle = meal.title,
+                                                        stepLabel = step.take(64),
+                                                        durationSec = secs
+                                                    )
                                                 }
                                             },
                                             shape = RoundedCornerShape(999.dp),
@@ -297,10 +344,25 @@ fun KitchenCookModeScreen(
                                                     modifier = Modifier.size(16.dp)
                                                 )
                                                 Text(
-                                                    text = if (running) KitchenEngine.formatDurationChip(remaining) else "Start ${KitchenEngine.formatDurationChip(secs)}",
+                                                    text = when {
+                                                        running -> KitchenEngine.formatDurationChip(remaining)
+                                                        hasPaused -> "Resume ${KitchenEngine.formatDurationChip(remaining)}"
+                                                        else -> "Start ${KitchenEngine.formatDurationChip(secs)}"
+                                                    },
                                                     style = TabularNumStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Bold),
                                                     color = if (running) TijoriColors.Bg else TijoriColors.KitchenAccent
                                                 )
+                                            }
+                                        }
+                                        if (running || hasPaused) {
+                                            IconButton(
+                                                onClick = {
+                                                    TijoriHaptics.tick(view)
+                                                    vm.resetCookTimer(key)
+                                                },
+                                                modifier = Modifier.size(28.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Replay, contentDescription = "Reset timer", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
                                             }
                                         }
                                     }

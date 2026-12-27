@@ -1,5 +1,11 @@
 package com.tijori.app.data
 
+data class PreferenceRule(
+    val id: String = "",
+    val text: String = "",
+    val updatedAt: String = todayIso()
+)
+
 data class KitchenProfile(
     val heightCm: Int = 170,
     val weightKg: Double = 75.0,
@@ -15,6 +21,7 @@ data class KitchenProfile(
     val scheduleNote: String = KitchenDefaults.DEFAULT_SCHEDULE_NOTE,
     val tasteProfile: String = KitchenDefaults.DEFAULT_TASTE_PROFILE,
     val favoriteDishes: List<String> = KitchenDefaults.DEFAULT_FAVORITE_DISHES,
+    val preferenceRules: List<PreferenceRule> = emptyList(),
     val equipment: List<String> = listOf("Air Fryer", "Frying Pan", "Steamer", "Rice Cooker", "Momo Maker", "Gas / Induction Stove"),
     val mappingCompleted: Boolean = false,
     val weightHistory: List<WeightEntry> = emptyList()
@@ -42,6 +49,7 @@ data class PantryItem(
     val category: String = "Dry Dabba", // Produce | Meat & Eggs | Dry Dabba | Spice | Dairy & Other
     val fillLevel: String = "FULL",
     val estimatedPortions: Int = 4,
+    val capacity: Int = 0, // Single-source-of-truth full capacity; 0 falls back to defaultQtyForItem
     val portionUnit: String = "servings",
     val isPerishable: Boolean = false,
     val addedDate: String = todayIso(),
@@ -158,7 +166,8 @@ data class UsualMeal(
     val carbsG: Int = 0,
     val fatG: Int = 0,
     val fiberG: Int = 0,
-    val ateOutside: Boolean = false
+    val ateOutside: Boolean = false,
+    val usesPantryNames: List<String> = emptyList()
 )
 
 data class KitchenPantryUpdate(
@@ -173,10 +182,12 @@ data class KitchenPantryUpdate(
 
 data class KitchenChatAction(
     val id: String = "",
-    val type: String = "", // LOG_MEAL | UPDATE_PANTRY | ADD_SHOP_ITEMS | SWAP_TONIGHT | SWAP_MEAL
+    val type: String = "", // LOG_MEAL | UPDATE_PANTRY | ADD_SHOP_ITEMS | SWAP_TONIGHT | SWAP_MEAL | SAVE_RULE
     val summary: String = "",
     val mealTitle: String = "",
     val mealSlot: String = "Dinner",
+    val targetDate: String = "",
+    val ruleText: String = "",
     val kcal: Int = 0,
     val proteinG: Int = 0,
     val carbsG: Int = 0,
@@ -188,6 +199,28 @@ data class KitchenChatAction(
     val shopItems: List<ShopItem> = emptyList(),
     val swapIndex: Int = 0,
     val swapMeal: MealSlotPlan? = null
+)
+
+data class QueuedMealSnap(
+    val id: String = "",
+    val imagePath: String = "",
+    val hint: String = "",
+    val ateOutside: Boolean = false,
+    val date: String = todayIso(),
+    val status: String = "PENDING", // PENDING | SCANNING | READY | FAILED
+    val errorMsg: String = "",
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+data class CookTimerState(
+    val key: String = "",
+    val mealTitle: String = "",
+    val stepLabel: String = "",
+    val durationSec: Int = 0,
+    val endAtElapsedMs: Long = 0L,
+    val endAtWallMs: Long = 0L,
+    val pausedRemainingSec: Int = 0,
+    val isRunning: Boolean = false
 )
 
 data class KitchenChatMessage(
@@ -628,10 +661,10 @@ object KitchenDefaults {
     )
 
     val DEFAULT_USUAL_MEALS = listOf(
-        UsualMeal(id = "u_black_coffee", label = "Black Coffee", slot = "Morning", kcal = 5, proteinG = 0),
-        UsualMeal(id = "u_sattu_shake", label = "Mix Sattu Shake", slot = "Morning", kcal = 220, proteinG = 13),
+        UsualMeal(id = "u_black_coffee", label = "Black Coffee", slot = "Morning", kcal = 5, proteinG = 0, usesPantryNames = listOf("Instant Coffee")),
+        UsualMeal(id = "u_sattu_shake", label = "Mix Sattu Shake", slot = "Morning", kcal = 220, proteinG = 13, usesPantryNames = listOf("Mix Sattu")),
         UsualMeal(id = "u_canteen_chana", label = "Canteen Chana Aalu + 2x Omelette", slot = "Lunch / Khaja", kcal = 520, proteinG = 24, ateOutside = true),
-        UsualMeal(id = "u_boiled_eggs", label = "2 Boiled Eggs", slot = "Morning", kcal = 155, proteinG = 13),
+        UsualMeal(id = "u_boiled_eggs", label = "2 Boiled Eggs", slot = "Morning", kcal = 155, proteinG = 13, usesPantryNames = listOf("Eggs")),
         UsualMeal(id = "u_chiya", label = "Chiya", slot = "Lunch / Khaja", kcal = 90, proteinG = 2, ateOutside = true)
     )
 

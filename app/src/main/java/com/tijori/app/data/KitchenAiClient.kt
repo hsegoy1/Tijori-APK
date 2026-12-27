@@ -44,6 +44,11 @@ object KitchenAiClient {
         val favProteins = profile.favoriteProteins.ifEmpty { listOf("Chicken", "Eggs") }.joinToString(", ")
         val dishes = profile.favoriteDishes.ifEmpty { KitchenDefaults.DEFAULT_FAVORITE_DISHES }.joinToString("; ")
         val soloCount = profile.householdSize.coerceAtLeast(1)
+        val rulesBlock = profile.preferenceRules
+            .map { it.text.trim() }
+            .filter { it.isNotBlank() }
+            .joinToString("\n") { "- $it" }
+            .ifBlank { "(none)" }
 
         return """
             You are Tijori Chef — a sharp, practical Nepali solo cooking co-pilot in Kathmandu.
@@ -52,6 +57,9 @@ object KitchenAiClient {
             - Daily targets: ~${profile.dailyKcalTarget} kcal, ~${profile.dailyProteinTarget}g protein (budget-aware around Rs. ${profile.monthlyFoodBudgetRs.toInt()}/month).
             - LIFESTYLE & SCHEDULE: ${profile.scheduleNote.ifBlank { KitchenDefaults.DEFAULT_SCHEDULE_NOTE }}
             - TASTE & PROTEIN STYLE: ${profile.tasteProfile.ifBlank { KitchenDefaults.DEFAULT_TASTE_PROFILE }}
+
+            STANDING USER RULES & MEMORY (ALWAYS FOLLOW):
+            $rulesBlock
 
             STRICT DIETARY GUARDRAILS (NON-NEGOTIABLE):
             - HARD BAN: NEVER include Buff, Pork, or ANY item in [$strictAvoid] anywhere.
@@ -329,10 +337,12 @@ object KitchenAiClient {
         }.ifBlank { "Starter Nepali pantry" }
         val gearLines = (blob.profile.equipment + blob.utensils.map { it.name }).distinct().take(18).joinToString(", ")
         val strictAvoid = (KitchenDefaults.STRICT_BANNED_FOODS + blob.profile.avoidedFoods).distinct().joinToString(", ")
+        val rulesText = formatRulesBlock(blob.profile)
 
         val systemText = """
             You are Tijori Chef — solo Nepali cooking co-pilot in Kathmandu.
             HARD BAN: NEVER include Buff, Pork, or anything in [$strictAvoid]. Mutton is Weekend / Rare only.
+            STANDING RULES: $rulesText.
             No kitchen scale — use Nepali eyeball measures (1 kachaura, 1 mutthi, 1 tsp, 2 eggs).
             Output strict JSON only (no markdown).
         """.trimIndent()
@@ -500,7 +510,7 @@ object KitchenAiClient {
         targetKcal: Int,
         targetProteinG: Int
     ): MealSlotPlan {
-        val today = LocalDate.now()
+        val today = KitchenEngine.effectiveMealDateIso()
         val zoneNameById = blob.zones.associate { it.id to it.name }
         val activeItems = blob.items.filter { it.fillLevel != "EMPTY" }.take(35)
         val pantryLines = activeItems.joinToString("\n") {
@@ -508,10 +518,12 @@ object KitchenAiClient {
         }.ifBlank { "(Starter pantry)" }
         val gearLines = (blob.profile.equipment + blob.utensils.map { it.name }).distinct().joinToString(", ").ifBlank { "Air Fryer, Frying Pan" }
         val strictAvoid = (KitchenDefaults.STRICT_BANNED_FOODS + blob.profile.avoidedFoods).distinct().joinToString(", ")
+        val rulesText = formatRulesBlock(blob.profile)
 
         val systemText = """
             You are Tijori Chef — solo Nepali cooking co-pilot in Kathmandu.
             HARD BAN: NEVER include Buff, Pork, or anything in [$strictAvoid]. Mutton is Weekend / Rare only.
+            STANDING RULES: $rulesText.
             Solo eyeball measures only (no kitchen scale). Strict JSON only.
         """.trimIndent()
         val userText = """
@@ -536,6 +548,96 @@ object KitchenAiClient {
             ?: throw RuntimeException("Empty meal returned")
     }
 
+    private fun formatRulesBlock(profile: KitchenProfile): String = profile.preferenceRules
+        .map { it.text.trim() }
+        .filter { it.isNotBlank() }
+        .joinToString("; ")
+        .ifBlank { "none" }
+
+    /**
+     * Gemini structured-output responseSchema for Kitchen Chat action JSON.
+     * Prevents malformed or truncated action cards when paired with generous maxOutputTokens.
+     */
+    fun buildKitchenChatResponseSchema(): JsonObject {
+        fun prim(t: String) = JsonObject().apply { addProperty("type", t) }
+        fun arr(items: JsonObject) = JsonObject().apply {
+            addProperty("type", "ARRAY")
+            add("items", items)
+        }
+        fun obj(props: Map<String, JsonObject>, req: List<String> = emptyList()) = JsonObject().apply {
+            addProperty("type", "OBJECT")
+            add("properties", JsonObject().apply { props.forEach { (k, v) -> add(k, v) } })
+            if (req.isNotEmpty()) {
+                add("required", com.google.gson.JsonArray().apply { req.forEach { add(it) } })
+            }
+        }
+        val pantryUpdateSchema = obj(
+            mapOf(
+                "name" to prim("STRING"),
+                "action" to prim("STRING"),
+                "fillLevel" to prim("STRING"),
+                "category" to prim("STRING"),
+                "zoneHint" to prim("STRING"),
+                "portions" to prim("INTEGER"),
+                "portionUnit" to prim("STRING")
+            ),
+            req = listOf("name", "action")
+        )
+        val shopItemSchema = obj(
+            mapOf(
+                "name" to prim("STRING"),
+                "category" to prim("STRING"),
+                "quantityHint" to prim("STRING"),
+                "estPriceRs" to prim("NUMBER"),
+                "reason" to prim("STRING")
+            ),
+            req = listOf("name")
+        )
+        val swapMealSchema = obj(
+            mapOf(
+                "slot" to prim("STRING"),
+                "title" to prim("STRING"),
+                "cookMinutes" to prim("INTEGER"),
+                "gearBadge" to arr(prim("STRING")),
+                "vesselsUsed" to arr(prim("STRING")),
+                "prepAhead" to prim("STRING"),
+                "kcal" to prim("INTEGER"),
+                "proteinG" to prim("INTEGER"),
+                "expiryRescue" to prim("STRING"),
+                "ingredients" to arr(prim("STRING")),
+                "steps" to arr(prim("STRING")),
+                "usesPantryNames" to arr(prim("STRING"))
+            ),
+            req = listOf("title", "kcal", "proteinG")
+        )
+        val actionSchema = obj(
+            mapOf(
+                "type" to prim("STRING"),
+                "summary" to prim("STRING"),
+                "mealTitle" to prim("STRING"),
+                "mealSlot" to prim("STRING"),
+                "kcal" to prim("INTEGER"),
+                "proteinG" to prim("INTEGER"),
+                "ateOutside" to prim("BOOLEAN"),
+                "usesPantryNames" to arr(prim("STRING")),
+                "pantryUpdates" to arr(pantryUpdateSchema),
+                "shopItems" to arr(shopItemSchema),
+                "swapIndex" to prim("INTEGER"),
+                "targetDate" to prim("STRING"),
+                "swapMeal" to swapMealSchema,
+                "ruleText" to prim("STRING")
+            ),
+            req = listOf("type", "summary")
+        )
+        return obj(
+            mapOf(
+                "reply" to prim("STRING"),
+                "actions" to arr(actionSchema)
+            ),
+            req = listOf("reply", "actions")
+        )
+    }
+
     fun sendKitchenChat(
         blob: KitchenStateBlob,
         userText: String,
@@ -545,8 +647,8 @@ object KitchenAiClient {
         imagePaths: List<String> = emptyList(),
         recentTurns: List<KitchenChatMessage> = emptyList()
     ): KitchenChatMessage {
-        val today = LocalDate.now()
-        val todayStr = today.toString()
+        val todayStr = KitchenEngine.effectiveMealDateIso()
+        val today = runCatching { LocalDate.parse(todayStr) }.getOrElse { LocalDate.now() }
         val todayLogs = blob.mealLogs.filter { it.date == todayStr }
         val eatenKcal = todayLogs.sumOf { it.kcal }
         val eatenProt = todayLogs.sumOf { it.proteinG }
@@ -562,6 +664,7 @@ object KitchenAiClient {
         val tonightSummary = KitchenEngine.computeTonightOptions(blob, todayStr).mapIndexed { i, m -> "#${i + 1} ${m.title}(${m.cookMinutes}m)" }.joinToString(" | ")
         val logsSummary = todayLogs.joinToString(", ") { "${it.title}(${it.kcal}k/${it.proteinG}P)" }.ifBlank { "none" }
         val strictAvoid = (KitchenDefaults.STRICT_BANNED_FOODS + blob.profile.avoidedFoods).distinct().joinToString(", ")
+        val rulesText = formatRulesBlock(blob.profile)
         val historyText = recentTurns.takeLast(4).joinToString("\n") { "${it.role.take(1).uppercase()}: ${it.text.take(120)}" }
 
         val allPaths = (imagePaths + listOfNotNull(imagePath)).filter { it.isNotBlank() }.distinct().take(6)
@@ -569,15 +672,19 @@ object KitchenAiClient {
             try { AiClient.compressReceiptToBase64(path, maxSide = 1024, quality = 80) } catch (ignored: Exception) { null }
         }
 
+        // Static instructions first so implicit prefix caching works across turns
         val systemText = """
             Tijori Kitchen Chat — concise Nepanglish cooking co-pilot for a solo man in Kathmandu (9-6 job, home ~7 PM, cold mornings).
-            Understand Nepanglish (chiura, aalu, dalmoth, besar, kachaura, mutthi, momo, sattu, bheli, jwano, dahi, saag, vada).
+            Understand Nepanglish (chiura, aalu, dalmoth, besar, kachaura, mutthi, momo, sattu, bheli, jwano, dahi, doodh, saag, vada).
             HARD BAN: NEVER suggest Buff, Pork, or [$strictAvoid]. Mutton = Weekend/Rare only.
             Reply in 2-3 crisp sentences, no markdown.
-            Include "actions" cards when user logs food, updates/buys groceries, requests buy list items, or swaps Tonight.
+            Include "actions" cards when user logs food, updates/buys groceries, requests buy list items, swaps a meal, or states a standing rule/preference to remember.
             If multiple photos are attached, inspect ALL of them together alongside the user's message so nothing is missed!
             LOG_MEAL: populate "usesPantryNames" with Active items eaten (when ateOutside=false) for auto-deduction.
-            UPDATE_PANTRY: use real units (pieces for eggs, g/packs for chicken, cups/ml for milk/curd) and "Freezer" zone for frozen chicken.
+            UPDATE_PANTRY: action is ADD_OR_RESTOCK | MARK_EMPTY | SET_FILL. Use real units (pieces for eggs, g/packs for chicken, cups/ml for milk/curd) and "Freezer" zone for frozen chicken.
+            SWAP_TONIGHT / SWAP_MEAL: include "targetDate" (YYYY-MM-DD) when swapping a non-today day, and "slot" (Morning|Lunch / Khaja|Dinner).
+            SAVE_RULE: when user states a lasting preference, correction, or habit ("remember I...", "always assume...", "my protein shake is..."), emit {"type":"SAVE_RULE","summary":"Remember: ...","ruleText":"..."}.
+            JSON keys: {"reply":"...","actions":[{"type":"...","summary":"...","mealTitle":"","mealSlot":"","kcal":0,"proteinG":0,"ateOutside":false,"usesPantryNames":[],"pantryUpdates":[{"name":"","action":"","fillLevel":"","category":"","zoneHint":"","portions":0,"portionUnit":""}],"shopItems":[{"name":"","category":"","quantityHint":"","estPriceRs":0,"reason":""}],"swapIndex":0,"targetDate":"","swapMeal":{"slot":"","title":"","cookMinutes":15,"gearBadge":[],"vesselsUsed":[],"prepAhead":"","kcal":0,"proteinG":0,"expiryRescue":"","ingredients":[],"steps":[],"usesPantryNames":[]},"ruleText":""}]}.
             Strict JSON only.
         """.trimIndent()
 
@@ -599,24 +706,19 @@ object KitchenAiClient {
             else -> defaultInput
         }
 
+        // Static pantry snapshot & schema prefix FIRST, dynamic conversation/input LAST for prefix caching
         val prompt = """
-            CONTEXT ($todayStr):
-            Left: ${remKcal}kcal, ${remProt}gP | Logged: $logsSummary
-            Tonight: $tonightSummary | Expiring: $expiring
-            Active: $activeSummary
-            Staples: $stapleNames | Gear: $vadaSummary
-            History:
+            STANDING RULES: $rulesText
+            ACTIVE PANTRY: $activeSummary
+            STAPLES: $stapleNames | GEAR: $vadaSummary
+            SUPPORTED ACTION TYPES: LOG_MEAL, UPDATE_PANTRY, ADD_SHOP_ITEMS, SWAP_TONIGHT, SWAP_MEAL, SAVE_RULE.
+
+            TODAY ($todayStr): Left ${remKcal}kcal, ${remProt}gP | Logged: $logsSummary
+            TONIGHT: $tonightSummary | EXPIRING: $expiring
+            HISTORY:
             $historyText
 
             USER: $effectiveUserInput
-
-            JSON schema (only include relevant action types):
-            {"reply":"2-3 crisp sentences","actions":[
-              {"type":"LOG_MEAL","summary":"Dish · 460kcal · 38gP","mealTitle":"Dish","mealSlot":"Morning|Lunch / Khaja|Dinner","kcal":460,"proteinG":38,"ateOutside":false,"usesPantryNames":["Chicken"]},
-              {"type":"UPDATE_PANTRY","summary":"Add Chicken; mark Milk Empty","pantryUpdates":[{"name":"Chicken Breast","action":"ADD_OR_RESTOCK","fillLevel":"FULL","category":"Meat & Eggs","zoneHint":"Freezer","portions":4,"portionUnit":"packs"}]},
-              {"type":"ADD_SHOP_ITEMS","summary":"Add Curd","shopItems":[{"name":"Curd","category":"Dairy & Other","quantityHint":"500g","estPriceRs":120,"reason":"Chat"}]},
-              {"type":"SWAP_TONIGHT","swapIndex":0,"summary":"Swap #1 → Dish (15m)","swapMeal":{"slot":"Dinner","title":"Dish","cookMinutes":15,"gearBadge":["Air Fryer"],"vesselsUsed":["Air Fryer basket"],"prepAhead":"","kcal":460,"proteinG":42,"expiryRescue":"","ingredients":["1 chicken pack"],"steps":["Step 1"],"usesPantryNames":["Chicken"]}}
-            ]}
         """.trimIndent()
 
         val hasMedia = imgB64List.isNotEmpty() || !audioB64.isNullOrBlank()
@@ -626,14 +728,17 @@ object KitchenAiClient {
             userText = prompt,
             imageB64 = null,
             expectJson = true,
-            maxTokens = 1200,
+            maxTokens = if (hasMedia) 3072 else 2560,
             isVision = hasMedia,
-            thinkingLevel = "LOW",
+            thinkingLevel = if (hasMedia) "LOW" else "MINIMAL",
             audioB64 = audioB64,
             audioMimeType = audioMimeType,
             imageB64List = imgB64List,
             useFastTimeout = true,
-            chainOverride = fastChain
+            chainOverride = fastChain,
+            responseSchema = buildKitchenChatResponseSchema(),
+            totalDeadlineMs = if (hasMedia) 40_000L else 30_000L,
+            maxAttempts = 4
         )
         if (res.text.isNullOrBlank()) throw RuntimeException(res.diagnostic.ifBlank { "Kitchen Chat AI busy — try again" })
         return KitchenEngine.parseKitchenChatResponse(res.text, res.modelLabel)
@@ -660,13 +765,15 @@ object KitchenAiClient {
             userText = prompt,
             imageB64 = null,
             expectJson = true,
-            maxTokens = 400,
+            maxTokens = if (hasAudio) 768 else 512,
             isVision = hasAudio,
-            thinkingLevel = "LOW",
+            thinkingLevel = if (hasAudio) "LOW" else "MINIMAL",
             audioB64 = audioB64,
             audioMimeType = audioMimeType,
             useFastTimeout = true,
-            chainOverride = if (hasAudio) AiModelRouter.KITCHEN_CHAT_MULTIMODAL_CHAIN else AiModelRouter.KITCHEN_CHAT_TEXT_CHAIN
+            chainOverride = if (hasAudio) AiModelRouter.KITCHEN_CHAT_MULTIMODAL_CHAIN else AiModelRouter.KITCHEN_CHAT_TEXT_CHAIN,
+            totalDeadlineMs = if (hasAudio) 30_000L else 20_000L,
+            maxAttempts = 3
         )
         val raw = res.text ?: return "Couldn't reach the chef right now — check the step timer or try again."
         val obj = AiClient.parseJsonObjectShared(raw)
