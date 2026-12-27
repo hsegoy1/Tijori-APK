@@ -9,9 +9,9 @@ import com.tijori.app.data.KitchenProfile
 import com.tijori.app.data.KitchenStateBlob
 import com.tijori.app.data.KitchenZone
 import com.tijori.app.data.MealSlotPlan
+import com.tijori.app.data.KitchenPantryUpdate
 import com.tijori.app.data.PantryDeductionProposal
 import com.tijori.app.data.PantryItem
-import com.tijori.app.data.PantryUpdateProposal
 import com.tijori.app.data.PreferenceRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -103,7 +103,7 @@ class Stage21KitchenBugfixAndSpeedTest {
             action = KitchenChatAction(
                 id = "act_empty",
                 type = "UPDATE_PANTRY",
-                pantryUpdates = listOf(PantryUpdateProposal(name = "Eggs", action = "SET_FILL", fillLevel = "EMPTY"))
+                pantryUpdates = listOf(KitchenPantryUpdate(name = "Eggs", action = "SET_FILL", fillLevel = "EMPTY"))
             ),
             todayIso = "2026-12-27",
             nowMs = 200L
@@ -119,7 +119,7 @@ class Stage21KitchenBugfixAndSpeedTest {
             action = KitchenChatAction(
                 id = "act_half",
                 type = "UPDATE_PANTRY",
-                pantryUpdates = listOf(PantryUpdateProposal(name = "Eggs", action = "SET_FILL", fillLevel = "HALF"))
+                pantryUpdates = listOf(KitchenPantryUpdate(name = "Eggs", action = "SET_FILL", fillLevel = "HALF"))
             ),
             todayIso = "2026-12-27",
             nowMs = 300L
@@ -214,7 +214,7 @@ class Stage21KitchenBugfixAndSpeedTest {
         assertTrue(AiModelRouter.isSamplingParamsAllowed("gemini-4-hydrogen"))
 
         val now = 1_700_000_000_000L
-        AiModelRouter.recordLastWorking(hasMedia = false, provider = "gemini", apiKey = "k2", model = "gemini-3.5-flash-lite")
+        AiModelRouter.recordLastWorking(isMultimodal = false, provider = "gemini", apiKey = "k2", model = "gemini-3.5-flash-lite")
         AiModelRouter.recordServerRateLimit(keyIndex = 0, model = "gemini-4-hydrogen", httpCode = 429, nowMs = now, dayIso = "2026-12-27")
 
         val exported = AiModelRouter.exportPersistentStateJson(now)
