@@ -898,7 +898,27 @@ class TijoriRepository(private val appContext: Context) {
                     val safePrices = parsed.priceHistory ?: emptyList()
                     @Suppress("USELESS_ELVIS")
                     val safeZones = (parsed.zones ?: emptyList()).ifEmpty { KitchenDefaults.defaultZones() }
+                    val rawProfile = parsed.profile
+                    @Suppress("USELESS_ELVIS")
+                    val safeAvoided = ((rawProfile.avoidedFoods ?: emptyList()).ifEmpty { listOf("Buff", "Pork", "Seafood / Fish") }).toMutableList().apply {
+                        for (b in KitchenDefaults.STRICT_BANNED_FOODS) {
+                            if (none { it.equals(b, ignoreCase = true) }) add(0, b)
+                        }
+                    }
+                    @Suppress("USELESS_ELVIS")
+                    val safeProfile = rawProfile.copy(
+                        householdSize = rawProfile.householdSize.coerceAtLeast(1),
+                        allowedProteins = (rawProfile.allowedProteins ?: emptyList()).ifEmpty { KitchenProfile().allowedProteins },
+                        favoriteProteins = (rawProfile.favoriteProteins ?: emptyList()).ifEmpty { KitchenProfile().favoriteProteins },
+                        avoidedFoods = safeAvoided,
+                        scheduleNote = (rawProfile.scheduleNote ?: "").ifBlank { KitchenDefaults.DEFAULT_SCHEDULE_NOTE },
+                        tasteProfile = (rawProfile.tasteProfile ?: "").ifBlank { KitchenDefaults.DEFAULT_TASTE_PROFILE },
+                        favoriteDishes = (rawProfile.favoriteDishes ?: emptyList()).ifEmpty { KitchenDefaults.DEFAULT_FAVORITE_DISHES },
+                        equipment = (rawProfile.equipment ?: emptyList()).ifEmpty { KitchenProfile().equipment },
+                        weightHistory = rawProfile.weightHistory ?: emptyList()
+                    )
                     return parsed.copy(
+                        profile = safeProfile,
                         zones = safeZones,
                         utensils = safeUtensils,
                         priceHistory = safePrices

@@ -61,17 +61,20 @@ object AiClient {
         kitchenOpenRouterKey = openRouterKey.trim()
     }
 
-    fun getEffectiveKitchenGeminiKeys(): List<String> {
-        val list = mutableListOf<String>()
-        list.addAll(kitchenGeminiKeys)
-        // Fallback cleanly to finance keys only if Kitchen keys aren't provided or exhausted
-        for (k in getEffectiveGeminiKeys()) {
-            if (k !in list) list.add(k)
-        }
-        return list
-    }
+    fun getEffectiveKitchenGeminiKeys(): List<String> =
+        AiModelRouter.buildUnifiedGeminiPool(kitchenGeminiKeys, userGeminiKeys, DEFAULT_GEMINI_KEY)
 
-    fun getEffectiveKitchenOpenRouterKey(): String = kitchenOpenRouterKey.ifBlank { getEffectiveOpenRouterKey() }
+    fun getEffectiveKitchenOpenRouterKeys(): List<String> =
+        AiModelRouter.buildUnifiedOpenRouterPool(kitchenOpenRouterKey, userOpenRouterKey, DEFAULT_OPENROUTER_KEY)
+
+    fun getEffectiveKitchenOpenRouterKey(): String =
+        getEffectiveKitchenOpenRouterKeys().firstOrNull().orEmpty()
+
+    fun getUnifiedKeyPoolSummary(): String {
+        val g = getEffectiveKitchenGeminiKeys().size
+        val o = getEffectiveKitchenOpenRouterKeys().size
+        return "$g Gemini + $o OpenRouter keys pooled"
+    }
 
     fun clearChatHistory() { chatHistory.clear() }
 
@@ -848,6 +851,96 @@ object AiClient {
         return null
     }
 
+    internal data class KitchenAiCallResult(
+        val text: String?,
+        val modelLabel: String,
+        val provider: String,
+        val diagnostic: String
+    )
+
+    internal fun callSingleCandidate(
+        cand: KeyModelCandidate,
+        systemText: String?,
+        userText: String,
+        imageB64: String?,
+        expectJson: Boolean,
+        maxTokens: Int,
+        thinkingLevel: String? = null
+    ): Pair<String?, String> {
+        return if (cand.provider == "gemini") {
+            val (text, diag) = callGemini(
+                apiKey = cand.apiKey,
+                model = cand.model,
+                systemText = systemText,
+                userText = userText,
+                imageB64 = imageB64,
+                expectJson = expectJson,
+                maxTokens = maxTokens,
+                thinkingLevel = thinkingLevel
+            )
+            if (!text.isNullOrBlank()) {
+                AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                text to diag
+            } else {
+                if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                null to "uKey#${cand.keyIndex + 1}: $diag"
+            }
+        } else {
+            val (text, diag) = callOpenRouter(
+                apiKey = cand.apiKey,
+                model = cand.model,
+                systemText = systemText,
+                userText = userText,
+                imageB64 = imageB64,
+                expectJson = expectJson,
+                maxTokens = maxTokens
+            )
+            if (!text.isNullOrBlank()) {
+                AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                text to diag
+            } else {
+                if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                null to "OR#${(-cand.keyIndex - 99)}: $diag"
+            }
+        }
+    }
+
+    internal fun callKitchenWithPriority(
+        systemText: String?,
+        userText: String,
+        imageB64: String?,
+        expectJson: Boolean,
+        maxTokens: Int,
+        isVision: Boolean,
+        thinkingLevel: String? = null
+    ): KitchenAiCallResult {
+        val chain = if (isVision) AiModelRouter.KITCHEN_VISION_CHAIN else AiModelRouter.KITCHEN_FLAGSHIP_CHAIN
+        val candidates = AiModelRouter.buildKitchenPriorityPlan(
+            geminiPool = getEffectiveKitchenGeminiKeys(),
+            openRouterPool = getEffectiveKitchenOpenRouterKeys(),
+            chain = chain
+        )
+        var lastDiag = "No API keys available"
+        val trace = mutableListOf<String>()
+        for (cand in candidates) {
+            val effThinking = if (cand.provider == "gemini" && AiModelRouter.supportsThinkingConfig(cand.model)) thinkingLevel else null
+            val (text, diag) = callSingleCandidate(cand, systemText, userText, imageB64, expectJson, maxTokens, effThinking)
+            if (!text.isNullOrBlank()) {
+                val label = cand.model.substringAfterLast("/").removeSuffix(":free")
+                val fmt = AiModelRouter.formatDiagnostic(label, chain.first().second, effThinking, trace, cand.keyIndex)
+                lastKitchenDiagnostic = fmt
+                return KitchenAiCallResult(text = text, modelLabel = label, provider = cand.provider, diagnostic = fmt)
+            }
+            trace.add("${cand.model}: $diag")
+            lastDiag = diag
+        }
+        val summary = trace.joinToString(" | ").take(240).ifBlank { lastDiag }
+        lastKitchenDiagnostic = summary
+        return KitchenAiCallResult(text = null, modelLabel = "", provider = "", diagnostic = summary)
+    }
+
     internal fun callKitchenModel(
         provider: String,
         model: String,
@@ -858,23 +951,18 @@ object AiClient {
         maxTokens: Int,
         thinkingLevel: String? = null
     ): Pair<String?, String> {
-        if (provider == "gemini") {
-            val ordered = AiModelRouter.orderKeysLeastUsed(getEffectiveKitchenGeminiKeys(), model)
-            var lastDiag = "no Gemini keys"
-            for ((idx, apiKey) in ordered) {
-                val (text, diag) = callGemini(apiKey, model, systemText, userText, imageB64, expectJson, maxTokens, thinkingLevel)
-                if (!text.isNullOrBlank()) {
-                    AiModelRouter.recordCallSuccess(idx, model)
-                    return text to diag
-                }
-                if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(idx, model, 429)
-                else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(idx, model, 503)
-                lastDiag = "kKey#${idx + 1}: $diag"
-            }
-            return null to lastDiag
-        } else {
-            return callOpenRouter(getEffectiveKitchenOpenRouterKey(), model, systemText, userText, imageB64, expectJson, maxTokens)
+        val candidates = AiModelRouter.buildKitchenPriorityPlan(
+            geminiPool = getEffectiveKitchenGeminiKeys(),
+            openRouterPool = getEffectiveKitchenOpenRouterKeys(),
+            chain = listOf(provider to model)
+        )
+        var lastDiag = "no keys available"
+        for (cand in candidates) {
+            val (text, diag) = callSingleCandidate(cand, systemText, userText, imageB64, expectJson, maxTokens, thinkingLevel)
+            if (!text.isNullOrBlank()) return text to diag
+            lastDiag = diag
         }
+        return null to lastDiag
     }
 
     internal fun parseJsonObjectShared(raw: String): JsonObject? = parseJsonObject(raw)

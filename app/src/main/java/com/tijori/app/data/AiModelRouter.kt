@@ -25,6 +25,7 @@ data class KeyModelCandidate(
  */
 object AiModelRouter {
     const val PRIMARY_ANALYST_MODEL = "gemini-helium"
+    const val KITCHEN_AI_PRIORITY_ENABLED = true
 
     val HEAVY_GEMINI_MODELS: List<String> = listOf(
         "gemini-helium",
@@ -33,6 +34,29 @@ object AiModelRouter {
 
     val HEAVY_OPENROUTER_MODELS: List<String> = listOf(
         "nvidia/nemotron-3-ultra-550b-a55b:free"
+    )
+
+    /**
+     * Kitchen-First Flagship Chain: highest-reasoning models reserved for
+     * Meal Planning, Kitchen Insights / Coach Notes, and Recipe Adaptation.
+     */
+    val KITCHEN_FLAGSHIP_CHAIN: List<Pair<String, String>> = listOf(
+        "gemini" to "gemini-helium",
+        "gemini" to "gemini-4-hydrogen",
+        "openrouter" to "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "openrouter" to "google/gemma-4-31b-it:free"
+    )
+
+    /**
+     * Kitchen-First Multimodal Vision Chain: strongest multimodal vision models
+     * first for meal plate analysis and pantry mapping, falling back gracefully on 429/timeout.
+     */
+    val KITCHEN_VISION_CHAIN: List<Pair<String, String>> = listOf(
+        "gemini" to "gemini-helium",
+        "gemini" to "gemini-4-hydrogen",
+        "openrouter" to "qwen/qwen2.5-vl-72b-instruct:free",
+        "openrouter" to "google/gemma-4-31b-it:free",
+        "gemini" to "gemini-3.5-flash-lite"
     )
 
     val DEEP_ANALYSIS_CHAIN: List<Pair<String, String>> = listOf(
@@ -121,6 +145,81 @@ object AiModelRouter {
             }
         }
         return out
+    }
+
+    /**
+     * Pools ALL configured Gemini API keys (Kitchen + Finance, deduplicated)
+     * so Kitchen can draw from the full key pool with zero artificial bottleneck.
+     */
+    fun buildUnifiedGeminiPool(
+        kitchenKeys: List<String>,
+        financeKeys: List<String>,
+        defaultKey: String = ""
+    ): List<String> {
+        val pooled = (kitchenKeys + financeKeys)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        return if (pooled.isNotEmpty()) pooled else listOfNotNull(defaultKey.trim().takeIf { it.isNotBlank() })
+    }
+
+    /**
+     * Pools ALL configured OpenRouter API keys (Kitchen + Finance, deduplicated).
+     */
+    fun buildUnifiedOpenRouterPool(
+        kitchenKey: String,
+        financeKey: String,
+        defaultKey: String = ""
+    ): List<String> {
+        val pooled = listOf(kitchenKey, financeKey)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        return if (pooled.isNotEmpty()) pooled else listOfNotNull(defaultKey.trim().takeIf { it.isNotBlank() })
+    }
+
+    /**
+     * Builds a Kitchen-First priority execution plan across the FULL unified key pool.
+     * Ordering contract:
+     *   1) Non-cooled-down candidates before cooled-down (429/503) candidates
+     *   2) Highest-quality model tier FIRST (tries every unified key on Tier 0 before stepping down to Tier 1)
+     *   3) Least-used today for that (keySlot, model)
+     *   4) Key slot index
+     */
+    fun buildKitchenPriorityPlan(
+        geminiPool: List<String>,
+        openRouterPool: List<String>,
+        chain: List<Pair<String, String>> = KITCHEN_FLAGSHIP_CHAIN,
+        nowMs: Long = System.currentTimeMillis(),
+        dayIso: String = LocalDate.now().toString()
+    ): List<KeyModelCandidate> {
+        val cleanGem = geminiPool.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val cleanOr = openRouterPool.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val candidates = mutableListOf<Pair<Int, KeyModelCandidate>>()
+
+        chain.forEachIndexed { tierIdx, (provider, model) ->
+            when (provider) {
+                "gemini" -> cleanGem.forEachIndexed { kIdx, key ->
+                    candidates.add(tierIdx to KeyModelCandidate("gemini", model, kIdx, key))
+                }
+                "openrouter" -> cleanOr.forEachIndexed { oIdx, key ->
+                    // Use negative keyIndex slots (-100 - oIdx) so OpenRouter cooldowns never collide with Gemini slots
+                    candidates.add(tierIdx to KeyModelCandidate("openrouter", model, -100 - oIdx, key))
+                }
+            }
+        }
+
+        return candidates.sortedWith(
+            compareBy<Pair<Int, KeyModelCandidate>>(
+                { (_, c) ->
+                    val cd = cooldownUntilMs[cooldownBucketKey(c.keyIndex, c.model)] ?: 0L
+                    if (cd > nowMs) 1 else 0
+                },
+                { (tierIdx, _) -> tierIdx },
+                { (_, c) -> dailyUsageCounts[usageBucketKey(c.keyIndex, c.model, dayIso)] ?: 0 },
+                { (_, c) -> c.keyIndex }
+            )
+        ).map { it.second }
     }
 
     fun orderKeysLeastUsed(

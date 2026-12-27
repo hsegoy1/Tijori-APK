@@ -2280,20 +2280,50 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                 }
             }
 
-            // 3. Dedicated Kitchen AI Keys (Second Google Account so Finance & Kitchen quotas stay separate!)
+            // 3. Kitchen AI Priority & Unified Key Pool
             Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
                 var kGeminiTxt by remember { mutableStateOf(vm.repo.getKitchenGeminiKeysRaw()) }
                 var kOrTxt by remember { mutableStateOf(vm.repo.getKitchenOpenRouterKey()) }
                 val kDiag = remember { vm.repo.getLastKitchenDiagnostic() }
+                val poolSummary = remember(kGeminiTxt, kOrTxt, key1, key2, key3, key4, openRouterKeyTxt) {
+                    AiClient.getUnifiedKeyPoolSummary()
+                }
+                val latestPlanModel = remember { vm.kitchen.value.mealPlan?.model.orEmpty() }
 
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Kitchen AI Keys (Separate Account)", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Kitchen AI Priority", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.KitchenAccent)
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = TijoriColors.KitchenSoft
+                        ) {
+                            Text(
+                                "FLAGSHIP ACTIVE",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TijoriColors.KitchenAccent,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                     Text(
-                        "Paste Gemini Free Tier key(s) from your 2nd Google account here so Kitchen 4-day meal plans & plate scans never eat into Finance Hydrogen tokens. Falls back to Finance keys if left blank.",
+                        "Unified pool: $poolSummary. Kitchen Meal Plans, Insights & Vision get TOP priority (${AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.take(2).joinToString(" → ") { it.second }} → Nemotron Ultra) across ALL saved Finance + Kitchen keys. Routine SMS/category tagging stays on Flash-Lite.",
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
                         color = TijoriColors.TextDim
                     )
+                    if (latestPlanModel.isNotBlank()) {
+                        Text(
+                            "Latest meal plan model: $latestPlanModel",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TijoriColors.KitchenAccent
+                        )
+                    }
                     OutlinedTextField(
                         value = kGeminiTxt,
                         onValueChange = { kGeminiTxt = it },

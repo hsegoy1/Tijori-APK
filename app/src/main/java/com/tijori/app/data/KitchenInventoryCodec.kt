@@ -25,8 +25,13 @@ object KitchenInventoryCodec {
         val dailyKcalTarget: Int? = null,
         val dailyProteinTarget: Int? = null,
         val dailyFiberTarget: Int? = null,
+        val householdSize: Int? = null,
         val allowedProteins: List<String>? = null,
+        val favoriteProteins: List<String>? = null,
         val avoidedFoods: List<String>? = null,
+        val scheduleNote: String? = null,
+        val tasteProfile: String? = null,
+        val favoriteDishes: List<String>? = null,
         val equipment: List<String>? = null,
         val weightHistory: List<WeightEntry>? = null
     )
@@ -511,8 +516,13 @@ object KitchenInventoryCodec {
             dailyKcalTarget = optInt(o, "dailyKcalTarget")?.coerceIn(800, 6000),
             dailyProteinTarget = optInt(o, "dailyProteinTarget")?.coerceIn(20, 400),
             dailyFiberTarget = optInt(o, "dailyFiberTarget")?.coerceIn(5, 120),
+            householdSize = optInt(o, "householdSize")?.coerceIn(1, 20),
             allowedProteins = optStrList(o, "allowedProteins"),
+            favoriteProteins = optStrList(o, "favoriteProteins"),
             avoidedFoods = optStrList(o, "avoidedFoods"),
+            scheduleNote = str(o, "scheduleNote").takeIf { it.isNotBlank() },
+            tasteProfile = str(o, "tasteProfile").takeIf { it.isNotBlank() },
+            favoriteDishes = optStrList(o, "favoriteDishes"),
             equipment = optStrList(o, "equipment"),
             weightHistory = weights
         )
@@ -520,6 +530,12 @@ object KitchenInventoryCodec {
 
     private fun applyProfilePatch(base: KitchenProfile, patch: ParsedProfilePatch?): KitchenProfile {
         if (patch == null) return base
+        val mergedAvoided = (patch.avoidedFoods ?: base.avoidedFoods).toMutableList()
+        for (banned in KitchenDefaults.STRICT_BANNED_FOODS) {
+            if (mergedAvoided.none { it.equals(banned, ignoreCase = true) }) {
+                mergedAvoided.add(0, banned)
+            }
+        }
         return base.copy(
             heightCm = patch.heightCm ?: base.heightCm,
             weightKg = patch.weightKg ?: base.weightKg,
@@ -527,8 +543,13 @@ object KitchenInventoryCodec {
             dailyKcalTarget = patch.dailyKcalTarget ?: base.dailyKcalTarget,
             dailyProteinTarget = patch.dailyProteinTarget ?: base.dailyProteinTarget,
             dailyFiberTarget = patch.dailyFiberTarget ?: base.dailyFiberTarget,
+            householdSize = patch.householdSize ?: base.householdSize,
             allowedProteins = patch.allowedProteins ?: base.allowedProteins,
-            avoidedFoods = patch.avoidedFoods ?: base.avoidedFoods,
+            favoriteProteins = patch.favoriteProteins ?: base.favoriteProteins,
+            avoidedFoods = mergedAvoided,
+            scheduleNote = patch.scheduleNote ?: base.scheduleNote,
+            tasteProfile = patch.tasteProfile ?: base.tasteProfile,
+            favoriteDishes = patch.favoriteDishes ?: base.favoriteDishes,
             equipment = patch.equipment ?: base.equipment,
             weightHistory = patch.weightHistory ?: base.weightHistory
         )

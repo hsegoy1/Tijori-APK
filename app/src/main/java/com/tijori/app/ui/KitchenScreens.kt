@@ -1059,7 +1059,8 @@ fun KitchenChefScreen(
     ) {
         KitchenTopHeader(
             title = "Chef",
-            subtitle = plan?.let { "4-day offline backup · via ${it.model.ifBlank { "Hydrogen" }}" } ?: "Powered by Gemini 4 Hydrogen",
+            subtitle = plan?.let { "AI Priority · via ${it.model.ifBlank { AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.first().second }}" }
+                ?: "AI Priority · ${AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.first().second} flagship",
             vm = vm
         )
 
@@ -1104,7 +1105,7 @@ fun KitchenChefScreen(
                 Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("No 4-Day Plan Cached Yet", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
                     Text(
-                        "Tap below to generate 4 days of high-protein, low-belly-fat solo recipes tailored to your exact mapped pantry and cooking gear.",
+                        "Tap below to generate 4 days of solo Kathmandu high-protein recipes (Chicken-forward, Buff/Pork-free, cold-morning friendly, post-7 PM dinners) matched to your mapped pantry and vada.",
                         fontSize = 12.5.sp,
                         color = TijoriColors.TextDim
                     )
@@ -1115,7 +1116,7 @@ fun KitchenChefScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.KitchenSolid, contentColor = TijoriColors.Bg),
                         modifier = Modifier.fillMaxWidth().height(48.dp)
                     ) {
-                        Text(if (isGenerating) "Hydrogen is crafting 4 days…" else "Generate 4-Day Backup Plan", fontWeight = FontWeight.Bold)
+                        Text(if (isGenerating) "Flagship AI crafting 4 days…" else "Generate 4-Day Backup Plan", fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1126,7 +1127,26 @@ fun KitchenChefScreen(
                     color = TijoriColors.KitchenSoft,
                     modifier = Modifier.fillMaxWidth().border(1.dp, TijoriColors.KitchenBorder.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
                 ) {
-                    Text(plan.coachNote, fontSize = 12.5.sp, lineHeight = 18.sp, color = TijoriColors.TextBright, modifier = Modifier.padding(13.dp))
+                    Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Kitchen Insight · Priority AI",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TijoriColors.KitchenAccent
+                            )
+                            Text(
+                                plan.model.ifBlank { AiModelRouter.KITCHEN_FLAGSHIP_CHAIN.first().second },
+                                fontSize = 10.5.sp,
+                                color = TijoriColors.TextDim
+                            )
+                        }
+                        Text(plan.coachNote, fontSize = 12.5.sp, lineHeight = 18.sp, color = TijoriColors.TextBright)
+                    }
                 }
             }
 

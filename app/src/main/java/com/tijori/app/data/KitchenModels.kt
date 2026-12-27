@@ -7,8 +7,13 @@ data class KitchenProfile(
     val dailyKcalTarget: Int = 1800,
     val dailyProteinTarget: Int = 130,
     val dailyFiberTarget: Int = 28,
+    val householdSize: Int = 1,
     val allowedProteins: List<String> = listOf("Chicken", "Mutton", "Eggs", "Curd / Paneer", "Dal / Chana", "Sattu", "Soy Chunks"),
-    val avoidedFoods: List<String> = listOf("Pork", "Buff", "Seafood / Fish"),
+    val favoriteProteins: List<String> = listOf("Chicken", "Eggs"),
+    val avoidedFoods: List<String> = listOf("Buff", "Pork", "Seafood / Fish"),
+    val scheduleNote: String = KitchenDefaults.DEFAULT_SCHEDULE_NOTE,
+    val tasteProfile: String = KitchenDefaults.DEFAULT_TASTE_PROFILE,
+    val favoriteDishes: List<String> = KitchenDefaults.DEFAULT_FAVORITE_DISHES,
     val equipment: List<String> = listOf("Air Fryer", "Frying Pan", "Steamer", "Rice Cooker", "Momo Maker", "Gas / Induction Stove"),
     val mappingCompleted: Boolean = false,
     val weightHistory: List<WeightEntry> = emptyList()
@@ -278,6 +283,40 @@ object KitchenDefaults {
         "SERVING" -> "Serving"
         else -> kind
     }
+
+    val STRICT_BANNED_FOODS = listOf("Buff", "Pork")
+
+    const val DEFAULT_SCHEDULE_NOTE =
+        "Lives alone. Works 9 AM–6 PM, gets home around 7:00 PM and needs rest before cooking. Wakes ~6 AM but winter mornings are cold/slow (0–5 min max). Lunch/khaja cooking window is super slim; dinner is the main home-cooked meal."
+
+    const val DEFAULT_TASTE_PROFILE =
+        "Nepali daily platter comfort + healthy high-protein twists, with occasional easy non-Nepali dishes. Prioritize chicken frequently, balanced with eggs, dal/chana, soy chunks, paneer, curd, sattu, and veggies."
+
+    val DEFAULT_FAVORITE_DISHES = listOf(
+        "Air Fryer Chicken / Sekuwa",
+        "Nepali Chicken Curry",
+        "Pulao + Egg Bhurji Gravy",
+        "Pulao + Curd Aloo Soyabean",
+        "Pulao + Besan-Curd Paneer Bhurji",
+        "Pulao + Air-Fried Aloo Gobhi Matar",
+        "Pulao + Kala Chana Curry",
+        "High-Protein Soya & Paneer Veggie Stir-Fry",
+        "Omelette + Chiura Dalmoth",
+        "Aalu Jeera + Chiura Dalmoth",
+        "Aalu Chana / Chana Bhuja",
+        "5-Min Liquid-Batter Anda Paratha",
+        "Oats Omelette",
+        "High-Protein Chana/Paneer Salad",
+        "Egg-Curd Toast Sandwich",
+        "Folded Cheese-Tomato Omelette Toast",
+        "5-Min Pan Egg-Bread Pizza",
+        "Noodle Soup (High-Protein Upgrade)",
+        "Fried Rice / Masala Pasta",
+        "Nepali Tiffin Box Combos",
+        "Air Fryer Garlic Toast / Sattu Litti",
+        "Light Veg Burger (Air-Fried Tikki)",
+        "Occasional Light Suji Haluwa"
+    )
 
     fun defaultZones(): List<KitchenZone> = listOf(
         KitchenZone(id = "z_fridge", name = "Fridge", kind = "FRIDGE"),
