@@ -56,6 +56,7 @@ fun KitchenChatScreen(
     val kitchen by vm.kitchen.collectAsState()
     val isSending by vm.isKitchenChatSending.collectAsState()
     val autoStartVoice by vm.kitchenChatAutoVoice.collectAsState()
+    val pendingPhotos by vm.pendingChatPhotos.collectAsState()
 
     val voiceHelper = remember { KitchenVoiceHelper(context) }
     val isRecording by voiceHelper.isRecording.collectAsState()
@@ -67,14 +68,27 @@ fun KitchenChatScreen(
     var inputTxt by remember { mutableStateOf("") }
     var voiceModeOn by remember { mutableStateOf(false) }
     var recSeconds by remember { mutableIntStateOf(0) }
+    var thinkingSeconds by remember { mutableIntStateOf(0) }
     var pendingSpeechFallback by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val messages = kitchen.chatHistory
 
     LaunchedEffect(messages.size, isSending) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0))
+        if (messages.isNotEmpty() || isSending) {
+            listState.animateScrollToItem((messages.size + if (isSending) 0 else -1).coerceAtLeast(0))
+        }
+    }
+
+    LaunchedEffect(isSending) {
+        if (isSending) {
+            thinkingSeconds = 0
+            while (true) {
+                delay(1000L)
+                thinkingSeconds++
+            }
+        } else {
+            thinkingSeconds = 0
         }
     }
 
@@ -87,12 +101,15 @@ fun KitchenChatScreen(
                 if (recSeconds >= 45) {
                     val clip = voiceHelper.stopRecordingToBase64()
                     if (clip != null) {
+                        val attached = pendingPhotos.toList()
                         vm.sendKitchenChat(
-                            userText = "",
+                            userText = inputTxt.trim(),
                             audioB64 = clip.first,
                             audioMimeType = clip.second,
+                            imagePaths = attached,
                             onReplyReady = { if (voiceModeOn) voiceHelper.speak(it) }
                         )
+                        inputTxt = ""
                     }
                     break
                 }
@@ -165,10 +182,12 @@ fun KitchenChatScreen(
             val clip = voiceHelper.stopRecordingToBase64()
             if (clip != null) {
                 TijoriHaptics.confirm(view)
+                val attached = pendingPhotos.toList()
                 vm.sendKitchenChat(
                     userText = inputTxt.trim(),
                     audioB64 = clip.first,
                     audioMimeType = clip.second,
+                    imagePaths = attached,
                     onReplyReady = { if (voiceModeOn) voiceHelper.speak(it) }
                 )
                 inputTxt = ""
@@ -213,7 +232,7 @@ fun KitchenChatScreen(
                     Text(".", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TijoriColors.KitchenAccent)
                 }
                 Text(
-                    if (voiceModeOn) "Voice replies ON · Gemini helium → hydrogen → neon" else "Gemini multimodal · Nepanglish + Photo",
+                    if (voiceModeOn) "Voice replies ON · Fast Gemini multimodal" else "Fast Gemini · Text + Voice + Multi-Photo",
                     fontSize = 11.sp,
                     color = if (voiceModeOn) TijoriColors.KitchenAccent else TijoriColors.TextDim,
                     maxLines = 1,
@@ -366,15 +385,33 @@ fun KitchenChatScreen(
                                 .then(if (isUser) Modifier.border(1.dp, TijoriColors.KitchenBorder.copy(alpha = 0.5f), RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp)) else Modifier)
                         ) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                if (msg.imagePath.isNotBlank()) {
-                                    val bmp = rememberThumbnailBitmap(msg.imagePath)
+                                val imgs = msg.allImagePaths()
+                                if (imgs.size == 1) {
+                                    val bmp = rememberThumbnailBitmap(imgs.first())
                                     if (bmp != null) {
                                         Image(
                                             bitmap = bmp,
                                             contentDescription = "Chat photo",
                                             contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxWidth().height(120.dp).clip(RoundedCornerShape(12.dp))
+                                            modifier = Modifier.fillMaxWidth().height(132.dp).clip(RoundedCornerShape(12.dp))
                                         )
+                                    }
+                                } else if (imgs.size > 1) {
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        imgs.forEach { p ->
+                                            val bmp = rememberThumbnailBitmap(p)
+                                            if (bmp != null) {
+                                                Image(
+                                                    bitmap = bmp,
+                                                    contentDescription = "Chat photo",
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.size(92.dp).clip(RoundedCornerShape(12.dp))
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                                 if (msg.hasAudio) {
@@ -436,7 +473,100 @@ fun KitchenChatScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = TijoriColors.KitchenAccent)
-                                Text("Thinking…", fontSize = 12.5.sp, color = TijoriColors.TextDim)
+                                Text(
+                                    if (thinkingSeconds > 0) "Thinking… ${thinkingSeconds}s" else "Thinking…",
+                                    fontSize = 12.5.sp,
+                                    color = TijoriColors.TextDim
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Staged Multi-Photo Preview Strip (attach 1..6 pics + type your message together!)
+        AnimatedVisibility(visible = pendingPhotos.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = TijoriColors.Surface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, TijoriColors.KitchenBorder.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "${pendingPhotos.size}/6 photo${if (pendingPhotos.size == 1) "" else "s"} ready — add a note below, then send",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TijoriColors.KitchenAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            "Clear",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TijoriColors.TextDim,
+                            modifier = Modifier.clickable { vm.clearPendingChatPhotos() }.padding(horizontal = 6.dp)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        pendingPhotos.forEach { path ->
+                            val bmp = rememberThumbnailBitmap(path)
+                            Box(modifier = Modifier.size(64.dp)) {
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp,
+                                        contentDescription = "Attached photo",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .border(1.dp, TijoriColors.Hairline, RoundedCornerShape(12.dp))
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)).background(TijoriColors.SurfaceAlt),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Rounded.Image, contentDescription = null, tint = TijoriColors.TextDim)
+                                    }
+                                }
+                                Surface(
+                                    onClick = { vm.removePendingChatPhoto(path) },
+                                    shape = CircleShape,
+                                    color = TijoriColors.Bg.copy(alpha = 0.88f),
+                                    modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).size(20.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Remove photo", tint = TijoriColors.TextBright, modifier = Modifier.size(13.dp))
+                                    }
+                                }
+                            }
+                        }
+                        if (pendingPhotos.size < 6) {
+                            Surface(
+                                onClick = { onPickChatGallery() },
+                                shape = RoundedCornerShape(12.dp),
+                                color = TijoriColors.SurfaceAlt,
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .border(1.dp, TijoriColors.Hairline, RoundedCornerShape(12.dp))
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = "Add more photos", tint = TijoriColors.KitchenAccent, modifier = Modifier.size(22.dp))
+                                }
                             }
                         }
                     }
@@ -471,30 +601,39 @@ fun KitchenChatScreen(
             }
         }
 
+        val canSend = (inputTxt.isNotBlank() || pendingPhotos.isNotEmpty()) && !isSending && !isRecording
+
         // Composer Bar: Camera | Gallery | Input | Mic | Send
         Row(
             modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             IconButton(
                 onClick = { onSnapChatCamera() },
                 modifier = Modifier.size(40.dp).clip(CircleShape).background(TijoriColors.Surface)
             ) {
-                Icon(Icons.Rounded.PhotoCamera, contentDescription = "Snap plate or receipt", tint = TijoriColors.KitchenAccent, modifier = Modifier.size(19.dp))
+                Icon(Icons.Rounded.PhotoCamera, contentDescription = "Snap photo", tint = TijoriColors.KitchenAccent, modifier = Modifier.size(19.dp))
             }
             IconButton(
                 onClick = { onPickChatGallery() },
                 modifier = Modifier.size(40.dp).clip(CircleShape).background(TijoriColors.Surface)
             ) {
-                Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Pick photo", tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Pick photos", tint = TijoriColors.TextDim, modifier = Modifier.size(18.dp))
             }
             OutlinedTextField(
                 value = inputTxt,
                 onValueChange = { inputTxt = it },
-                placeholder = { Text("Ask, log meal, or restock…", fontSize = 13.sp, color = TijoriColors.TextDim) },
-                singleLine = true,
-                shape = RoundedCornerShape(999.dp),
+                placeholder = {
+                    Text(
+                        if (pendingPhotos.isNotEmpty()) "Add details about photo(s)…" else "Ask, log meal, or restock…",
+                        fontSize = 13.sp,
+                        color = TijoriColors.TextDim
+                    )
+                },
+                minLines = 1,
+                maxLines = 4,
+                shape = RoundedCornerShape(22.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedContainerColor = TijoriColors.Surface,
                     unfocusedContainerColor = TijoriColors.Surface,
@@ -505,38 +644,38 @@ fun KitchenChatScreen(
                 ),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = {
-                    if (inputTxt.isNotBlank() && !isSending) {
+                    if (canSend) {
                         val txt = inputTxt.trim()
+                        val attached = pendingPhotos.toList()
                         inputTxt = ""
-                        vm.sendKitchenChat(txt, onReplyReady = { if (voiceModeOn) voiceHelper.speak(it) })
+                        vm.sendKitchenChat(txt, imagePaths = attached, onReplyReady = { if (voiceModeOn) voiceHelper.speak(it) })
                     }
                 }),
                 modifier = Modifier.weight(1f)
             )
-            // Primary Mic button (Tap to start/stop AAC voice note)
+            // Mic button (always available to send voice note alone OR with staged photos!)
             Surface(
                 onClick = { toggleRecord() },
                 shape = CircleShape,
-                color = if (isRecording) TijoriColors.Due else if (inputTxt.isBlank()) TijoriColors.KitchenSolid else TijoriColors.SurfaceAlt,
+                color = if (isRecording) TijoriColors.Due else if (!canSend) TijoriColors.KitchenSolid else TijoriColors.SurfaceAlt,
                 modifier = Modifier.size(44.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         if (isRecording) Icons.Rounded.Stop else Icons.Rounded.Mic,
                         contentDescription = if (isRecording) "Stop & send voice" else "Voice note",
-                        tint = if (isRecording) TijoriColors.TextBright else if (inputTxt.isBlank()) TijoriColors.Bg else TijoriColors.KitchenAccent,
+                        tint = if (isRecording) TijoriColors.TextBright else if (!canSend) TijoriColors.Bg else TijoriColors.KitchenAccent,
                         modifier = Modifier.size(21.dp)
                     )
                 }
             }
-            if (inputTxt.isNotBlank() && !isRecording) {
+            if (canSend) {
                 Surface(
                     onClick = {
-                        if (!isSending) {
-                            val txt = inputTxt.trim()
-                            inputTxt = ""
-                            vm.sendKitchenChat(txt, onReplyReady = { if (voiceModeOn) voiceHelper.speak(it) })
-                        }
+                        val txt = inputTxt.trim()
+                        val attached = pendingPhotos.toList()
+                        inputTxt = ""
+                        vm.sendKitchenChat(txt, imagePaths = attached, onReplyReady = { if (voiceModeOn) voiceHelper.speak(it) })
                     },
                     shape = CircleShape,
                     color = TijoriColors.KitchenSolid,

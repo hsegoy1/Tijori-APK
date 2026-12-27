@@ -1330,6 +1330,7 @@ object KitchenEngine {
             msg.copy(
                 text = msg.text ?: "",
                 imagePath = msg.imagePath ?: "",
+                imagePaths = msg.imagePaths ?: emptyList(),
                 modelUsed = msg.modelUsed ?: "",
                 appliedActionIds = msg.appliedActionIds ?: emptyList(),
                 actions = (msg.actions ?: emptyList()).map { act ->

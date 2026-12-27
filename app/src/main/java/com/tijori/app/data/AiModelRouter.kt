@@ -65,6 +65,31 @@ object AiModelRouter {
      */
     val KITCHEN_VISION_CHAIN: List<Pair<String, String>> = KITCHEN_MULTIMODAL_CHAIN
 
+    /**
+     * Fast interactive Kitchen Chat Multimodal Chain (image(s) or audio attached):
+     * Strictly Gemini-only, prioritizes fast low-latency multimodal models over slow heavyweight defaults.
+     */
+    val KITCHEN_CHAT_MULTIMODAL_CHAIN: List<Pair<String, String>> = listOf(
+        "gemini" to "gemini-4-hydrogen",
+        "gemini" to "gemini-3.5-flash-lite",
+        "gemini" to "gemini-4-neon",
+        "gemini" to "gemini-3.1-flash-lite",
+        "gemini" to "gemini-helium"
+    )
+
+    /**
+     * Fast interactive Kitchen Chat Text Chain: snappy low-latency replies with smart fallback.
+     */
+    val KITCHEN_CHAT_TEXT_CHAIN: List<Pair<String, String>> = listOf(
+        "gemini" to "gemini-4-hydrogen",
+        "gemini" to "gemini-3.5-flash-lite",
+        "gemini" to "gemini-3.1-flash-lite",
+        "gemini" to "gemini-4-neon",
+        "gemini" to "gemini-helium",
+        "openrouter" to "google/gemma-4-31b-it:free",
+        "xai" to "grok-3-mini"
+    )
+
     val DEEP_ANALYSIS_CHAIN: List<Pair<String, String>> = listOf(
         "gemini" to "gemini-helium",
         "gemini" to "gemini-4-hydrogen",
@@ -86,10 +111,12 @@ object AiModelRouter {
 
     private val dailyUsageCounts = ConcurrentHashMap<String, Int>()
     private val cooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val workingGatewayByKey = ConcurrentHashMap<String, String>()
 
     fun resetBalancerForTest() {
         dailyUsageCounts.clear()
         cooldownUntilMs.clear()
+        workingGatewayByKey.clear()
     }
 
     private fun usageBucketKey(keyIndex: Int, model: String, dayIso: String): String = "$dayIso|$keyIndex|$model"
@@ -109,12 +136,21 @@ object AiModelRouter {
     ) {
         val cooldownDurationMs = when (httpCode) {
             429 -> 15L * 60_000L
+            404, 401, 403 -> 10L * 60_000L
             503 -> 3L * 60_000L
+            0 -> 2L * 60_000L // timeout / connection stall
             else -> 60_000L
         }
         cooldownUntilMs[cooldownBucketKey(keyIndex, model)] = nowMs + cooldownDurationMs
         val uk = usageBucketKey(keyIndex, model, dayIso)
         dailyUsageCounts[uk] = (dailyUsageCounts[uk] ?: 0) + 1
+    }
+
+    fun rememberWorkingGateway(apiKey: String, gatewayUrl: String) {
+        val clean = apiKey.trim()
+        if (clean.isBlank()) return
+        val host = if (gatewayUrl.contains("aiplatform.googleapis.com")) "aiplatform" else "devapi"
+        workingGatewayByKey[clean.takeLast(12)] = host
     }
 
     /**
@@ -324,13 +360,12 @@ object AiModelRouter {
         val enc = URLEncoder.encode(model, "UTF-8")
         val devApi = "https://generativelanguage.googleapis.com/v1beta/models/$enc:generateContent"
         val cleanKey = apiKey.trim()
-        return if (cleanKey.startsWith("AQ.")) {
-            listOf(
-                devApi,
-                "https://aiplatform.googleapis.com/v1/publishers/google/models/$enc:generateContent"
-            )
+        if (!cleanKey.startsWith("AQ.")) return listOf(devApi)
+        val aiPlatform = "https://aiplatform.googleapis.com/v1/publishers/google/models/$enc:generateContent"
+        return if (workingGatewayByKey[cleanKey.takeLast(12)] == "aiplatform") {
+            listOf(aiPlatform, devApi)
         } else {
-            listOf(devApi)
+            listOf(devApi, aiPlatform)
         }
     }
 

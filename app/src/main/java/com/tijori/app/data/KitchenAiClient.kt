@@ -542,6 +542,7 @@ object KitchenAiClient {
         audioB64: String? = null,
         audioMimeType: String = "audio/mp4",
         imagePath: String? = null,
+        imagePaths: List<String> = emptyList(),
         recentTurns: List<KitchenChatMessage> = emptyList()
     ): KitchenChatMessage {
         val today = LocalDate.now()
@@ -551,99 +552,88 @@ object KitchenAiClient {
         val eatenProt = todayLogs.sumOf { it.proteinG }
         val remKcal = (blob.profile.dailyKcalTarget - eatenKcal).coerceAtLeast(0)
         val remProt = (blob.profile.dailyProteinTarget - eatenProt).coerceAtLeast(0)
-        val zoneNames = blob.zones.associate { it.id to it.name }
-        val activeItems = blob.items.filter { it.fillLevel != "EMPTY" && !KitchenEngine.isStapleItem(it) }.take(40)
-        val stapleNames = blob.items.filter { it.fillLevel != "EMPTY" && KitchenEngine.isStapleItem(it) }.map { it.name }.take(25).joinToString(", ")
-        val expiring = KitchenEngine.computeExpiringSoon(blob.items, today).take(8).joinToString(", ") { it.shortLabel }.ifBlank { "none" }
-        val activeSummary = activeItems.joinToString("; ") {
-            "${it.name}(${zoneNames[it.zoneId] ?: "K"},${KitchenEngine.formatQty(it.estimatedPortions, it.portionUnit)})"
+        val activeItems = blob.items.filter { it.fillLevel != "EMPTY" && !KitchenEngine.isStapleItem(it) }.take(30)
+        val stapleNames = blob.items.filter { it.fillLevel != "EMPTY" && KitchenEngine.isStapleItem(it) }.map { it.name }.take(15).joinToString(", ")
+        val expiring = KitchenEngine.computeExpiringSoon(blob.items, today).take(6).joinToString(", ") { it.shortLabel }.ifBlank { "none" }
+        val activeSummary = activeItems.joinToString(", ") {
+            "${it.name}(${KitchenEngine.formatQty(it.estimatedPortions, it.portionUnit)})"
         }.ifBlank { "empty" }
-        val vadaSummary = (blob.profile.equipment + blob.utensils.map { it.name }).distinct().take(20).joinToString(", ")
-        val tonightSummary = KitchenEngine.computeTonightOptions(blob, todayStr).mapIndexed { i, m -> "#${i + 1} ${m.title} (${m.cookMinutes}m)" }.joinToString(" | ")
-        val logsSummary = todayLogs.joinToString("; ") { "${it.slot}: ${it.title} (${it.kcal}kcal/${it.proteinG}gP)" }.ifBlank { "none" }
+        val vadaSummary = (blob.profile.equipment + blob.utensils.map { it.name }).distinct().take(16).joinToString(", ")
+        val tonightSummary = KitchenEngine.computeTonightOptions(blob, todayStr).mapIndexed { i, m -> "#${i + 1} ${m.title}(${m.cookMinutes}m)" }.joinToString(" | ")
+        val logsSummary = todayLogs.joinToString(", ") { "${it.title}(${it.kcal}k/${it.proteinG}P)" }.ifBlank { "none" }
         val strictAvoid = (KitchenDefaults.STRICT_BANNED_FOODS + blob.profile.avoidedFoods).distinct().joinToString(", ")
-        val historyText = recentTurns.takeLast(6).joinToString("\n") { "${it.role.uppercase()}: ${it.text.take(180)}" }
+        val historyText = recentTurns.takeLast(4).joinToString("\n") { "${it.role.take(1).uppercase()}: ${it.text.take(120)}" }
 
-        val imgB64 = if (!imagePath.isNullOrBlank()) AiClient.compressReceiptToBase64(imagePath, maxSide = 1400, quality = 86) else null
+        val allPaths = (imagePaths + listOfNotNull(imagePath)).filter { it.isNotBlank() }.distinct().take(6)
+        val imgB64List = allPaths.mapNotNull { path ->
+            try { AiClient.compressReceiptToBase64(path, maxSide = 1024, quality = 80) } catch (ignored: Exception) { null }
+        }
 
         val systemText = """
-            You are Tijori Kitchen Chat — a concise, practical Nepali-English cooking co-pilot for a solo man (9 AM–6 PM job, home ~7 PM, cold winter mornings) in Kathmandu.
-            You understand mixed Nepanglish fluently (chiura, aalu, dalmoth, besar, kachaura, mutthi, momo, sattu, bheli, jwano, dahi, saag, vada).
-            HARD BAN: NEVER suggest Buff, Pork, or anything in [$strictAvoid]. Mutton is Weekend / Rare only.
-            Keep replies short (2–4 crisp sentences max, spoken-friendly, no markdown asterisks).
-            Whenever the user mentions eating a meal, buying/finishing groceries, needing to buy something, or swapping one of Tonight's 3 options, include action card(s) in "actions".
-            For LOG_MEAL, ALWAYS populate "usesPantryNames" with Active items consumed (if ateOutside=false) so Tijori can auto-deduct them!
-            For UPDATE_PANTRY, use real units ("pieces" for eggs, "g"/"packs" for chicken, "cups"/"ml" for milk/curd, "bunch" for greens) and "Freezer" zone for frozen chicken.
-            Respond ONLY with valid JSON.
+            Tijori Kitchen Chat — concise Nepanglish cooking co-pilot for a solo man in Kathmandu (9-6 job, home ~7 PM, cold mornings).
+            Understand Nepanglish (chiura, aalu, dalmoth, besar, kachaura, mutthi, momo, sattu, bheli, jwano, dahi, saag, vada).
+            HARD BAN: NEVER suggest Buff, Pork, or [$strictAvoid]. Mutton = Weekend/Rare only.
+            Reply in 2-3 crisp sentences, no markdown.
+            Include "actions" cards when user logs food, updates/buys groceries, requests buy list items, or swaps Tonight.
+            If multiple photos are attached, inspect ALL of them together alongside the user's message so nothing is missed!
+            LOG_MEAL: populate "usesPantryNames" with Active items eaten (when ateOutside=false) for auto-deduction.
+            UPDATE_PANTRY: use real units (pieces for eggs, g/packs for chicken, cups/ml for milk/curd) and "Freezer" zone for frozen chicken.
+            Strict JSON only.
         """.trimIndent()
+
+        val attachmentTag = buildList {
+            if (imgB64List.size == 1) add("1 photo attached")
+            else if (imgB64List.size > 1) add("${imgB64List.size} photos attached")
+            if (!audioB64.isNullOrBlank()) add("voice note attached")
+        }.joinToString(", ")
+        val defaultInput = when {
+            !audioB64.isNullOrBlank() && imgB64List.isNotEmpty() -> "Listen to the voice note and inspect ALL ${imgB64List.size} attached photo(s) together."
+            !audioB64.isNullOrBlank() -> "Listen to the attached voice note in Nepali/English and respond accurately."
+            imgB64List.size > 1 -> "Inspect ALL ${imgB64List.size} attached photos together (plates/groceries/bills) and propose the right action card(s)."
+            imgB64List.size == 1 -> "Inspect the attached photo and propose the right action card(s)."
+            else -> ""
+        }
+        val effectiveUserInput = when {
+            userText.isNotBlank() && attachmentTag.isNotBlank() -> "[$attachmentTag] $userText"
+            userText.isNotBlank() -> userText
+            else -> defaultInput
+        }
 
         val prompt = """
-            LIVE KITCHEN CONTEXT ($todayStr):
-            - Remaining today: $remKcal kcal left (of ${blob.profile.dailyKcalTarget}), $remProt g P left (of ${blob.profile.dailyProteinTarget}).
-            - Logged today: $logsSummary
-            - Tonight's 3 options: $tonightSummary
-            - Expiring soon: $expiring
-            - Active pantry: $activeSummary
-            - Background staples (spices/oils): $stapleNames
-            - Gear & Vada: $vadaSummary
-            - Recent chat:
+            CONTEXT ($todayStr):
+            Left: ${remKcal}kcal, ${remProt}gP | Logged: $logsSummary
+            Tonight: $tonightSummary | Expiring: $expiring
+            Active: $activeSummary
+            Staples: $stapleNames | Gear: $vadaSummary
+            History:
             $historyText
 
-            USER INPUT: ${userText.ifBlank { if (audioB64 != null) "(Listen to the attached voice note in Nepali/English and respond accurately!)" else "(Inspect the attached plate or grocery photo and propose the right action card!)" }}
+            USER: $effectiveUserInput
 
-            Respond ONLY with valid JSON:
-            {
-              "reply": "Short helpful reply (2-4 crisp sentences, no markdown).",
-              "actions": [
-                {
-                  "type": "LOG_MEAL",
-                  "summary": "Dish · 460 kcal · 38g P",
-                  "mealTitle": "Dish",
-                  "mealSlot": "Morning|Lunch / Khaja|Dinner",
-                  "kcal": 460, "proteinG": 38, "ateOutside": false,
-                  "usesPantryNames": ["Chicken", "Eggs"]
-                },
-                {
-                  "type": "UPDATE_PANTRY",
-                  "summary": "Add Chicken & Eggs; mark Milk Empty",
-                  "pantryUpdates": [
-                    {"name": "Chicken Breast", "action": "ADD_OR_RESTOCK", "fillLevel": "FULL", "category": "Meat & Eggs", "zoneHint": "Freezer", "portions": 4, "portionUnit": "packs"},
-                    {"name": "Eggs", "action": "ADD_OR_RESTOCK", "fillLevel": "FULL", "category": "Meat & Eggs", "zoneHint": "Fridge", "portions": 12, "portionUnit": "pieces"}
-                  ]
-                },
-                {
-                  "type": "ADD_SHOP_ITEMS",
-                  "summary": "Add Curd to Buy List",
-                  "shopItems": [{"name": "Curd", "category": "Dairy & Other", "quantityHint": "500g", "estPriceRs": 120, "reason": "Chat"}]
-                },
-                {
-                  "type": "SWAP_TONIGHT",
-                  "swapIndex": 0,
-                  "summary": "Swap Tonight #1 → Air Fryer Chicken Sekuwa (15m)",
-                  "swapMeal": {
-                    "slot": "Dinner", "title": "Air Fryer Chicken Sekuwa", "cookMinutes": 15,
-                    "gearBadge": ["Air Fryer"], "vesselsUsed": ["Air Fryer basket"],
-                    "prepAhead": "", "kcal": 460, "proteinG": 42, "expiryRescue": "",
-                    "ingredients": ["1 solo chicken pack (~200g)", "1 tsp mustard oil"],
-                    "steps": ["Toss chicken with spices.", "Air fry 12 min at 190°C."],
-                    "usesPantryNames": ["Chicken"]
-                  }
-                }
-              ]
-            }
+            JSON schema (only include relevant action types):
+            {"reply":"2-3 crisp sentences","actions":[
+              {"type":"LOG_MEAL","summary":"Dish · 460kcal · 38gP","mealTitle":"Dish","mealSlot":"Morning|Lunch / Khaja|Dinner","kcal":460,"proteinG":38,"ateOutside":false,"usesPantryNames":["Chicken"]},
+              {"type":"UPDATE_PANTRY","summary":"Add Chicken; mark Milk Empty","pantryUpdates":[{"name":"Chicken Breast","action":"ADD_OR_RESTOCK","fillLevel":"FULL","category":"Meat & Eggs","zoneHint":"Freezer","portions":4,"portionUnit":"packs"}]},
+              {"type":"ADD_SHOP_ITEMS","summary":"Add Curd","shopItems":[{"name":"Curd","category":"Dairy & Other","quantityHint":"500g","estPriceRs":120,"reason":"Chat"}]},
+              {"type":"SWAP_TONIGHT","swapIndex":0,"summary":"Swap #1 → Dish (15m)","swapMeal":{"slot":"Dinner","title":"Dish","cookMinutes":15,"gearBadge":["Air Fryer"],"vesselsUsed":["Air Fryer basket"],"prepAhead":"","kcal":460,"proteinG":42,"expiryRescue":"","ingredients":["1 chicken pack"],"steps":["Step 1"],"usesPantryNames":["Chicken"]}}
+            ]}
         """.trimIndent()
 
-        val hasMedia = imgB64 != null || !audioB64.isNullOrBlank()
+        val hasMedia = imgB64List.isNotEmpty() || !audioB64.isNullOrBlank()
+        val fastChain = if (hasMedia) AiModelRouter.KITCHEN_CHAT_MULTIMODAL_CHAIN else AiModelRouter.KITCHEN_CHAT_TEXT_CHAIN
         val res = AiClient.callKitchenWithPriority(
             systemText = systemText,
             userText = prompt,
-            imageB64 = imgB64,
+            imageB64 = null,
             expectJson = true,
-            maxTokens = 3072,
+            maxTokens = 1200,
             isVision = hasMedia,
-            thinkingLevel = null,
+            thinkingLevel = "LOW",
             audioB64 = audioB64,
-            audioMimeType = audioMimeType
+            audioMimeType = audioMimeType,
+            imageB64List = imgB64List,
+            useFastTimeout = true,
+            chainOverride = fastChain
         )
         if (res.text.isNullOrBlank()) throw RuntimeException(res.diagnostic.ifBlank { "Kitchen Chat AI busy — try again" })
         return KitchenEngine.parseKitchenChatResponse(res.text, res.modelLabel)
@@ -664,16 +654,19 @@ object KitchenAiClient {
             Respond ONLY with JSON: {"answer": "1-2 short spoken sentences."}
         """.trimIndent()
 
+        val hasAudio = !audioB64.isNullOrBlank()
         val res = AiClient.callKitchenWithPriority(
             systemText = systemText,
             userText = prompt,
             imageB64 = null,
             expectJson = true,
-            maxTokens = 512,
-            isVision = !audioB64.isNullOrBlank(),
-            thinkingLevel = null,
+            maxTokens = 400,
+            isVision = hasAudio,
+            thinkingLevel = "LOW",
             audioB64 = audioB64,
-            audioMimeType = audioMimeType
+            audioMimeType = audioMimeType,
+            useFastTimeout = true,
+            chainOverride = if (hasAudio) AiModelRouter.KITCHEN_CHAT_MULTIMODAL_CHAIN else AiModelRouter.KITCHEN_CHAT_TEXT_CHAIN
         )
         val raw = res.text ?: return "Couldn't reach the chef right now — check the step timer or try again."
         val obj = AiClient.parseJsonObjectShared(raw)

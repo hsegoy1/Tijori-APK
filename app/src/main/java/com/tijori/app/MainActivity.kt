@@ -95,9 +95,24 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
-            copyUriToPrivateDir(uri)?.let { path ->
+            copyUriToPrivateDir(uri, 0)?.let { path ->
                 routeCapturedPhoto(path)
             } ?: vm.showMessage("Could not read selected photo")
+        }
+    }
+
+    private val pickMultipleChatGalleryLauncher = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(6)
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            val saved = uris.mapIndexedNotNull { idx, uri ->
+                copyUriToPrivateDir(uri, idx, forceKitchen = true)
+            }
+            if (saved.isNotEmpty()) {
+                vm.addPendingChatPhotos(saved)
+            } else {
+                vm.showMessage("Could not read selected photos")
+            }
         }
     }
 
@@ -146,7 +161,7 @@ class MainActivity : FragmentActivity() {
             CapturePurpose.KITCHEN_ZONE_PHOTO -> vm.setZonePhoto(pendingTargetZoneId, path)
             CapturePurpose.KITCHEN_PANTRY_SCAN -> vm.scanPantryImageForZone(pendingTargetZoneId, path)
             CapturePurpose.KITCHEN_MEAL_PLATE -> vm.openMealSnapSheet(photoPath = path, hint = pendingMealHint)
-            CapturePurpose.KITCHEN_CHAT_PHOTO -> vm.sendKitchenChat(userText = "", imagePath = path)
+            CapturePurpose.KITCHEN_CHAT_PHOTO -> vm.addPendingChatPhotos(listOf(path))
         }
     }
 
@@ -379,14 +394,18 @@ class MainActivity : FragmentActivity() {
         pendingTargetZoneId = zoneId
         pendingMealHint = mealHint
         suppressNextRelock = true
-        pickGalleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        if (purpose == CapturePurpose.KITCHEN_CHAT_PHOTO) {
+            pickMultipleChatGalleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } else {
+            pickGalleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
     }
 
-    private fun copyUriToPrivateDir(uri: Uri): String? {
+    private fun copyUriToPrivateDir(uri: Uri, index: Int = 0, forceKitchen: Boolean = false): String? {
         return try {
-            val folder = if (pendingPurpose == CapturePurpose.FINANCE_RECEIPT) "receipts" else "kitchen"
+            val folder = if (!forceKitchen && pendingPurpose == CapturePurpose.FINANCE_RECEIPT) "receipts" else "kitchen"
             val dir = File(filesDir, folder).apply { mkdirs() }
-            val outFile = File(dir, "img_${System.currentTimeMillis()}.jpg")
+            val outFile = File(dir, "img_${System.currentTimeMillis()}_${index}.jpg")
             contentResolver.openInputStream(uri)?.use { input ->
                 outFile.outputStream().use { output -> input.copyTo(output) }
             }

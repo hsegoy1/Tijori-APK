@@ -257,4 +257,44 @@ class Stage20V3CohesiveUpgradeTest {
         val buyState = KitchenEngine.mapBuyListWidgetState(withExpiring)
         assertFalse(buyState.headerLine.contains("dabba", ignoreCase = true))
     }
+
+    @Test
+    fun `fast chat chains gateway cache timeout cooldown and multi-photo helper`() {
+        AiModelRouter.resetBalancerForTest()
+
+        // Fast multimodal chat chain is strictly Gemini-only
+        assertTrue(AiModelRouter.KITCHEN_CHAT_MULTIMODAL_CHAIN.all { it.first == "gemini" })
+        assertEquals("gemini-4-hydrogen", AiModelRouter.KITCHEN_CHAT_MULTIMODAL_CHAIN.first().second)
+        assertEquals("gemini-4-hydrogen", AiModelRouter.KITCHEN_CHAT_TEXT_CHAIN.first().second)
+        assertTrue(AiModelRouter.KITCHEN_CHAT_TEXT_CHAIN.any { it.second == "gemini-3.5-flash-lite" })
+
+        // Gateway cache puts aiplatform first once proven working for an AQ. key
+        val aqKey = "AQ.TestWorkingGateway123456"
+        assertTrue(AiModelRouter.endpointsForGeminiKey(aqKey, "gemini-4-hydrogen").first().contains("generativelanguage"))
+        AiModelRouter.rememberWorkingGateway(aqKey, "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-hydrogen:generateContent")
+        assertTrue(AiModelRouter.endpointsForGeminiKey(aqKey, "gemini-4-hydrogen").first().contains("aiplatform"))
+
+        // Timeout (code=0) cools down stalled key+model so next turn jumps straight to healthy fallback
+        val now = 1_700_000_000_000L
+        AiModelRouter.recordServerRateLimit(0, "gemini-4-hydrogen", 0, now, "2026-12-27")
+        val planAfterTimeout = AiModelRouter.buildKitchenPriorityPlan(
+            geminiPool = listOf("k1"),
+            openRouterPool = emptyList(),
+            chain = AiModelRouter.KITCHEN_CHAT_MULTIMODAL_CHAIN,
+            hasMedia = true,
+            nowMs = now + 5_000L,
+            dayIso = "2026-12-27"
+        )
+        assertEquals("gemini-3.5-flash-lite", planAfterTimeout.first().model)
+
+        // Multi-photo message merges legacy single imagePath + imagePaths cleanly
+        val msg = com.tijori.app.data.KitchenChatMessage(
+            id = "m1",
+            role = "user",
+            text = "Bought these",
+            imagePath = "/tmp/p1.jpg",
+            imagePaths = listOf("/tmp/p1.jpg", "/tmp/p2.jpg", "/tmp/p3.jpg")
+        )
+        assertEquals(listOf("/tmp/p1.jpg", "/tmp/p2.jpg", "/tmp/p3.jpg"), msg.allImagePaths())
+    }
 }

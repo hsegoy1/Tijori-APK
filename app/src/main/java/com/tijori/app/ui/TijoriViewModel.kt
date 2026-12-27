@@ -150,6 +150,9 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     private val _kitchenChatAutoVoice = MutableStateFlow(false)
     val kitchenChatAutoVoice: StateFlow<Boolean> = _kitchenChatAutoVoice.asStateFlow()
 
+    private val _pendingChatPhotos = MutableStateFlow<List<String>>(emptyList())
+    val pendingChatPhotos: StateFlow<List<String>> = _pendingChatPhotos.asStateFlow()
+
     private val _isAdjustingMeal = MutableStateFlow(false)
     val isAdjustingMeal: StateFlow<Boolean> = _isAdjustingMeal.asStateFlow()
 
@@ -998,17 +1001,40 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun openFridgeCheckSheet() { _showFridgeCheckSheet.value = true }
     fun closeFridgeCheckSheet() { _showFridgeCheckSheet.value = false }
 
+    fun addPendingChatPhotos(paths: List<String>) {
+        val valid = paths.filter { it.isNotBlank() }
+        if (valid.isEmpty()) return
+        val next = (_pendingChatPhotos.value + valid).distinct().take(6)
+        _pendingChatPhotos.value = next
+        if (_activeSpace.value != AppSpace.Kitchen || _kitchenTab.value != KitchenTab.Chat) {
+            _activeSpace.value = AppSpace.Kitchen
+            repo.setActiveSpace("KITCHEN")
+            _kitchenTab.value = KitchenTab.Chat
+        }
+    }
+
+    fun removePendingChatPhoto(path: String) {
+        _pendingChatPhotos.value = _pendingChatPhotos.value.filterNot { it == path }
+    }
+
+    fun clearPendingChatPhotos() {
+        _pendingChatPhotos.value = emptyList()
+    }
+
     fun sendKitchenChat(
         userText: String,
         audioB64: String? = null,
         audioMimeType: String = "audio/mp4",
         imagePath: String? = null,
+        imagePaths: List<String> = emptyList(),
         onReplyReady: ((String) -> Unit)? = null
     ) {
         if (_isKitchenChatSending.value) return
+        val combinedPaths = (imagePaths + listOfNotNull(imagePath)).filter { it.isNotBlank() }.distinct().take(6)
+        _pendingChatPhotos.value = emptyList()
         viewModelScope.launch {
             _isKitchenChatSending.value = true
-            val res = repo.sendKitchenChatMessage(userText, audioB64, audioMimeType, imagePath)
+            val res = repo.sendKitchenChatMessage(userText, audioB64, audioMimeType, imagePath = null, imagePaths = combinedPaths)
             _isKitchenChatSending.value = false
             res.onSuccess { msg -> onReplyReady?.invoke(msg.text) }
             res.onFailure { e -> showMessage(e.message ?: "Offline — Kitchen Chat needs internet") }

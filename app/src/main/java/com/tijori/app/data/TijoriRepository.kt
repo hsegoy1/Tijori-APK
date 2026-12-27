@@ -1500,13 +1500,17 @@ class TijoriRepository(private val appContext: Context) {
         userText: String,
         audioB64: String? = null,
         audioMimeType: String = "audio/mp4",
-        imagePath: String? = null
+        imagePath: String? = null,
+        imagePaths: List<String> = emptyList()
     ): Result<KitchenChatMessage> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
+        val allPaths = (imagePaths + listOfNotNull(imagePath)).filter { it.isNotBlank() }.distinct().take(6)
         val displayLabel = when {
             userText.isNotBlank() -> userText.trim()
+            audioB64 != null && allPaths.isNotEmpty() -> "Voice note + ${allPaths.size} photo${if (allPaths.size == 1) "" else "s"}"
             audioB64 != null -> "Voice note"
-            !imagePath.isNullOrBlank() -> "Photo"
+            allPaths.size > 1 -> "${allPaths.size} photos"
+            allPaths.size == 1 -> "Photo"
             else -> ""
         }
         if (displayLabel.isBlank()) return@withContext Result.failure(IllegalArgumentException("Empty message"))
@@ -1516,7 +1520,8 @@ class TijoriRepository(private val appContext: Context) {
             text = displayLabel,
             timestampMs = now,
             hasAudio = audioB64 != null,
-            imagePath = imagePath.orEmpty()
+            imagePath = allPaths.firstOrNull().orEmpty(),
+            imagePaths = allPaths
         )
         val before = loadKitchenBlobLocal()
         updateKitchenState { k -> k.copy(chatHistory = (k.chatHistory + userMsg).takeLast(40)) }
@@ -1526,7 +1531,7 @@ class TijoriRepository(private val appContext: Context) {
                 userText = userText.trim(),
                 audioB64 = audioB64,
                 audioMimeType = audioMimeType,
-                imagePath = imagePath,
+                imagePaths = allPaths,
                 recentTurns = before.chatHistory
             )
             updateKitchenState { k -> k.copy(chatHistory = (k.chatHistory + reply).takeLast(40)) }

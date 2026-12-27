@@ -116,6 +116,13 @@ object AiClient {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    // Fast interactive client for Kitchen Chat & Cook Mode voice so dead/stalled models fail over in ~20s instead of 4 minutes
+    private val chatHttp: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
     private val DEEP_ANALYSIS_CHAIN get() = AiModelRouter.DEEP_ANALYSIS_CHAIN
     private val FAST_VISION_CHAIN get() = AiModelRouter.FAST_VISION_CHAIN
     private val FAST_ENTRY_CHAIN get() = AiModelRouter.FAST_ENTRY_CHAIN
@@ -677,7 +684,9 @@ object AiClient {
         thinkingLevel: String? = null,
         responseSchema: JsonObject? = null,
         audioB64: String? = null,
-        audioMimeType: String = "audio/mp4"
+        audioMimeType: String = "audio/mp4",
+        imageB64List: List<String> = emptyList(),
+        useFastTimeout: Boolean = false
     ): Pair<String?, String> {
         val endpoints = AiModelRouter.endpointsForGeminiKey(apiKey, model)
         var lastDiag = "Gemini error"
@@ -696,9 +705,14 @@ object AiClient {
                 includeTemperature = !AiModelRouter.supportsThinkingConfig(model),
                 responseSchema = responseSchema,
                 audioB64 = audioB64,
-                audioMimeType = audioMimeType
+                audioMimeType = audioMimeType,
+                imageB64List = imageB64List,
+                useFastTimeout = useFastTimeout
             )
-            if (!firstTry.first.isNullOrBlank()) return firstTry.first to firstTry.second
+            if (!firstTry.first.isNullOrBlank()) {
+                AiModelRouter.rememberWorkingGateway(apiKey, url)
+                return firstTry.first to firstTry.second
+            }
 
             val code = firstTry.third
             lastDiag = firstTry.second
@@ -718,9 +732,14 @@ object AiClient {
                     includeTemperature = false,
                     responseSchema = null,
                     audioB64 = audioB64,
-                    audioMimeType = audioMimeType
+                    audioMimeType = audioMimeType,
+                    imageB64List = imageB64List,
+                    useFastTimeout = useFastTimeout
                 )
-                if (!retry.first.isNullOrBlank()) return retry.first to "${retry.second} (compat retry)"
+                if (!retry.first.isNullOrBlank()) {
+                    AiModelRouter.rememberWorkingGateway(apiKey, url)
+                    return retry.first to "${retry.second} (compat retry)"
+                }
                 lastDiag = retry.second
             }
 
@@ -743,15 +762,18 @@ object AiClient {
         includeTemperature: Boolean,
         responseSchema: JsonObject? = null,
         audioB64: String? = null,
-        audioMimeType: String = "audio/mp4"
+        audioMimeType: String = "audio/mp4",
+        imageB64List: List<String> = emptyList(),
+        useFastTimeout: Boolean = false
     ): Triple<String?, String, Int> {
+        val allImages = (imageB64List + listOfNotNull(imageB64)).filter { it.isNotBlank() }
         val parts = JsonArray().apply {
             add(JsonObject().apply { addProperty("text", userText) })
-            if (!imageB64.isNullOrBlank()) {
+            for (img in allImages) {
                 add(JsonObject().apply {
                     add("inline_data", JsonObject().apply {
                         addProperty("mime_type", "image/jpeg")
-                        addProperty("data", imageB64)
+                        addProperty("data", img)
                     })
                 })
             }
@@ -796,7 +818,8 @@ object AiClient {
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
 
-        http.newCall(req).execute().use { res ->
+        val client = if (useFastTimeout) chatHttp else http
+        client.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
                 val errDetail = try {
@@ -832,7 +855,8 @@ object AiClient {
         userText: String,
         imageB64: String?,
         expectJson: Boolean = true,
-        maxTokens: Int = 4000
+        maxTokens: Int = 4000,
+        useFastTimeout: Boolean = false
     ): Pair<String?, String> {
         val messages = JsonArray()
         if (!systemText.isNullOrBlank()) {
@@ -878,7 +902,8 @@ object AiClient {
             .addHeader("X-Title", "Tijori")
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
-        http.newCall(req).execute().use { res ->
+        val client = if (useFastTimeout) chatHttp else http
+        client.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) return null to "OR HTTP ${res.code}"
             val root = JsonParser.parseString(body).asJsonObject
@@ -912,7 +937,8 @@ object AiClient {
         systemText: String?,
         userText: String,
         expectJson: Boolean = true,
-        maxTokens: Int = 4000
+        maxTokens: Int = 4000,
+        useFastTimeout: Boolean = false
     ): Pair<String?, String> {
         val messages = JsonArray()
         if (!systemText.isNullOrBlank()) {
@@ -939,7 +965,8 @@ object AiClient {
             .addHeader("Authorization", "Bearer $apiKey")
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
-        http.newCall(req).execute().use { res ->
+        val client = if (useFastTimeout) chatHttp else http
+        client.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) return null to "xAI HTTP ${res.code}"
             val root = JsonParser.parseString(body).asJsonObject
@@ -958,71 +985,95 @@ object AiClient {
         maxTokens: Int,
         thinkingLevel: String? = null,
         audioB64: String? = null,
-        audioMimeType: String = "audio/mp4"
+        audioMimeType: String = "audio/mp4",
+        imageB64List: List<String> = emptyList(),
+        useFastTimeout: Boolean = false
     ): Pair<String?, String> {
-        val hasMedia = !imageB64.isNullOrBlank() || !audioB64.isNullOrBlank()
-        return when (cand.provider) {
-            "gemini" -> {
-                val (text, diag) = callGemini(
-                    apiKey = cand.apiKey,
-                    model = cand.model,
-                    systemText = systemText,
-                    userText = userText,
-                    imageB64 = imageB64,
-                    expectJson = expectJson,
-                    maxTokens = maxTokens,
-                    thinkingLevel = thinkingLevel,
-                    audioB64 = audioB64,
-                    audioMimeType = audioMimeType
-                )
-                if (!text.isNullOrBlank()) {
-                    AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
-                    text to diag
-                } else {
-                    if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
-                    else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
-                    null to "uKey#${cand.keyIndex + 1}: $diag"
+        val hasMedia = !imageB64.isNullOrBlank() || imageB64List.any { it.isNotBlank() } || !audioB64.isNullOrBlank()
+        return try {
+            when (cand.provider) {
+                "gemini" -> {
+                    val (text, diag) = callGemini(
+                        apiKey = cand.apiKey,
+                        model = cand.model,
+                        systemText = systemText,
+                        userText = userText,
+                        imageB64 = imageB64,
+                        expectJson = expectJson,
+                        maxTokens = maxTokens,
+                        thinkingLevel = thinkingLevel,
+                        audioB64 = audioB64,
+                        audioMimeType = audioMimeType,
+                        imageB64List = imageB64List,
+                        useFastTimeout = useFastTimeout
+                    )
+                    if (!text.isNullOrBlank()) {
+                        AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                        text to diag
+                    } else {
+                        when {
+                            diag.startsWith("HTTP 429") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                            diag.startsWith("HTTP 503") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                            diag.startsWith("HTTP 404") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 404)
+                            diag.startsWith("HTTP 401") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 401)
+                            diag.startsWith("HTTP 403") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 403)
+                        }
+                        null to "uKey#${cand.keyIndex + 1}: $diag"
+                    }
+                }
+                "xai" -> {
+                    if (hasMedia) return null to "Media skipped on text-only xAI provider"
+                    val (text, diag) = callXai(
+                        apiKey = cand.apiKey,
+                        model = cand.model,
+                        systemText = systemText,
+                        userText = userText,
+                        expectJson = expectJson,
+                        maxTokens = maxTokens,
+                        useFastTimeout = useFastTimeout
+                    )
+                    if (!text.isNullOrBlank()) {
+                        AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                        text to diag
+                    } else {
+                        when {
+                            diag.contains("429") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                            diag.contains("503") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                            diag.contains("404") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 404)
+                            diag.contains("401") || diag.contains("403") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 401)
+                        }
+                        null to "xAI#${(-cand.keyIndex - 199)}: $diag"
+                    }
+                }
+                else -> {
+                    if (hasMedia) return null to "Media skipped on non-Gemini provider"
+                    val (text, diag) = callOpenRouter(
+                        apiKey = cand.apiKey,
+                        model = cand.model,
+                        systemText = systemText,
+                        userText = userText,
+                        imageB64 = null,
+                        expectJson = expectJson,
+                        maxTokens = maxTokens,
+                        useFastTimeout = useFastTimeout
+                    )
+                    if (!text.isNullOrBlank()) {
+                        AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                        text to diag
+                    } else {
+                        when {
+                            diag.startsWith("HTTP 429") || diag.contains("429") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
+                            diag.startsWith("HTTP 503") || diag.contains("503") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
+                            diag.contains("404") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 404)
+                            diag.contains("401") || diag.contains("403") -> AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 401)
+                        }
+                        null to "OR#${(-cand.keyIndex - 99)}: $diag"
+                    }
                 }
             }
-            "xai" -> {
-                if (hasMedia) return null to "Media skipped on text-only xAI provider"
-                val (text, diag) = callXai(
-                    apiKey = cand.apiKey,
-                    model = cand.model,
-                    systemText = systemText,
-                    userText = userText,
-                    expectJson = expectJson,
-                    maxTokens = maxTokens
-                )
-                if (!text.isNullOrBlank()) {
-                    AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
-                    text to diag
-                } else {
-                    if (diag.contains("429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
-                    else if (diag.contains("503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
-                    null to "xAI#${(-cand.keyIndex - 199)}: $diag"
-                }
-            }
-            else -> {
-                if (hasMedia) return null to "Media skipped on non-Gemini provider"
-                val (text, diag) = callOpenRouter(
-                    apiKey = cand.apiKey,
-                    model = cand.model,
-                    systemText = systemText,
-                    userText = userText,
-                    imageB64 = null,
-                    expectJson = expectJson,
-                    maxTokens = maxTokens
-                )
-                if (!text.isNullOrBlank()) {
-                    AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
-                    text to diag
-                } else {
-                    if (diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
-                    else if (diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
-                    null to "OR#${(-cand.keyIndex - 99)}: $diag"
-                }
-            }
+        } catch (e: Exception) {
+            AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 0)
+            null to "${cand.provider}: ${e.javaClass.simpleName} (${e.message?.take(60).orEmpty()})"
         }
     }
 
@@ -1035,10 +1086,13 @@ object AiClient {
         isVision: Boolean,
         thinkingLevel: String? = null,
         audioB64: String? = null,
-        audioMimeType: String = "audio/mp4"
+        audioMimeType: String = "audio/mp4",
+        imageB64List: List<String> = emptyList(),
+        useFastTimeout: Boolean = false,
+        chainOverride: List<Pair<String, String>>? = null
     ): KitchenAiCallResult {
-        val hasMedia = isVision || !imageB64.isNullOrBlank() || !audioB64.isNullOrBlank()
-        val chain = if (hasMedia) AiModelRouter.KITCHEN_MULTIMODAL_CHAIN else AiModelRouter.KITCHEN_FLAGSHIP_CHAIN
+        val hasMedia = isVision || !imageB64.isNullOrBlank() || imageB64List.any { it.isNotBlank() } || !audioB64.isNullOrBlank()
+        val chain = chainOverride ?: if (hasMedia) AiModelRouter.KITCHEN_MULTIMODAL_CHAIN else AiModelRouter.KITCHEN_FLAGSHIP_CHAIN
         val candidates = AiModelRouter.buildKitchenPriorityPlan(
             geminiPool = getEffectiveKitchenGeminiKeys(),
             openRouterPool = getEffectiveKitchenOpenRouterKeys(),
@@ -1050,7 +1104,19 @@ object AiClient {
         val trace = mutableListOf<String>()
         for (cand in candidates) {
             val effThinking = if (cand.provider == "gemini" && AiModelRouter.supportsThinkingConfig(cand.model)) thinkingLevel else null
-            val (text, diag) = callSingleCandidate(cand, systemText, userText, imageB64, expectJson, maxTokens, effThinking, audioB64, audioMimeType)
+            val (text, diag) = callSingleCandidate(
+                cand = cand,
+                systemText = systemText,
+                userText = userText,
+                imageB64 = imageB64,
+                expectJson = expectJson,
+                maxTokens = maxTokens,
+                thinkingLevel = effThinking,
+                audioB64 = audioB64,
+                audioMimeType = audioMimeType,
+                imageB64List = imageB64List,
+                useFastTimeout = useFastTimeout
+            )
             if (!text.isNullOrBlank()) {
                 val label = cand.model.substringAfterLast("/").removeSuffix(":free")
                 val fmt = AiModelRouter.formatDiagnostic(label, chain.first().second, effThinking, trace, cand.keyIndex)

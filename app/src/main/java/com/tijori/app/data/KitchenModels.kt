@@ -197,10 +197,14 @@ data class KitchenChatMessage(
     val timestampMs: Long = System.currentTimeMillis(),
     val hasAudio: Boolean = false,
     val imagePath: String = "",
+    val imagePaths: List<String> = emptyList(),
     val actions: List<KitchenChatAction> = emptyList(),
     val appliedActionIds: List<String> = emptyList(),
     val modelUsed: String = ""
-)
+) {
+    fun allImagePaths(): List<String> =
+        (imagePaths + listOfNotNull(imagePath.takeIf { it.isNotBlank() })).filter { it.isNotBlank() }.distinct()
+}
 
 data class PlateDraft(
     val id: String = "",
