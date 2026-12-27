@@ -154,7 +154,7 @@ class Stage18V211KitchenAiPriorityTest {
         assertTrue(sys.contains("Air Fryer Chicken / Sekuwa"))
         assertTrue(sys.contains("Oats Omelette"))
         assertTrue(sys.contains("Suji Haluwa"))
-        assertTrue(sys.contains("coachNote"))
+        assertTrue(usr.contains("coachNote"))
         assertFalse(usr.isBlank())
         assertTrue(usr.contains("strictly for 1 person"))
         assertTrue(KitchenDefaults.DEFAULT_FAVORITE_DISHES.contains("Nepali Chicken Curry"))
