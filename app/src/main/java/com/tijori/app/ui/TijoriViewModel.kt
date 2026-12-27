@@ -5,9 +5,11 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tijori.app.data.AiChatActionResult
+import com.tijori.app.data.AiClient
 import com.tijori.app.data.AiInsightDoc
 import com.tijori.app.data.AiParsedEntry
 import com.tijori.app.data.Entry
+import com.tijori.app.data.FinanceEngine
 import com.tijori.app.data.NepaliCalendar
 import com.tijori.app.data.QueuedReceipt
 import com.tijori.app.data.QueuedReceiptItem
