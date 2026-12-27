@@ -85,7 +85,7 @@ class Stage20V3CohesiveUpgradeTest {
             Entry(id = "i1", type = "income", amount = 85000.0, account = "Bank", category = "Salary", date = "2026-12-01"),
             Entry(id = "c1", type = "expense", amount = 12345.0, account = "Credit Card", category = "Shopping", date = "2026-12-10")
         )
-        val rent = RentLedger(monthlyAmount = 18000.0, startAbsMonth = 2083 * 12 + 8)
+        val rent = RentLedger(monthlyRent = 18000.0, startKey = 2083 * 12 + 8)
 
         val hiddenState = KitchenEngine.mapMoneyWidgetState(entries, rent, hidden = true)
         assertTrue(hiddenState.hidden)

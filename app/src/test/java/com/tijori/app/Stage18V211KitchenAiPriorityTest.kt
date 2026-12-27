@@ -47,7 +47,13 @@ class Stage18V211KitchenAiPriorityTest {
 
         // When key 0 hits 429 on gemini-helium, key 1 and key 2 on gemini-helium STILL beat gemini-4-hydrogen!
         AiModelRouter.recordServerRateLimit(0, "gemini-helium", 429, now, day)
-        val plan2 = AiModelRouter.buildKitchenPriorityPlan(gemPool, orPool, AiModelRouter.KITCHEN_FLAGSHIP_CHAIN, now + 1000L, day)
+        val plan2 = AiModelRouter.buildKitchenPriorityPlan(
+            geminiPool = gemPool,
+            openRouterPool = orPool,
+            chain = AiModelRouter.KITCHEN_FLAGSHIP_CHAIN,
+            nowMs = now + 1000L,
+            dayIso = day
+        )
         assertEquals("gemini-helium", plan2[0].model)
         assertEquals("fGem1", plan2[0].apiKey)
         assertEquals("gemini-helium", plan2[1].model)
