@@ -211,7 +211,8 @@ class Stage21KitchenBugfixAndSpeedTest {
         assertTrue(AiModelRouter.KITCHEN_CHAT_MULTIMODAL_CHAIN.none { it.second == "gemini-4-neon" })
         assertTrue(AiModelRouter.KITCHEN_CHAT_TEXT_CHAIN.none { it.second == "gemini-4-neon" })
         assertFalse(AiModelRouter.isSamplingParamsAllowed("gemini-helium"))
-        assertTrue(AiModelRouter.isSamplingParamsAllowed("gemini-4-hydrogen"))
+        assertFalse(AiModelRouter.isSamplingParamsAllowed("gemini-4-hydrogen"))
+        assertTrue(AiModelRouter.isSamplingParamsAllowed("gemini-3.5-flash-lite"))
 
         val now = 1_700_000_000_000L
         AiModelRouter.recordLastWorking(isMultimodal = false, provider = "gemini", apiKey = "k2", model = "gemini-3.5-flash-lite")

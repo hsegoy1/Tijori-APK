@@ -1268,9 +1268,12 @@ object KitchenEngine {
                                 val prev = itemsMut[matchIdx]
                                 val zKind = blob.zones.firstOrNull { it.id == prev.zoneId }?.kind ?: "DRY"
                                 val (defQty, defUnit) = defaultQtyForItem(cleanName, cat, zKind)
-                                val qty = if (u.portions > 0) u.portions else defQty
-                                val cap = max(effectiveCapacity(prev, zKind), qty)
                                 val requestedFill = KitchenInventoryCodec.normalizeFillLevel(u.fillLevel.ifBlank { "FULL" })
+                                val qty = if (u.portions > 0) u.portions else defQty
+                                val cap = when {
+                                    u.portions > 0 && requestedFill == "FULL" -> qty.coerceAtLeast(1)
+                                    else -> max(effectiveCapacity(prev, zKind), qty)
+                                }
                                 val finalQty = if (u.portions > 0) u.portions else portionsForFillBand(requestedFill, cap)
                                 val finalFill = if (finalQty <= 0) "EMPTY" else deriveFillBand(finalQty, cap)
                                 itemsMut[matchIdx] = prev.copy(
@@ -1285,9 +1288,11 @@ object KitchenEngine {
                                 val zId = pickDefaultZoneId(cleanName, cat, blob.zones, u.zoneHint)
                                 val zKind = blob.zones.firstOrNull { it.id == zId }?.kind ?: "DRY"
                                 val (defQty, defUnit) = defaultQtyForItem(cleanName, cat, zKind)
+                                val requestedFill = KitchenInventoryCodec.normalizeFillLevel(u.fillLevel.ifBlank { "FULL" })
                                 val qty = if (u.portions > 0) u.portions else defQty
                                 val unit = u.portionUnit.ifBlank { defUnit }
-                                val cap = max(qty, defQty)
+                                val cap = if (u.portions > 0) qty.coerceAtLeast(1) else defQty.coerceAtLeast(1)
+                                val finalQty = if (u.portions > 0) qty else portionsForFillBand(requestedFill, cap)
                                 itemsMut.add(
                                     0,
                                     PantryItem(
@@ -1295,8 +1300,8 @@ object KitchenEngine {
                                         zoneId = zId,
                                         name = cleanName,
                                         category = cat,
-                                        fillLevel = deriveFillBand(qty, cap),
-                                        estimatedPortions = qty,
+                                        fillLevel = deriveFillBand(finalQty, cap),
+                                        estimatedPortions = finalQty,
                                         capacity = cap,
                                         portionUnit = unit,
                                         isPerishable = cat in listOf("Produce", "Meat & Eggs", "Dairy & Other") || zKind == "FREEZER",
