@@ -1291,4 +1291,78 @@ object AiClient {
         return null
     }
 
+    data class CategoryAiSummary(
+        val overview: String,
+        val suggestions: List<String>,
+        val model: String
+    )
+
+    /**
+     * Manual, concise, formal AI review for a single spending category and date range.
+     */
+    fun analyzeCategorySpend(
+        category: String,
+        rangeLabel: String,
+        totalAmount: Double,
+        items: List<FinanceEngine.CategorySpendItem>
+    ): Result<CategoryAiSummary> {
+        if (items.isEmpty()) return Result.failure(IllegalArgumentException("No transactions in this category."))
+        val txLines = items.take(40).joinToString("\n") { it ->
+            val sub = it.subcategory.takeIf { s -> s.isNotBlank() && s != category }?.let { s -> " [$s]" } ?: ""
+            val src = if (it.isBranch && it.parentNote.isNotBlank()) " (${it.parentNote.take(24)})" else ""
+            "- ${it.date} | ${it.note.take(48)}$src$sub | Rs. ${it.amount.toInt()}"
+        }
+        val extraLine = if (items.size > 40) "\n(${items.size - 40} older transactions omitted)" else ""
+        val systemText = "You are a concise, formal personal finance analyst for a user in Kathmandu, Nepal (currency NPR). Respond strictly in valid JSON with no markdown, emojis, or conversational filler."
+        val userText = """
+            Analyze spending in category "$category" for $rangeLabel.
+            Total spent: Rs. ${"%.0f".format(totalAmount)} across ${items.size} transaction${if (items.size == 1) "" else "s"}.
+            Transactions:
+            $txLines$extraLine
+
+            Respond ONLY with valid JSON:
+            {
+              "overview": "1-2 short, formal sentences summarizing the primary spending drivers and frequency.",
+              "suggestions": ["Concise practical suggestion 1.", "Concise practical suggestion 2."]
+            }
+            Rules:
+            - Keep total response under 85 words.
+            - Use a calm, formal, objective tone.
+            - Base observations strictly on the listed transactions. Provide 2-3 short suggestions max.
+        """.trimIndent()
+
+        var lastDiag = "All AI models busy — try again shortly"
+        for ((provider, model) in FAST_ENTRY_CHAIN) {
+            try {
+                val (raw, diag) = callModelWithRotation(
+                    provider = provider,
+                    model = model,
+                    systemText = systemText,
+                    userText = userText,
+                    imageB64 = null,
+                    expectJson = true,
+                    maxTokens = 1024
+                )
+                if (raw.isNullOrBlank()) {
+                    lastDiag = diag
+                    continue
+                }
+                val obj = parseJsonObject(raw) ?: continue
+                val overview = obj.get("overview")?.asString?.trim().orEmpty()
+                val suggestions = obj.getAsJsonArray("suggestions")
+                    ?.mapNotNull { el ->
+                        try { el.asString?.trim()?.takeIf { it.isNotBlank() } } catch (ignored: Exception) { null }
+                    }
+                    ?.take(3)
+                    .orEmpty()
+                if (overview.isBlank()) continue
+                val modelLabel = model.substringAfterLast("/").removeSuffix(":free")
+                return Result.success(CategoryAiSummary(overview = overview, suggestions = suggestions, model = modelLabel))
+            } catch (e: Exception) {
+                lastDiag = e.message ?: lastDiag
+            }
+        }
+        return Result.failure(IllegalStateException(lastDiag))
+    }
+
 }

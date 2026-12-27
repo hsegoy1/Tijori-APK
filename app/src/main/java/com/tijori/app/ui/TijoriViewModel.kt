@@ -470,6 +470,40 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val _categoryAiReports = MutableStateFlow<Map<String, AiClient.CategoryAiSummary>>(emptyMap())
+    val categoryAiReports: StateFlow<Map<String, AiClient.CategoryAiSummary>> = _categoryAiReports.asStateFlow()
+
+    private val _categoryAiLoadingKey = MutableStateFlow<String?>(null)
+    val categoryAiLoadingKey: StateFlow<String?> = _categoryAiLoadingKey.asStateFlow()
+
+    private val _categoryAiErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    val categoryAiErrors: StateFlow<Map<String, String>> = _categoryAiErrors.asStateFlow()
+
+    fun analyzeCategory(
+        category: String,
+        range: String,
+        rangeLabel: String,
+        items: List<FinanceEngine.CategorySpendItem>,
+        totalAmount: Double
+    ) {
+        val key = "$range|$category"
+        if (_categoryAiLoadingKey.value == key) return
+        viewModelScope.launch {
+            _categoryAiLoadingKey.value = key
+            _categoryAiErrors.value = _categoryAiErrors.value - key
+            val res = withContext(Dispatchers.IO) {
+                AiClient.analyzeCategorySpend(category, rangeLabel, totalAmount, items)
+            }
+            if (_categoryAiLoadingKey.value == key) _categoryAiLoadingKey.value = null
+            res.onSuccess { report ->
+                _categoryAiReports.value = _categoryAiReports.value + (key to report)
+            }
+            res.onFailure { err ->
+                _categoryAiErrors.value = _categoryAiErrors.value + (key to (err.message ?: "Unable to run analysis right now"))
+            }
+        }
+    }
+
     fun saveApiKeys(geminiMultiline: String, openRouterKey: String) {
         repo.saveApiKeys(geminiMultiline, openRouterKey)
         showMessage("AI keys saved")

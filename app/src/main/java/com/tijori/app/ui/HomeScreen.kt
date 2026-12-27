@@ -882,6 +882,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
     val entries by vm.entries.collectAsState()
     val hidden by vm.privacyHidden.collectAsState()
     var range by remember { mutableStateOf("M") }
+    var selectedCategory by remember { mutableStateOf<String?>(null) }
     val bars = remember(entries, range) { FinanceEngine.buildChartSeries(entries, range) }
     val cats = remember(entries, range) { FinanceEngine.computeCategoryBreakdown(entries, range) }
     var selectedIdx by remember(range, bars.size) { mutableIntStateOf((bars.lastIndex).coerceAtLeast(0)) }
@@ -1058,7 +1059,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
             color = TijoriColors.Surface,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 val catTotal = max(1.0, cats.sumOf { it.second })
                 if (cats.isEmpty()) {
                     Text("No spending recorded in this range.", fontSize = 13.sp, color = TijoriColors.TextDim)
@@ -1070,14 +1071,39 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                             animationSpec = tween(420, easing = FastOutSlowInEasing),
                             label = "catBar$cat"
                         )
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedCategory = cat
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(cat, fontSize = 13.5.sp, color = TijoriColors.Text)
-                                Text(
-                                    fmtRs(amt, masked = false),
-                                    style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
-                                    color = TijoriColors.Text
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        fmtRs(amt, masked = hidden),
+                                        style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                                        color = TijoriColors.Text
+                                    )
+                                    Icon(
+                                        Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                        contentDescription = "View $cat transactions",
+                                        tint = TijoriColors.TextDim,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                             Box(
                                 modifier = Modifier
@@ -1101,5 +1127,301 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
         }
 
         Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
+    }
+
+    selectedCategory?.let { cat ->
+        CategoryDetailSheet(
+            vm = vm,
+            category = cat,
+            range = range,
+            entries = entries,
+            hidden = hidden,
+            onDismiss = { selectedCategory = null }
+        )
+    }
+}
+
+@Composable
+private fun CategoryDetailSheet(
+    vm: TijoriViewModel,
+    category: String,
+    range: String,
+    entries: List<Entry>,
+    hidden: Boolean,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val items = remember(entries, category, range) {
+        FinanceEngine.computeCategoryTransactions(entries, category, range)
+    }
+    val totalAmount = remember(items) { items.sumOf { it.amount } }
+    val rangeLabel = when (range) {
+        "W" -> "Last 7 days"
+        "6M" -> "Last 6 months"
+        else -> "This month"
+    }
+    val cacheKey = "$range|$category"
+    val reports by vm.categoryAiReports.collectAsState()
+    val loadingKey by vm.categoryAiLoadingKey.collectAsState()
+    val errors by vm.categoryAiErrors.collectAsState()
+    val report = reports[cacheKey]
+    val isLoading = loadingKey == cacheKey
+    val errorMsg = errors[cacheKey]
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = TijoriColors.Surface,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = TijoriColors.Hairline) }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .heightIn(max = 640.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = category,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TijoriColors.TextBright
+                    )
+                    Text(
+                        text = "$rangeLabel · ${items.size} ${if (items.size == 1) "item" else "items"}",
+                        fontSize = 12.5.sp,
+                        color = TijoriColors.TextDim
+                    )
+                }
+                Text(
+                    text = fmtRs(totalAmount, masked = hidden),
+                    style = TabularNumStyle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold),
+                    color = TijoriColors.Accent
+                )
+            }
+
+            // Manual AI Analysis Card (Top) — never runs automatically
+            Surface(
+                shape = RoundedCornerShape(TijoriDimens.CardRadius),
+                color = TijoriColors.Bg,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = TijoriColors.Accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "AI analysis",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TijoriColors.TextBright
+                            )
+                        }
+                        when {
+                            isLoading -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = TijoriColors.Accent
+                                )
+                            }
+                            report != null -> {
+                                Text(
+                                    text = "Re-run",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TijoriColors.Accent,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(enabled = items.isNotEmpty()) {
+                                            vm.analyzeCategory(category, range, rangeLabel, items, totalAmount)
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                            else -> {
+                                Surface(
+                                    onClick = {
+                                        vm.analyzeCategory(category, range, rangeLabel, items, totalAmount)
+                                    },
+                                    enabled = items.isNotEmpty(),
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = TijoriColors.AccentSoft
+                                ) {
+                                    Text(
+                                        text = if (errorMsg != null) "Retry" else "Analyze",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TijoriColors.Accent,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    when {
+                        isLoading -> {
+                            Text(
+                                text = "Reviewing transactions…",
+                                fontSize = 12.5.sp,
+                                color = TijoriColors.TextDim
+                            )
+                        }
+                        report != null -> {
+                            Text(
+                                text = report.overview,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = TijoriColors.Text
+                            )
+                            if (report.suggestions.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Text(
+                                        text = "Suggestions",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TijoriColors.TextDim
+                                    )
+                                    report.suggestions.forEach { s ->
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text("•", fontSize = 13.sp, color = TijoriColors.Accent)
+                                            Text(
+                                                text = s,
+                                                fontSize = 12.5.sp,
+                                                lineHeight = 18.sp,
+                                                color = TijoriColors.Text
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "Model: ${report.model}",
+                                fontSize = 11.sp,
+                                color = TijoriColors.TextDim.copy(alpha = 0.7f)
+                            )
+                        }
+                        errorMsg != null -> {
+                            Text(
+                                text = errorMsg,
+                                fontSize = 12.5.sp,
+                                color = TijoriColors.Due
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = "Tap Analyze for a brief formal overview and suggestions.",
+                                fontSize = 12.5.sp,
+                                color = TijoriColors.TextDim
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Transactions list
+            Text(
+                text = "Transactions",
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TijoriColors.TextDim
+            )
+
+            if (items.isEmpty()) {
+                Text(
+                    text = "No transactions found for this range.",
+                    fontSize = 13.sp,
+                    color = TijoriColors.TextDim
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items.forEach { item ->
+                        val metaParts = buildList {
+                            add(item.date)
+                            if (item.subcategory.isNotBlank() && item.subcategory != category) add(item.subcategory)
+                            if (item.account.isNotBlank()) add(item.account)
+                        }.joinToString(" · ")
+                        Surface(
+                            onClick = {
+                                onDismiss()
+                                vm.openQuickLog(item.entry)
+                            },
+                            shape = RoundedCornerShape(TijoriDimens.RowRadius),
+                            color = TijoriColors.SurfaceAlt,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f).padding(end = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = item.note,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = TijoriColors.TextBright,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (item.isBranch && item.parentNote.isNotBlank()) {
+                                        Text(
+                                            text = "from ${item.parentNote}",
+                                            fontSize = 11.5.sp,
+                                            color = TijoriColors.Accent,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = metaParts,
+                                        fontSize = 11.5.sp,
+                                        color = TijoriColors.TextDim,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = fmtRs(item.amount, masked = hidden),
+                                    style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                                    color = TijoriColors.TextBright
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

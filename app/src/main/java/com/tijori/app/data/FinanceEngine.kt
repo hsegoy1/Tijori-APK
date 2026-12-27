@@ -626,10 +626,20 @@ object FinanceEngine {
         }
     }
 
-    fun computeCategoryBreakdown(entries: List<Entry>, range: String): List<Pair<String, Double>> {
+    data class CategorySpendItem(
+        val entry: Entry,
+        val note: String,
+        val amount: Double,
+        val date: String,
+        val subcategory: String,
+        val account: String,
+        val isBranch: Boolean,
+        val parentNote: String = ""
+    )
+
+    private fun filterExpensesByRange(entries: List<Entry>, range: String, today: LocalDate): List<Entry> {
         val exp = dedupeSplitGroups(entries).filter { it.type == "expense" || it.type == "split" }
-        val today = LocalDate.now()
-        val filtered = when (range) {
+        return when (range) {
             "W" -> {
                 val cutoff = today.minusDays(6).toString()
                 exp.filter { it.date >= cutoff }
@@ -643,6 +653,10 @@ object FinanceEngine {
                 exp.filter { it.date.startsWith(prefix) }
             }
         }
+    }
+
+    fun computeCategoryBreakdown(entries: List<Entry>, range: String, today: LocalDate = LocalDate.now()): List<Pair<String, Double>> {
+        val filtered = filterExpensesByRange(entries, range, today)
         val totals = LinkedHashMap<String, Double>()
         for (e in filtered) {
             val branches = e.lineItems
@@ -660,6 +674,63 @@ object FinanceEngine {
         return totals.entries
             .sortedByDescending { it.value }
             .map { it.key to it.value }
+    }
+
+    /**
+     * Returns the exact transactions (and matching branch items from mixed receipts)
+     * that sum up to a category's total in computeCategoryBreakdown(entries, range, today).
+     */
+    fun computeCategoryTransactions(
+        entries: List<Entry>,
+        category: String,
+        range: String,
+        today: LocalDate = LocalDate.now()
+    ): List<CategorySpendItem> {
+        val filtered = filterExpensesByRange(entries, range, today)
+        val items = mutableListOf<CategorySpendItem>()
+        for (e in filtered) {
+            val branches = e.lineItems
+            if (!branches.isNullOrEmpty()) {
+                val branchSum = branches.sumOf { it.amount }
+                val ratio = if (branchSum > 0.0) (e.amount / branchSum) else 1.0
+                for (li in branches) {
+                    val cat = li.category.ifBlank { e.category }
+                    if (cat == category) {
+                        val amt = round((li.amount * ratio) * 100.0) / 100.0
+                        if (amt > 0.0) {
+                            items.add(
+                                CategorySpendItem(
+                                    entry = e,
+                                    note = li.note.ifBlank { e.note.ifBlank { cat } },
+                                    amount = amt,
+                                    date = e.date,
+                                    subcategory = li.subcategory.ifBlank { e.subcategory },
+                                    account = e.account,
+                                    isBranch = true,
+                                    parentNote = e.note
+                                )
+                            )
+                        }
+                    }
+                }
+            } else if (e.category == category) {
+                items.add(
+                    CategorySpendItem(
+                        entry = e,
+                        note = e.note.ifBlank { e.subcategory.ifBlank { e.category } },
+                        amount = round(e.amount * 100.0) / 100.0,
+                        date = e.date,
+                        subcategory = e.subcategory,
+                        account = e.account,
+                        isBranch = false
+                    )
+                )
+            }
+        }
+        return items.sortedWith(
+            compareByDescending<CategorySpendItem> { it.date }
+                .thenByDescending { it.amount }
+        )
     }
 
     /**
