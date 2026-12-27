@@ -555,12 +555,14 @@ fun KitchenChatScreen(
 private fun KitchenChatActionCard(
     action: KitchenChatAction,
     applied: Boolean,
+    deductPreview: List<String> = emptyList(),
     onApply: () -> Unit
 ) {
     val badgeTitle = when (action.type) {
         "LOG_MEAL" -> "LOG MEAL"
         "UPDATE_PANTRY" -> "UPDATE PANTRY"
         "ADD_SHOP_ITEMS" -> "BUY LIST"
+        "SWAP_TONIGHT" -> "SWAP TONIGHT"
         "SWAP_MEAL" -> "SWAP MEAL"
         else -> "ACTION"
     }
@@ -569,7 +571,7 @@ private fun KitchenChatActionCard(
         action.type == "LOG_MEAL" -> "Log"
         action.type == "UPDATE_PANTRY" -> "Apply"
         action.type == "ADD_SHOP_ITEMS" -> "Add"
-        action.type == "SWAP_MEAL" -> "Swap"
+        action.type == "SWAP_TONIGHT" || action.type == "SWAP_MEAL" -> "Swap"
         else -> "Apply"
     }
 
@@ -598,6 +600,15 @@ private fun KitchenChatActionCard(
                         "${KitchenEngine.shortSlotLabel(action.mealSlot)} · ${action.fiberG}g fiber${if (action.ateOutside) " · Outside" else ""}",
                         fontSize = 11.sp,
                         color = TijoriColors.TextDim
+                    )
+                }
+                if (!applied && deductPreview.isNotEmpty()) {
+                    Text(
+                        "Deducts: ${deductPreview.joinToString(", ")}",
+                        fontSize = 10.5.sp,
+                        color = TijoriColors.KitchenAccent,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

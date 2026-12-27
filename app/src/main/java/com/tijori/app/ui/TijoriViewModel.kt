@@ -8,6 +8,7 @@ import com.tijori.app.data.AiChatActionResult
 import com.tijori.app.data.AiClient
 import com.tijori.app.data.AiInsightDoc
 import com.tijori.app.data.AiParsedEntry
+import com.tijori.app.data.ApiKeyEntry
 import com.tijori.app.data.Entry
 import com.tijori.app.data.FinanceEngine
 import com.tijori.app.data.NepaliCalendar
@@ -27,7 +28,9 @@ import com.tijori.app.data.MealPhotoAnalysis
 import com.tijori.app.data.MealSlotPlan
 import com.tijori.app.data.PantryDeductionProposal
 import com.tijori.app.data.PantryItem
+import com.tijori.app.data.SavedDish
 import com.tijori.app.data.ScannedPantryItem
+import com.tijori.app.data.ShopItem
 import com.tijori.app.data.UsualMeal
 import com.tijori.app.data.WeightEntry
 import com.tijori.app.data.CategoryEngine
@@ -640,7 +643,7 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun addOrUpdateApiKey(entry: ApiKeyEntry) {
-        val isNew = _apiKeys.value.none { it.id == entry.id }
+        val isNew = apiKeys.value.none { it.id == entry.id }
         repo.addOrUpdateApiKey(entry)
         showMessage(if (isNew) "API key added & synced" else "API key updated & synced")
     }

@@ -252,7 +252,8 @@ object KitchenAiClient {
                     lastErr = diag
                     continue
                 }
-                val r = AiClient.parseJsonObjectShared(raw) ?: run {
+                val r = AiClient.parseJsonObjectShared(raw)
+                if (r == null) {
                     trace.add("${cand.model}: invalid JSON")
                     continue
                 }
