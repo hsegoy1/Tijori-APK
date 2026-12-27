@@ -420,7 +420,8 @@ object KitchenDefaults {
         "Noodle Soup (High-Protein Upgrade)",
         "Fried Rice / Masala Pasta",
         "Air Fryer Garlic Toast / Sattu Litti",
-        "Light Veg Burger (Air-Fried Tikki)"
+        "Light Veg Burger (Air-Fried Tikki)",
+        "Occasional Light Suji Haluwa"
     )
 
     val DEFAULT_SAVED_DISHES = listOf(
