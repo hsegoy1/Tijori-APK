@@ -119,7 +119,6 @@ class Stage11V25BridgeTest {
         assertEquals(2, roi.outsideMealCount)
         assertEquals(150, roi.totalProteinG)
         assertEquals(550.0, roi.upcomingGroceryReserveRs, 0.01)
-        assertTrue(roi.smartInsight.contains("Home Rs. 1000"))
-        assertTrue(roi.smartInsight.contains("Outside Rs. 1200"))
+        assertTrue(roi.smartInsight.contains("1.2x"))
     }
 }

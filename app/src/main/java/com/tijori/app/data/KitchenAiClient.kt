@@ -61,7 +61,7 @@ object KitchenAiClient {
 
             SCHEDULE-AWARE SLOT RULES:
             - "Morning" (0–5 min max, cold winter morning): HARD CAP to **1 mug or 1 bowl max**, zero chopping, max 1 vessel (black coffee, Mix Sattu shake, boiled eggs, or grab-and-go curd/fruit).
-            - "Lunch / Khaja" (slim weekday window, 9 AM–6 PM job): 5–10 min packable tiffin (Oats Omelette, 5-min Anda Paratha, Egg-Curd Toast), dinner leftover repurpose, OR canteen guidance (chana-aalu + double omelette — NO buff/pork!).
+            - "Lunch / Khaja" (slim weekday window, 9 AM–6 PM job): 5–10 min packable tiffin (Oats Omelette, 5-min Anda Paratha, Egg-Curd Toast), Dinner-to-Tiffin leftover repurpose, OR canteen guidance (chana-aalu + double omelette — NO buff/pork!).
             - "Dinner" (Main home meal after 7:00 PM + short rest, <20 min active cook): Appetizing solo dinners from mapped pantry + vada.
 
             FAVORITE DISH INSPIRATION: $dishes.

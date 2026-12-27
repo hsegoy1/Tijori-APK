@@ -1166,9 +1166,10 @@ object KitchenEngine {
         todayIso: String = todayIso()
     ): TonightWidgetState {
         val today = try { LocalDate.parse(todayIso) } catch (ignored: Exception) { LocalDate.now() }
+        val planDinner = selectDayPlan(blob.mealPlan, todayIso)?.meals?.firstOrNull { normalizeSlot(it.slot) == SLOT_DINNER }
         val tonightPicks = computeTonightOptions(blob, todayIso)
         val savedPool = blob.savedDishes.ifEmpty { KitchenDefaults.DEFAULT_SAVED_DISHES }.map { it.toMealSlotPlan() }
-        val rotation = (tonightPicks + savedPool).distinctBy { normalizeBaseItemKey(it.title) }
+        val rotation = (listOfNotNull(planDinner) + tonightPicks + savedPool).distinctBy { normalizeBaseItemKey(it.title) }
             .ifEmpty { listOf(MealSlotPlan(slot = SLOT_DINNER, title = "Air Fryer Chicken Sekuwa", cookMinutes = 16, gearBadge = listOf("Air Fryer"), kcal = 460, proteinG = 42, usesPantryNames = listOf("Chicken"))) }
 
         val idx = ((blob.widgetDishIndex % rotation.size) + rotation.size) % rotation.size
