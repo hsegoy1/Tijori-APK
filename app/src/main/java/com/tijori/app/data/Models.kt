@@ -7,6 +7,15 @@ data class RentAllocationItem(
     val put: Double
 )
 
+data class EntryLineItem(
+    val id: String = "",
+    val note: String = "",
+    val amount: Double = 0.0,
+    val category: String = "Unsorted",
+    val subcategory: String = "Unsorted",
+    val categoryId: String? = null
+)
+
 data class Entry(
     val id: String,
     val date: String,
@@ -28,7 +37,8 @@ data class Entry(
     val tags: List<String> = emptyList(),
     val legacyCategory: String? = null,
     val taxonomyVer: Int = 2,
-    val isMixed: Boolean = false
+    val isMixed: Boolean = false,
+    val lineItems: List<EntryLineItem>? = null
 )
 
 data class PhraseRule(

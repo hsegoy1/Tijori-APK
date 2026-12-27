@@ -27,6 +27,7 @@ import java.time.LocalTime
 import java.time.temporal.WeekFields
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.round
 
 class TijoriRepository(private val appContext: Context) {
     val db = LocalDb(appContext)
@@ -476,57 +477,82 @@ class TijoriRepository(private val appContext: Context) {
         account: String,
         extraNote: String,
         splitPerson: String?,
-        yourShare: Double?
+        yourShare: Double?,
+        targetMainEntryId: String? = null
     ) {
-        val valid = items.filter { it.amount > 0.0 }
+        val valid = ReceiptMath.reconcileFinalItemPrices(items, 0.0)
+            .filter { it.amount > 0.0 && it.note.isNotBlank() }
         if (valid.isEmpty()) return
         val baseId = System.currentTimeMillis()
-        val entriesToAdd = mutableListOf<Entry>()
+        val lineItems = valid.mapIndexed { idx, it ->
+            EntryLineItem(
+                id = "${baseId}_b$idx",
+                note = it.note.trim(),
+                amount = it.amount,
+                category = it.category,
+                subcategory = it.subcategory,
+                categoryId = CategoryEngine.findIdByDisplay(it.category, it.subcategory)
+            )
+        }
 
-        if (!splitPerson.isNullOrBlank()) {
-            val total = valid.sumOf { it.amount }
+        val existingMain = targetMainEntryId?.let { id -> _entries.value.find { it.id == id } }
+        if (existingMain != null) {
+            val merged = ReceiptMath.mergeBranchesIntoMain(existingMain, lineItems, newAccount = account)
+            updateEntryOfflineFirst(merged)
+            discardReceipt(receiptId)
+            return
+        }
+
+        val total = round(lineItems.sumOf { it.amount } * 100.0) / 100.0
+        val primary = lineItems.maxByOrNull { it.amount } ?: lineItems.first()
+        val distinctCats = lineItems.map { it.category }.distinct()
+        val mainTitle = extraNote.trim().ifBlank {
+            if (lineItems.size == 1) lineItems.first().note
+            else "${lineItems.first().note} + ${lineItems.size - 1} more"
+        }
+
+        val entry = if (!splitPerson.isNullOrBlank()) {
             val myShare = (yourShare ?: (total / 2.0)).coerceIn(0.0, total)
             val theirShare = max(0.0, total - myShare)
-            val noteText = extraNote.ifBlank { valid.joinToString(", ") { it.note }.take(60) }
-            entriesToAdd.add(
-                Entry(
-                    id = baseId.toString(),
-                    date = valid.first().date,
-                    type = "split",
-                    amount = myShare,
-                    totalAmount = total,
-                    category = valid.first().category,
-                    subcategory = valid.first().subcategory,
-                    account = account,
-                    person = splitPerson.trim(),
-                    personShare = theirShare,
-                    splitGroupId = "sg$baseId",
-                    note = noteText,
-                    syncStatus = "PENDING"
-                )
+            Entry(
+                id = baseId.toString(),
+                date = valid.first().date,
+                type = "split",
+                amount = myShare,
+                totalAmount = total,
+                category = primary.category,
+                subcategory = primary.subcategory,
+                categoryId = primary.categoryId,
+                catSource = CatSource.USER.name,
+                catSure = true,
+                account = account,
+                person = splitPerson.trim(),
+                personShare = theirShare,
+                splitGroupId = "sg$baseId",
+                note = mainTitle,
+                isMixed = distinctCats.size > 1,
+                lineItems = lineItems.takeIf { it.size > 1 || extraNote.isNotBlank() },
+                syncStatus = "PENDING"
             )
         } else {
-            val prefix = extraNote.trim()
-            valid.forEachIndexed { idx, it ->
-                val finalNote = if (prefix.isNotBlank() && !it.note.contains(prefix, ignoreCase = true)) {
-                    "$prefix — ${it.note}"
-                } else it.note
-                entriesToAdd.add(
-                    Entry(
-                        id = (baseId + idx).toString(),
-                        date = it.date,
-                        type = "expense",
-                        amount = it.amount,
-                        category = it.category,
-                        subcategory = it.subcategory,
-                        account = account,
-                        note = finalNote,
-                        syncStatus = "PENDING"
-                    )
-                )
-            }
+            Entry(
+                id = baseId.toString(),
+                date = valid.first().date,
+                type = "expense",
+                amount = total,
+                category = primary.category,
+                subcategory = primary.subcategory,
+                categoryId = primary.categoryId,
+                catSource = CatSource.USER.name,
+                catSure = true,
+                account = account,
+                note = mainTitle,
+                isMixed = distinctCats.size > 1,
+                lineItems = lineItems,
+                syncStatus = "PENDING"
+            )
         }
-        addEntriesOfflineFirst(entriesToAdd)
+        addEntryOfflineFirst(entry)
         discardReceipt(receiptId)
     }
 

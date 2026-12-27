@@ -437,11 +437,16 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         account: String,
         extraNote: String,
         splitPerson: String?,
-        yourShare: Double?
+        yourShare: Double?,
+        targetMainEntryId: String? = null
     ) {
-        repo.commitReviewedReceipt(receiptId, items, account, extraNote, splitPerson, yourShare)
         closeReceiptReview()
-        showMessage("Receipt logged")
+        viewModelScope.launch {
+            withContext(writes) {
+                repo.commitReviewedReceipt(receiptId, items, account, extraNote, splitPerson, yourShare, targetMainEntryId)
+            }
+            showMessage(if (targetMainEntryId != null) "Added branches to Main purchase ✓" else "Receipt logged ✓")
+        }
     }
 
     fun regenerateInsight(periodType: String) {

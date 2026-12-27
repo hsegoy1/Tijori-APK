@@ -109,6 +109,18 @@ object FirestoreRestClient {
                             ) else null
                         }.takeIf { it.isNotEmpty() }
 
+                        val lineItemsList = readArray(f, "lineItems").mapNotNull { itemEl ->
+                            val mf = itemEl.asJsonObject.getAsJsonObject("mapValue")?.getAsJsonObject("fields")
+                            if (mf != null) EntryLineItem(
+                                id = readStr(mf, "id", ""),
+                                note = readStr(mf, "note", ""),
+                                amount = readDouble(mf, "amount", 0.0) ?: 0.0,
+                                category = readStr(mf, "category", "Unsorted"),
+                                subcategory = readStr(mf, "subcategory", "Unsorted"),
+                                categoryId = readStr(mf, "categoryId", "").takeIf { it.isNotBlank() }
+                            ) else null
+                        }.takeIf { it.isNotEmpty() }
+
                         out.add(
                             Entry(
                                 id = docId,
@@ -133,7 +145,8 @@ object FirestoreRestClient {
                                 },
                                 legacyCategory = readStr(f, "legacyCategory", "").takeIf { it.isNotBlank() },
                                 taxonomyVer = readInt(f, "taxonomyVer", 1),
-                                isMixed = readBool(f, "isMixed", false)
+                                isMixed = readBool(f, "isMixed", false),
+                                lineItems = lineItemsList
                             )
                         )
                     }
@@ -188,6 +201,25 @@ object FirestoreRestClient {
                 }
                 add("rentAllocation", JsonObject().apply {
                     add("arrayValue", JsonObject().apply { add("values", vals) })
+                })
+            }
+            if (!e.lineItems.isNullOrEmpty()) {
+                val liVals = JsonArray()
+                for (li in e.lineItems) {
+                    val m = JsonObject().apply {
+                        add("id", fsStr(li.id))
+                        add("note", fsStr(li.note))
+                        add("amount", fsNum(li.amount))
+                        add("category", fsStr(li.category))
+                        add("subcategory", fsStr(li.subcategory))
+                        if (!li.categoryId.isNullOrBlank()) add("categoryId", fsStr(li.categoryId))
+                    }
+                    liVals.add(JsonObject().apply {
+                        add("mapValue", JsonObject().apply { add("fields", m) })
+                    })
+                }
+                add("lineItems", JsonObject().apply {
+                    add("arrayValue", JsonObject().apply { add("values", liVals) })
                 })
             }
         }

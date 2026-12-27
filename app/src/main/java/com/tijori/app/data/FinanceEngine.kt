@@ -643,9 +643,21 @@ object FinanceEngine {
                 exp.filter { it.date.startsWith(prefix) }
             }
         }
-        return filtered.groupBy { it.category }
-            .mapValues { (_, list) -> list.sumOf { it.amount } }
-            .entries
+        val totals = LinkedHashMap<String, Double>()
+        for (e in filtered) {
+            val branches = e.lineItems
+            if (!branches.isNullOrEmpty()) {
+                val branchSum = branches.sumOf { it.amount }
+                val ratio = if (branchSum > 0.0) (e.amount / branchSum) else 1.0
+                for (li in branches) {
+                    val cat = li.category.ifBlank { e.category }
+                    totals[cat] = (totals[cat] ?: 0.0) + (li.amount * ratio)
+                }
+            } else {
+                totals[e.category] = (totals[e.category] ?: 0.0) + e.amount
+            }
+        }
+        return totals.entries
             .sortedByDescending { it.value }
             .map { it.key to it.value }
     }

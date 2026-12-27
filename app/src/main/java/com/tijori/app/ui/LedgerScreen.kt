@@ -416,8 +416,11 @@ private fun EntryRowCard(
 
     val isPendingLlm = CatSource.fromString(entry.catSource) == CatSource.PENDING_LLM
     val isUnsure = !entry.catSure || isPendingLlm
+    val hasBranches = !entry.lineItems.isNullOrEmpty()
+    var showBranches by remember(entry.id) { mutableStateOf(false) }
     val chipLabel = when {
         isPendingLlm -> "Sorting…"
+        hasBranches && entry.isMixed -> "Mixed (${entry.lineItems!!.size})"
         entry.subcategory.isNotBlank() && entry.subcategory != entry.category -> "${entry.category} · ${entry.subcategory}"
         else -> entry.category
     }
@@ -499,6 +502,23 @@ private fun EntryRowCard(
                         )
                     }
 
+                    // Expandable Main -> Branch items pill
+                    if (hasBranches) {
+                        Surface(
+                            onClick = { showBranches = !showBranches },
+                            shape = RoundedCornerShape(TijoriDimens.FullPill),
+                            color = TijoriColors.AccentSoft
+                        ) {
+                            Text(
+                                text = "${entry.lineItems!!.size} items ${if (showBranches) "▴" else "▾"}",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TijoriColors.Accent,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
                     // One-tap confirm chip for unsure categorized rows (non-Sorting)
                     if (isUnsure && !isPendingLlm) {
                         Surface(
@@ -516,8 +536,8 @@ private fun EntryRowCard(
                         }
                     }
 
-                    // Mixed-category suggestion chip
-                    if (entry.isMixed) {
+                    // Mixed-category suggestion chip (only if not already expanded via branch pill)
+                    if (entry.isMixed && !hasBranches) {
                         Surface(
                             onClick = onEdit,
                             shape = RoundedCornerShape(999.dp),
@@ -531,6 +551,44 @@ private fun EntryRowCard(
                             )
                         }
                     }
+                }
+            }
+
+            if (hasBranches && showBranches) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 18.dp, top = 4.dp)
+                        .clip(RoundedCornerShape(TijoriDimens.RowRadius))
+                        .background(TijoriColors.Bg)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    entry.lineItems!!.forEach { li ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(li.note, fontSize = 12.5.sp, color = TijoriColors.TextBright, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(li.category, fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                            }
+                            Text(
+                                if (hidden) "• • •" else fmtRs(li.amount, false),
+                                style = TabularNumStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                                color = TijoriColors.Text
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = TijoriColors.Hairline)
+                    Text(
+                        text = "Edit branches →",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TijoriColors.Accent,
+                        modifier = Modifier.clickable(onClick = onEdit).padding(vertical = 2.dp)
+                    )
                 }
             }
         }

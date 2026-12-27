@@ -85,7 +85,7 @@ object AiClient {
     private val FAST_VISION_CHAIN get() = AiModelRouter.FAST_VISION_CHAIN
     private val FAST_ENTRY_CHAIN get() = AiModelRouter.FAST_ENTRY_CHAIN
 
-    fun compressReceiptToBase64(imagePath: String, maxSide: Int = 1280, quality: Int = 82): String {
+    fun compressReceiptToBase64(imagePath: String, maxSide: Int = 2200, quality: Int = 92): String {
         val file = File(imagePath)
         if (!file.exists()) throw IllegalStateException("Receipt image missing")
 
@@ -131,26 +131,31 @@ object AiClient {
     }
 
     fun scanReceiptImage(imagePath: String): ReceiptScanOutcome {
-        val b64 = compressReceiptToBase64(imagePath)
+        val b64 = compressReceiptToBase64(imagePath, maxSide = 2200, quality = 92)
         val today = todayIso()
         val prompt = """
-            You are scanning a receipt for Tijori, a personal finance app in Kathmandu, Nepal.
-            Extract the store/vendor name and EVERY priced line item (or single total if one item).
+            You are scanning a bill, light-shaded thermal mart receipt, restaurant bill, OR online order screenshot (e.g. Daraz "My Orders" / cart) for Tijori in Kathmandu, Nepal.
+            Extract the main store/platform name AND **EVERY** visible purchased item/order in the image — NEVER stop at just the first item!
             Respond ONLY with valid JSON (no markdown):
             {
-              "vendor": "Store/restaurant name",
+              "vendor": "Store/mart/platform name (e.g. Bhatbhateni, Big Mart, Daraz Orders)",
               "totalAmount": 1250,
               "date": "$today",
               "category": "Home food|Eating out|Transport|Home and bills|Shopping|Health|Social and fun|Admin and learning|Unsorted",
               "subcategory": "best matching subcategory",
               "items": [
-                {"note": "Item name", "amount": 450, "category": "Home food", "subcategory": "Vegetables and fruit", "date": "$today"}
+                {"note": "Concise item name", "amount": 450, "category": "Home food", "subcategory": "Vegetables and fruit", "date": "$today"}
               ]
             }
-            Rules:
-            - Currency is Nepali Rupees (NPR / Rs.). Strip Rs/NPR/commas.
-            - If the receipt shows a clear date (AD YYYY-MM-DD), use it; otherwise use "$today".
-            - Never invent items. Keep item notes concise.
+            Critical pricing & multi-item rules:
+            1. EXTRACT EVERY ROW/ORDER: Read faint/light thermal text carefully top-to-bottom. On multi-seller screenshots like Daraz "My Orders", include ALL visible orders (even if an order's bottom total is cropped, use its item price).
+            2. NO SEPARATE DISCOUNT LINE: NEVER include "Discount", "Voucher", "Coupon", or negative rows in "items".
+            3. FINAL PRICE AFTER DISCOUNT:
+               - If an order card shows both an item price and a final "Total(1 Item): Rs. X" (post-voucher/shipping), ALWAYS use the final "Total" amount X!
+               - If a paper mart bill shows gross item prices above and a bill-level discount/VAT at the bottom, put the final net grand total paid in "totalAmount" and return each item's price so it reflects the final price paid.
+            4. Currency is NPR / Rs. Strip "Rs", "Rs.", "NPR", and commas. Use numbers only.
+            5. Categorize EACH item individually (e.g., Eggs -> Home food, Soap -> Home and bills, Massage Gun -> Health, Car Cushion -> Transport, Gloves -> Shopping).
+            6. If a clear AD date (YYYY-MM-DD) is visible, use it; otherwise use "$today".
         """.trimIndent()
 
         var lastErr = "All AI vision models busy — tap Retry when online"
@@ -159,16 +164,16 @@ object AiClient {
                 val raw = callModelWithRotation(
                     provider = provider,
                     model = model,
-                    systemText = "You extract structured receipt line items into strict JSON.",
+                    systemText = "You accurately OCR faint thermal mart bills and multi-order app screenshots into strict JSON containing EVERY visible item at its final post-discount price.",
                     userText = prompt,
                     imageB64 = b64,
                     expectJson = true,
-                    maxTokens = 2048
+                    maxTokens = 4096
                 ).first ?: continue
                 val obj = parseJsonObject(raw) ?: continue
                 val vendor = obj.get("vendor")?.asString?.trim().orEmpty().ifBlank { "Scanned receipt" }
                 val date = obj.get("date")?.asString?.trim()?.takeIf { it.length == 10 } ?: today
-                val cat = obj.get("category")?.asString?.trim().orEmpty().ifBlank { "Eating out" }
+                val cat = obj.get("category")?.asString?.trim().orEmpty().ifBlank { "Shopping" }
                 val sub = obj.get("subcategory")?.asString?.trim().orEmpty().ifBlank {
                     TijoriCategories.EXPENSE[cat]?.firstOrNull() ?: "Uncategorized"
                 }
@@ -177,8 +182,10 @@ object AiClient {
                 if (arr != null) {
                     for (el in arr) {
                         val io = el.asJsonObject
-                        val amt = io.get("amount")?.asDouble ?: 0.0
-                        if (amt > 0.0) {
+                        val amt = try { io.get("amount")?.asDouble ?: 0.0 } catch (ignored: Exception) {
+                            try { io.get("amount")?.asString?.replace(",", "")?.trim()?.toDoubleOrNull() ?: 0.0 } catch (ignored2: Exception) { 0.0 }
+                        }
+                        if (amt != 0.0) {
                             val icat = io.get("category")?.asString?.trim()?.takeIf { TijoriCategories.EXPENSE.containsKey(it) } ?: cat
                             val isub = io.get("subcategory")?.asString?.trim()?.takeIf { it.isNotBlank() }
                                 ?: (TijoriCategories.EXPENSE[icat]?.firstOrNull() ?: sub)
@@ -194,16 +201,20 @@ object AiClient {
                         }
                     }
                 }
-                val total = obj.get("totalAmount")?.asDouble?.takeIf { it > 0.0 }
-                    ?: parsedItems.sumOf { it.amount }
-                if (total <= 0.0 && parsedItems.isEmpty()) continue
-                val finalItems = if (parsedItems.isEmpty()) {
-                    listOf(QueuedReceiptItem(vendor, total, cat, sub, date))
-                } else parsedItems
+                val printedTotal = try { obj.get("totalAmount")?.asDouble ?: 0.0 } catch (ignored: Exception) {
+                    try { obj.get("totalAmount")?.asString?.replace(",", "")?.trim()?.toDoubleOrNull() ?: 0.0 } catch (ignored2: Exception) { 0.0 }
+                }
+                // Deterministically strip discount rows & proportionally adjust items to match printed final grand total
+                val reconciledItems = ReceiptMath.reconcileFinalItemPrices(parsedItems, printedTotal)
+                val finalTotal = if (reconciledItems.isNotEmpty()) reconciledItems.sumOf { it.amount } else printedTotal
+                if (finalTotal <= 0.0 && reconciledItems.isEmpty()) continue
+                val finalItems = if (reconciledItems.isEmpty()) {
+                    listOf(QueuedReceiptItem(vendor, finalTotal, cat, sub, date))
+                } else reconciledItems
 
                 return ReceiptScanOutcome(
                     vendor = vendor,
-                    totalAmount = if (total > 0) total else finalItems.sumOf { it.amount },
+                    totalAmount = finalItems.sumOf { it.amount },
                     category = cat,
                     subcategory = sub,
                     date = date,

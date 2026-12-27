@@ -24,6 +24,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
 ) {
     private val gson = Gson()
     private val rentAllocType = object : TypeToken<List<RentAllocationItem>>() {}.type
+    private val lineItemsType = object : TypeToken<List<EntryLineItem>>() {}.type
     private val receiptItemsType = object : TypeToken<List<QueuedReceiptItem>>() {}.type
     private val strListType = object : TypeToken<List<String>>() {}.type
 
@@ -50,7 +51,8 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
                 tags TEXT,
                 legacy_category TEXT,
                 taxonomy_ver INTEGER NOT NULL DEFAULT 2,
-                is_mixed INTEGER NOT NULL DEFAULT 0
+                is_mixed INTEGER NOT NULL DEFAULT 0,
+                line_items_json TEXT
             )
         """.trimIndent())
 
@@ -129,6 +131,18 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
                     PRIMARY KEY (fingerprint, entry_id)
                 )
             """.trimIndent())
+        }
+        if (oldVersion < 4) {
+            val cols = mutableSetOf<String>()
+            db.rawQuery("PRAGMA table_info(entries)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0) cols.add(c.getString(nameIdx))
+                }
+            }
+            if ("line_items_json" !in cols) {
+                db.execSQL("ALTER TABLE entries ADD COLUMN line_items_json TEXT")
+            }
         }
     }
 
@@ -251,13 +265,17 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
     fun getAllEntries(): List<Entry> {
         val out = mutableListOf<Entry>()
         readableDatabase.rawQuery(
-            "SELECT id,date,type,amount,total_amount,category,subcategory,account,person,person_share,split_group_id,note,rent_alloc_json,sync_status,category_id,cat_source,cat_sure,tags,legacy_category,taxonomy_ver,is_mixed FROM entries ORDER BY date DESC, CAST(id AS INTEGER) DESC",
+            "SELECT id,date,type,amount,total_amount,category,subcategory,account,person,person_share,split_group_id,note,rent_alloc_json,sync_status,category_id,cat_source,cat_sure,tags,legacy_category,taxonomy_ver,is_mixed,line_items_json FROM entries ORDER BY date DESC, CAST(id AS INTEGER) DESC",
             null
         ).use { c ->
             while (c.moveToNext()) {
                 val raJson = c.getString(12)
                 val ra: List<RentAllocationItem>? = if (!raJson.isNullOrBlank()) {
                     try { gson.fromJson(raJson, rentAllocType) } catch (ignored: Exception) { null }
+                } else null
+                val liJson = if (c.isNull(21)) null else c.getString(21)
+                val li: List<EntryLineItem>? = if (!liJson.isNullOrBlank()) {
+                    try { gson.fromJson(liJson, lineItemsType) } catch (ignored: Exception) { null }
                 } else null
                 out.add(
                     Entry(
@@ -281,7 +299,8 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
                         tags = parseTags(if (c.isNull(17)) null else c.getString(17)),
                         legacyCategory = if (c.isNull(18)) null else c.getString(18),
                         taxonomyVer = if (c.isNull(19)) 1 else c.getInt(19),
-                        isMixed = if (c.isNull(20)) false else c.getInt(20) != 0
+                        isMixed = if (c.isNull(20)) false else c.getInt(20) != 0,
+                        lineItems = li
                     )
                 )
             }
@@ -314,6 +333,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
             if (e.legacyCategory != null) put("legacy_category", e.legacyCategory) else putNull("legacy_category")
             put("taxonomy_ver", e.taxonomyVer)
             put("is_mixed", if (e.isMixed) 1 else 0)
+            if (!e.lineItems.isNullOrEmpty()) put("line_items_json", gson.toJson(e.lineItems)) else putNull("line_items_json")
         }
         db.insertWithOnConflict("entries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         updateFtsIndex(db, e.id, e.note)
@@ -609,7 +629,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "tijori_local.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
 
         /**
          * Safely backs up tijori_local.db to filesDir/db_backups/ BEFORE any schema upgrade runs.
