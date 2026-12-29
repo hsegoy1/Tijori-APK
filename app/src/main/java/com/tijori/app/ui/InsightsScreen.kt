@@ -560,7 +560,7 @@ fun InsightsScreen(vm: TijoriViewModel) {
         CaEvidenceSheet(
             finding = finding,
             allEntries = entries,
-            hidden = hidden,
+            hidden = false,
             onDismiss = { inspectingFinding = null },
             onAction = {
                 inspectingFinding = null
@@ -755,7 +755,7 @@ fun TijoriShelf(
     owedToUser: Double,
     hidden: Boolean
 ) {
-    val cd = "Tijori shelf: ${fmtRs(freeCash, hidden)} free, ${fmtRs(unpaidRent, hidden)} rent, ${fmtRs(cardDue, hidden)} card, ${fmtRs(owedToUser, hidden)} owed to you"
+    val cd = "Tijori shelf: ${fmtRs(freeCash, hidden)} free, ${fmtRs(unpaidRent, false)} rent, ${fmtRs(cardDue, false)} card, ${fmtRs(owedToUser, false)} owed to you"
     Column(
         modifier = Modifier.fillMaxWidth().semantics { contentDescription = cd },
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1042,8 +1042,8 @@ private fun MonthlyCaContent(
                     if (retW > 2f) drawRoundRect(TijoriColors.Free, Offset(evW + ooW, 0f), Size(retW, size.height), r)
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("everyday ${fmtRs(everyday, hidden)}", style = TabularNumStyle.copy(fontSize = 11.sp), color = TijoriColors.Committed)
-                    if (oneOff > 0.5) Text("one-offs ${fmtRs(oneOff, hidden)}", style = TabularNumStyle.copy(fontSize = 11.sp), color = TijoriColors.Owed)
+                    Text("everyday ${fmtRs(everyday, false)}", style = TabularNumStyle.copy(fontSize = 11.sp), color = TijoriColors.Committed)
+                    if (oneOff > 0.5) Text("one-offs ${fmtRs(oneOff, false)}", style = TabularNumStyle.copy(fontSize = 11.sp), color = TijoriColors.Owed)
                     Text("retained ${fmtRs(kept.coerceAtLeast(0.0), hidden)}", style = TabularNumStyle.copy(fontSize = 11.sp), color = TijoriColors.Free)
                 }
             }
@@ -1081,7 +1081,7 @@ private fun MonthlyCaContent(
                 val summary = oneOffFacts.take(3).joinToString(", ") { f ->
                     val note = (f.values["note"] as? String ?: "").take(22)
                     val amt = (f.values["amount"] as? Number)?.toDouble() ?: 0.0
-                    "$note ${fmtRs(amt, hidden)}"
+                    "$note ${fmtRs(amt, false)}"
                 }
                 Text("One-offs excluded in Everyday: $summary", fontSize = 11.5.sp, color = TijoriColors.TextDim)
             }

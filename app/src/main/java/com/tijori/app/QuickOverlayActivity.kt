@@ -57,10 +57,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import com.tijori.app.data.*
-import com.tijori.app.ui.AmountCalcKeypad
-import com.tijori.app.ui.AmountCalcOperatorStrip
 import com.tijori.app.ui.TabularNumStyle
 import com.tijori.app.ui.TijoriColors
 import com.tijori.app.ui.TijoriTheme
@@ -356,7 +355,6 @@ private fun FloatingEntryMode(
 
     val focusRequester = remember { FocusRequester() }
     val overlayFocus = LocalFocusManager.current
-    var showOverlayCalcPad by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         try { focusRequester.requestFocus() } catch (ignored: Exception) {}
     }
@@ -422,7 +420,7 @@ private fun FloatingEntryMode(
                     BasicTextField(
                         value = amountTxt,
                         onValueChange = { raw ->
-                            amountTxt = sanitizeAmountExprInput(raw)
+                            amountTxt = applyLiveAmountExpr(amountTxt, raw)
                         },
                         singleLine = true,
                         textStyle = TabularNumStyle.copy(
@@ -433,9 +431,14 @@ private fun FloatingEntryMode(
                         ),
                         cursorBrush = SolidColor(TijoriColors.Accent),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(
+                            onNext = { amountTxt = resolveAmountExprOnBlur(amountTxt) },
+                            onDone = { amountTxt = resolveAmountExprOnBlur(amountTxt); overlayFocus.clearFocus() }
+                        ),
                         modifier = Modifier
                             .widthIn(min = 60.dp, max = 250.dp)
                             .focusRequester(focusRequester)
+                            .onFocusChanged { if (!it.isFocused) amountTxt = resolveAmountExprOnBlur(amountTxt) }
                     )
                 }
             }
@@ -444,29 +447,6 @@ private fun FloatingEntryMode(
                     text = amountPreview,
                     style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
                     color = TijoriColors.Accent
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            AmountCalcOperatorStrip(
-                currentValue = amountTxt,
-                isPadOpen = showOverlayCalcPad,
-                onTogglePad = {
-                    showOverlayCalcPad = !showOverlayCalcPad
-                    if (showOverlayCalcPad) try { overlayFocus.clearFocus() } catch (ignored: Exception) {}
-                },
-                onValueChange = { amountTxt = sanitizeAmountExprInput(it) }
-            )
-            AnimatedVisibility(
-                visible = showOverlayCalcPad,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut()
-            ) {
-                AmountCalcKeypad(
-                    targetLabel = "Total",
-                    currentValue = amountTxt,
-                    onValueChange = { amountTxt = sanitizeAmountExprInput(it) },
-                    onClose = { showOverlayCalcPad = false },
-                    modifier = Modifier.padding(top = 8.dp)
                 )
             }
         }

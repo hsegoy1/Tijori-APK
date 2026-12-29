@@ -501,48 +501,34 @@ fun formatAmountExprPreview(raw: String): String? {
     }
 }
 
-fun applyAmountCalcKey(current: String, key: String): String {
-    return when (key) {
-        "C" -> ""
-        "⌫" -> current.dropLast(1)
-        "SPACE" -> {
-            if (current.isBlank() || current.endsWith(' ')) current
-            else {
-                val last = current.last()
-                if (last.isDigit() || last == '.' || last == ')') "$current " else current
-            }
-        }
-        "=" -> {
-            val evaluated = evaluateAmountExpr(current) ?: return current
-            formatAmountExprResult(evaluated)
-        }
-        "+", "*", "/" -> {
-            val trimmed = current.trimEnd()
-            if (trimmed.isEmpty()) return current
-            val last = trimmed.last()
-            if (last in "+-*/×÷−") trimmed.dropLast(1) + key
-            else if (last == '(') trimmed
-            else trimmed + key
-        }
-        "-" -> {
-            val trimmed = current.trimEnd()
-            if (trimmed.isEmpty()) return "-"
-            val last = trimmed.last()
-            when {
-                last == '+' || last == '-' || last == '−' -> trimmed.dropLast(1) + "-"
-                last.isDigit() || last == '.' || last == ')' -> if (current.endsWith(' ')) "$current-" else "$trimmed-"
-                else -> "$trimmed-"
-            }
-        }
-        "." -> {
-            val tail = current.takeLastWhile { it.isDigit() || it == '.' }
-            if (tail.contains('.')) current
-            else if (tail.isEmpty()) "${current}0."
-            else "$current."
-        }
-        "(", ")" -> current + key
-        else -> sanitizeAmountExprInput(current + key)
+/**
+ * Auto-replaces completed expressions right inside the input box:
+ * - Typing a space after a multi-term expression ("90 30 ") -> "120 "
+ * - Typing "=" after an expression ("90 30=") -> "120"
+ * - Keeps multi-digit typing intact ("90 30" stays until space, "=", or focus loss)
+ */
+fun applyLiveAmountExpr(previous: String, rawNext: String): String {
+    if (rawNext.endsWith("=") && !previous.endsWith("=")) {
+        val withoutEq = rawNext.dropLast(1)
+        evaluateAmountExpr(withoutEq)?.let { return formatAmountExprResult(it) }
+        return sanitizeAmountExprInput(withoutEq)
     }
+    val clean = sanitizeAmountExprInput(rawNext)
+    if (clean.endsWith(" ") && !previous.endsWith(" ") && clean.length > previous.length && hasMathOperator(clean)) {
+        evaluateAmountExpr(clean)?.let { return "${formatAmountExprResult(it)} " }
+    }
+    return clean
+}
+
+/**
+ * Evaluates and replaces an expression when the user leaves the field or hits Next/Done.
+ * Example: "90 30" -> "120", "10 -20" -> "-10", "10*20" -> "200", "10/2" -> "5".
+ */
+fun resolveAmountExprOnBlur(current: String): String {
+    val trimmed = current.trim()
+    if (trimmed.isEmpty()) return ""
+    if (!hasMathOperator(trimmed)) return trimmed
+    return evaluateAmountExpr(trimmed)?.let { formatAmountExprResult(it) } ?: trimmed
 }
 
 enum class ApiProvider(val displayName: String, val shortTag: String) {

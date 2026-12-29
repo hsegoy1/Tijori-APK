@@ -441,9 +441,9 @@ fun HomeScreen(
                 modifier = Modifier.weight(1f),
                 icon = Icons.Rounded.CreditCard,
                 label = "CC due",
-                value = fmtRs(summary.ccDue, masked = hidden),
+                value = fmtRs(summary.ccDue, masked = false),
                 valueColor = if (summary.ccDue > 0) TijoriColors.Due else TijoriColors.Accent,
-                sub = if (hidden) "Hidden" else if (summary.ccDue > 0) "Tap to settle" else "Settled",
+                sub = if (summary.ccDue > 0) "Tap to settle" else "Settled",
                 onClick = { vm.openPayCc() }
             )
         }
@@ -465,7 +465,7 @@ fun HomeScreen(
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = fmtRs(summary.monthSpend, masked = hidden),
+                        text = fmtRs(summary.monthSpend, masked = false),
                         style = TabularNumStyle.copy(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
                         color = TijoriColors.Text,
                         maxLines = 1,
@@ -499,13 +499,13 @@ fun HomeScreen(
 
             val rentDueTotal = rentRem.sumOf { it.remaining }
             val rentValue = when {
-                rentRem.isNotEmpty() -> if (hidden) "Due" else "${rentRem.size} mo due"
+                rentRem.isNotEmpty() -> "${rentRem.size} mo due"
                 rentPaidTill != null -> "Paid"
                 else -> "Set rent"
             }
             val rentSub = when {
-                rentRem.isNotEmpty() -> fmtRs(rentDueTotal, masked = hidden)
-                rentPaidTill != null -> if (hidden) "Hidden" else "Till ${NepaliCalendar.absToLabel(rentPaidTill)}"
+                rentRem.isNotEmpty() -> fmtRs(rentDueTotal, masked = false)
+                rentPaidTill != null -> "Till ${NepaliCalendar.absToLabel(rentPaidTill)}"
                 else -> "Tap to configure"
             }
             MetricTile(
@@ -532,7 +532,7 @@ fun HomeScreen(
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                "Tijori thinks you have ${fmtRs(atmStatus.remainingCash.coerceAtLeast(0.0), masked = hidden)} left. Enter actual pocket cash to auto-log the difference.",
+                                "Tijori thinks you have ${fmtRs(atmStatus.remainingCash.coerceAtLeast(0.0), masked = false)} left. Enter actual pocket cash to auto-log the difference.",
                                 fontSize = 12.5.sp,
                                 color = TijoriColors.TextDim
                             )
@@ -583,7 +583,7 @@ fun HomeScreen(
                         Text("ATM cash wallet", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
                         Text(
                             buildString {
-                                append("Pulled ${fmtRs(atmStatus.totalWithdrawn, masked = hidden)}")
+                                append("Pulled ${fmtRs(atmStatus.totalWithdrawn, masked = false)}")
                                 append(" · Spent ${fmtRs(atmStatus.totalSpentFromCash, masked = false)}")
                                 if (atmStatus.lastWithdrawalLocation.isNotBlank()) append(" · ${atmStatus.lastWithdrawalLocation}")
                             },
@@ -591,8 +591,8 @@ fun HomeScreen(
                             color = TijoriColors.TextDim
                         )
                         Text(
-                            if (atmStatus.remainingCash >= 0) "${fmtRs(atmStatus.remainingCash, masked = hidden)} remaining"
-                            else "Overdrawn by ${fmtRs(kotlin.math.abs(atmStatus.remainingCash), masked = hidden)}",
+                            if (atmStatus.remainingCash >= 0) "${fmtRs(atmStatus.remainingCash, masked = false)} remaining"
+                            else "Overdrawn by ${fmtRs(kotlin.math.abs(atmStatus.remainingCash), masked = false)}",
                             style = TabularNumStyle.copy(fontSize = 24.sp, fontWeight = FontWeight.Bold),
                             color = if (atmStatus.remainingCash >= 0) TijoriColors.Free else TijoriColors.Committed
                         )
@@ -647,7 +647,7 @@ fun HomeScreen(
                     Icon(Icons.Rounded.Payments, contentDescription = null, tint = TijoriColors.Free, modifier = Modifier.size(18.dp))
                     Text(
                         text = buildString {
-                            append(if (atmStatus.remainingCash >= 0) "${fmtRs(atmStatus.remainingCash, masked = hidden)} cash left" else "Cash overdrawn")
+                            append(if (atmStatus.remainingCash >= 0) "${fmtRs(atmStatus.remainingCash, masked = false)} cash left" else "Cash overdrawn")
                             if (atmStatus.lastWithdrawalLocation.isNotBlank()) append(" · ${atmStatus.lastWithdrawalLocation}")
                         },
                         style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
@@ -809,7 +809,7 @@ fun HomeScreen(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = fmtRs(summary.owedTotal, masked = hidden),
+                        text = fmtRs(summary.owedTotal, masked = false),
                         style = TabularNumStyle.copy(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
                         color = if (summary.owedTotal > 0.5) TijoriColors.Accent else TijoriColors.TextDim
                     )
@@ -1093,7 +1093,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
                                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     Text(
-                                        fmtRs(amt, masked = hidden),
+                                        fmtRs(amt, masked = false),
                                         style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
                                         color = TijoriColors.Text
                                     )
@@ -1135,7 +1135,7 @@ fun SpendDetailScreen(vm: TijoriViewModel) {
             category = cat,
             range = range,
             entries = entries,
-            hidden = hidden,
+            hidden = false,
             onDismiss = { selectedCategory = null }
         )
     }
