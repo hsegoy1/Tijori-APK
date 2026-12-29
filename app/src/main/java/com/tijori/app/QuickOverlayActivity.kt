@@ -57,7 +57,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.compose.ui.platform.LocalFocusManager
 import com.tijori.app.data.*
+import com.tijori.app.ui.AmountCalcKeypad
+import com.tijori.app.ui.AmountCalcOperatorStrip
 import com.tijori.app.ui.TabularNumStyle
 import com.tijori.app.ui.TijoriColors
 import com.tijori.app.ui.TijoriTheme
@@ -352,13 +355,16 @@ private fun FloatingEntryMode(
     }
 
     val focusRequester = remember { FocusRequester() }
+    val overlayFocus = LocalFocusManager.current
+    var showOverlayCalcPad by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         try { focusRequester.requestFocus() } catch (ignored: Exception) {}
     }
 
     val evaluated = remember(amountTxt) { evaluateAmountExpr(amountTxt) }
     val evaluatedVal = evaluated ?: 0.0
-    val showMathPreview = remember(amountTxt, evaluated) { hasMathOperator(amountTxt) && evaluated != null }
+    val amountPreview = remember(amountTxt) { formatAmountExprPreview(amountTxt) }
+    val showMathPreview = amountPreview != null
 
     fun submit() {
         val amt = evaluateAmountExpr(amountTxt) ?: 0.0
@@ -401,6 +407,11 @@ private fun FloatingEntryMode(
                     modifier = Modifier.padding(end = 6.dp)
                 )
                 Box(contentAlignment = Alignment.Center) {
+                    val amtFontSize = when {
+                        amountTxt.length > 13 -> 24.sp
+                        amountTxt.length > 7 -> 31.sp
+                        else -> 40.sp
+                    }
                     if (amountTxt.isEmpty()) {
                         Text(
                             text = "0",
@@ -411,11 +422,11 @@ private fun FloatingEntryMode(
                     BasicTextField(
                         value = amountTxt,
                         onValueChange = { raw ->
-                            amountTxt = raw.filter { it.isDigit() || it in "+-*/.() " }
+                            amountTxt = sanitizeAmountExprInput(raw)
                         },
                         singleLine = true,
                         textStyle = TabularNumStyle.copy(
-                            fontSize = 40.sp,
+                            fontSize = amtFontSize,
                             fontWeight = FontWeight.Bold,
                             color = TijoriColors.TextBright,
                             textAlign = TextAlign.Center
@@ -423,16 +434,39 @@ private fun FloatingEntryMode(
                         cursorBrush = SolidColor(TijoriColors.Accent),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
                         modifier = Modifier
-                            .widthIn(min = 60.dp, max = 230.dp)
+                            .widthIn(min = 60.dp, max = 250.dp)
                             .focusRequester(focusRequester)
                     )
                 }
             }
-            if (showMathPreview && evaluated != null) {
+            if (showMathPreview && amountPreview != null) {
                 Text(
-                    text = "= ${fmtRs(evaluated)}",
+                    text = amountPreview,
                     style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
                     color = TijoriColors.Accent
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            AmountCalcOperatorStrip(
+                currentValue = amountTxt,
+                isPadOpen = showOverlayCalcPad,
+                onTogglePad = {
+                    showOverlayCalcPad = !showOverlayCalcPad
+                    if (showOverlayCalcPad) try { overlayFocus.clearFocus() } catch (ignored: Exception) {}
+                },
+                onValueChange = { amountTxt = sanitizeAmountExprInput(it) }
+            )
+            AnimatedVisibility(
+                visible = showOverlayCalcPad,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                AmountCalcKeypad(
+                    targetLabel = "Total",
+                    currentValue = amountTxt,
+                    onValueChange = { amountTxt = sanitizeAmountExprInput(it) },
+                    onClose = { showOverlayCalcPad = false },
+                    modifier = Modifier.padding(top = 8.dp)
                 )
             }
         }

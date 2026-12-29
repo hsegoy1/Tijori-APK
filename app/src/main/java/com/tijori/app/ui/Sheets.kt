@@ -49,6 +49,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -183,7 +185,75 @@ fun QuickEntrySheet(
     }
 
     val evaluatedAmt = remember(amountTxt) { evaluateAmountExpr(amountTxt) }
-    val showMathPreview = remember(amountTxt, evaluatedAmt) { hasMathOperator(amountTxt) && evaluatedAmt != null }
+    val amountPreview = remember(amountTxt) { formatAmountExprPreview(amountTxt) }
+    val showMathPreview = amountPreview != null
+    val focusManager = LocalFocusManager.current
+    var calcTarget by remember { mutableStateOf("total") } // total | mine | friend_<idx> | branch_<idx>
+    var showCalcPad by remember { mutableStateOf(false) }
+
+    fun syncAmountFromBranchesTop() {
+        val sum = round(branchItems.sumOf { evaluateAmountExpr(it.amountTxt) ?: 0.0 } * 100.0) / 100.0
+        if (sum > 0.0) amountTxt = formatCleanNum(sum)
+    }
+
+    fun getCalcTargetValue(target: String): String = when {
+        target == "mine" -> myShareTxt
+        target.startsWith("friend_") -> {
+            val idx = target.removePrefix("friend_").toIntOrNull()
+            if (idx != null && idx in splitPeople.indices) splitPeople[idx].amountTxt else amountTxt
+        }
+        target.startsWith("branch_") -> {
+            val idx = target.removePrefix("branch_").toIntOrNull()
+            if (idx != null && idx in branchItems.indices) branchItems[idx].amountTxt else amountTxt
+        }
+        else -> amountTxt
+    }
+
+    fun setCalcTargetValue(target: String, next: String) {
+        val clean = sanitizeAmountExprInput(next)
+        when {
+            target == "mine" -> myShareTxt = clean
+            target.startsWith("friend_") -> {
+                val idx = target.removePrefix("friend_").toIntOrNull()
+                if (idx != null && idx in splitPeople.indices) {
+                    splitPeople[idx] = splitPeople[idx].copy(amountTxt = clean)
+                }
+            }
+            target.startsWith("branch_") -> {
+                val idx = target.removePrefix("branch_").toIntOrNull()
+                if (idx != null && idx in branchItems.indices) {
+                    branchItems[idx] = branchItems[idx].copy(amountTxt = clean)
+                    syncAmountFromBranchesTop()
+                }
+            }
+            else -> amountTxt = clean
+        }
+    }
+
+    fun getCalcTargetLabel(target: String): String = when {
+        target == "mine" -> "Your share"
+        target.startsWith("friend_") -> {
+            val idx = target.removePrefix("friend_").toIntOrNull() ?: 0
+            splitPeople.getOrNull(idx)?.name?.trim()?.takeIf { it.isNotBlank() } ?: "Friend ${idx + 1}"
+        }
+        target.startsWith("branch_") -> {
+            val idx = target.removePrefix("branch_").toIntOrNull() ?: 0
+            branchItems.getOrNull(idx)?.note?.trim()?.takeIf { it.isNotBlank() } ?: "Item ${idx + 1}"
+        }
+        type == "split" -> "Split total"
+        else -> "Total"
+    }
+
+    fun toggleCalcFor(target: String) {
+        if (showCalcPad && calcTarget == target) {
+            showCalcPad = false
+        } else {
+            calcTarget = target
+            showCalcPad = true
+            try { focusManager.clearFocus() } catch (ignored: Exception) {}
+        }
+    }
+
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     fun toCleanEntryLineItems(): List<EntryLineItem> = branchItems.mapNotNull { bi ->
@@ -444,6 +514,11 @@ fun QuickEntrySheet(
                         modifier = Modifier.padding(end = 6.dp)
                     )
                     Box(contentAlignment = Alignment.Center) {
+                        val heroFontSize = when {
+                            amountTxt.length > 13 -> 26.sp
+                            amountTxt.length > 7 -> 34.sp
+                            else -> 44.sp
+                        }
                         if (amountTxt.isEmpty()) {
                             Text(
                                 text = "0",
@@ -454,26 +529,52 @@ fun QuickEntrySheet(
                         BasicTextField(
                             value = amountTxt,
                             onValueChange = { raw ->
-                                amountTxt = raw.filter { it.isDigit() || it in "+-*/.() " }
+                                amountTxt = sanitizeAmountExprInput(raw)
                             },
                             singleLine = true,
                             textStyle = TabularNumStyle.copy(
-                                fontSize = 44.sp,
+                                fontSize = heroFontSize,
                                 fontWeight = FontWeight.Bold,
                                 color = TijoriColors.TextBright,
                                 textAlign = TextAlign.Start
                             ),
                             cursorBrush = SolidColor(TijoriColors.Accent),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
-                            modifier = Modifier.width(IntrinsicSize.Min).widthIn(min = 32.dp, max = 240.dp)
+                            modifier = Modifier
+                                .width(IntrinsicSize.Min)
+                                .widthIn(min = 32.dp, max = 260.dp)
+                                .onFocusChanged { if (it.isFocused) calcTarget = "total" }
                         )
                     }
                 }
-                if (showMathPreview && evaluatedAmt != null) {
+                if (showMathPreview && amountPreview != null) {
                     Text(
-                        text = "= ${fmtRs(evaluatedAmt)}",
+                        text = amountPreview,
                         style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
                         color = TijoriColors.Accent
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                AmountCalcOperatorStrip(
+                    currentValue = getCalcTargetValue(if (type != "split" && !calcTarget.startsWith("branch_")) "total" else calcTarget),
+                    isPadOpen = showCalcPad && calcTarget == "total",
+                    onTogglePad = { toggleCalcFor("total") },
+                    onValueChange = { next ->
+                        val active = if (type != "split" && !calcTarget.startsWith("branch_")) "total" else calcTarget
+                        setCalcTargetValue(active, next)
+                    }
+                )
+                AnimatedVisibility(
+                    visible = showCalcPad && calcTarget == "total",
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    AmountCalcKeypad(
+                        targetLabel = getCalcTargetLabel("total"),
+                        currentValue = amountTxt,
+                        onValueChange = { amountTxt = sanitizeAmountExprInput(it) },
+                        onClose = { showCalcPad = false },
+                        modifier = Modifier.padding(top = 8.dp)
                     )
                 }
                 val validBranchCount = branchItems.count { (evaluateAmountExpr(it.amountTxt) ?: 0.0) > 0.0 && it.note.isNotBlank() }
@@ -702,48 +803,113 @@ fun QuickEntrySheet(
                         }
                     }
 
+                    val mySharePreview = formatAmountExprPreview(myShareTxt)
                     OutlinedTextField(
                         value = myShareTxt,
-                        onValueChange = { myShareTxt = it.filter { c -> c.isDigit() || c in "+-*/. " } },
+                        onValueChange = { myShareTxt = sanitizeAmountExprInput(it) },
                         label = { Text("Your share (Rs.)", fontSize = 11.sp) },
                         singleLine = true,
+                        supportingText = if (mySharePreview != null) {
+                            { Text(mySharePreview, style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Accent) }
+                        } else null,
+                        trailingIcon = {
+                            val active = showCalcPad && calcTarget == "mine"
+                            IconButton(onClick = { toggleCalcFor("mine") }) {
+                                Icon(
+                                    Icons.Rounded.Calculate,
+                                    contentDescription = "Calculator for your share",
+                                    tint = if (active) TijoriColors.Accent else TijoriColors.TextDim,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
                         shape = RoundedCornerShape(TijoriDimens.PillRadius),
                         colors = tijoriInputColors(),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { if (it.isFocused) calcTarget = "mine" }
                     )
 
                     splitPeople.forEachIndexed { idx, sp ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedTextField(
-                                value = sp.name,
-                                onValueChange = { v -> splitPeople[idx] = sp.copy(name = v) },
-                                placeholder = { Text("Friend ${idx + 1}", color = TijoriColors.TextDim, fontSize = 13.sp) },
-                                singleLine = true,
-                                shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                                colors = tijoriInputColors(),
-                                modifier = Modifier.weight(1.25f)
-                            )
-                            OutlinedTextField(
-                                value = sp.amountTxt,
-                                onValueChange = { v -> splitPeople[idx] = sp.copy(amountTxt = v.filter { c -> c.isDigit() || c in "+-*/. " }) },
-                                placeholder = { Text("Rs.", color = TijoriColors.TextDim, fontSize = 13.sp) },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                                shape = RoundedCornerShape(TijoriDimens.PillRadius),
-                                colors = tijoriInputColors(),
-                                modifier = Modifier.weight(0.85f)
-                            )
-                            if (splitPeople.size > 1) {
-                                IconButton(onClick = { splitPeople.removeAt(idx) }, modifier = Modifier.size(30.dp)) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Remove person", tint = TijoriColors.TextDim, modifier = Modifier.size(17.dp))
+                        val personTarget = "friend_$idx"
+                        val personPreview = formatAmountExprPreview(sp.amountTxt)
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = sp.name,
+                                    onValueChange = { v -> splitPeople[idx] = sp.copy(name = v) },
+                                    placeholder = { Text("Friend ${idx + 1}", color = TijoriColors.TextDim, fontSize = 13.sp) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                                    colors = tijoriInputColors(),
+                                    modifier = Modifier.weight(1.15f)
+                                )
+                                OutlinedTextField(
+                                    value = sp.amountTxt,
+                                    onValueChange = { v -> splitPeople[idx] = sp.copy(amountTxt = sanitizeAmountExprInput(v)) },
+                                    placeholder = { Text("Rs.", color = TijoriColors.TextDim, fontSize = 13.sp) },
+                                    singleLine = true,
+                                    trailingIcon = {
+                                        val active = showCalcPad && calcTarget == personTarget
+                                        IconButton(onClick = { toggleCalcFor(personTarget) }, modifier = Modifier.size(30.dp)) {
+                                            Icon(
+                                                Icons.Rounded.Calculate,
+                                                contentDescription = "Calculator for ${sp.name.ifBlank { "Friend ${idx + 1}" }}",
+                                                tint = if (active) TijoriColors.Accent else TijoriColors.TextDim,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                                    shape = RoundedCornerShape(TijoriDimens.PillRadius),
+                                    colors = tijoriInputColors(),
+                                    modifier = Modifier
+                                        .weight(1.05f)
+                                        .onFocusChanged { if (it.isFocused) calcTarget = personTarget }
+                                )
+                                if (splitPeople.size > 1) {
+                                    IconButton(
+                                        onClick = {
+                                            splitPeople.removeAt(idx)
+                                            if (calcTarget == personTarget) {
+                                                calcTarget = "total"
+                                                showCalcPad = false
+                                            }
+                                        },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Remove person", tint = TijoriColors.TextDim, modifier = Modifier.size(17.dp))
+                                    }
                                 }
                             }
+                            if (personPreview != null) {
+                                Text(
+                                    text = personPreview,
+                                    style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                                    color = TijoriColors.Accent,
+                                    modifier = Modifier.align(Alignment.End).padding(end = if (splitPeople.size > 1) 38.dp else 4.dp)
+                                )
+                            }
                         }
+                    }
+
+                    val splitCalcActive = calcTarget == "mine" || calcTarget.startsWith("friend_")
+                    AnimatedVisibility(
+                        visible = showCalcPad && splitCalcActive,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        AmountCalcKeypad(
+                            targetLabel = getCalcTargetLabel(calcTarget),
+                            currentValue = getCalcTargetValue(calcTarget),
+                            onValueChange = { next -> setCalcTargetValue(calcTarget, next) },
+                            onClose = { showCalcPad = false }
+                        )
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -978,23 +1144,41 @@ fun QuickEntrySheet(
                                             colors = tijoriInputColors(),
                                             modifier = Modifier.weight(1.45f)
                                         )
+                                        val branchTarget = "branch_$idx"
                                         OutlinedTextField(
                                             value = bi.amountTxt,
                                             onValueChange = { raw ->
-                                                val clean = raw.filter { it.isDigit() || it == '.' }
+                                                val clean = sanitizeAmountExprInput(raw)
                                                 branchItems[idx] = bi.copy(amountTxt = clean)
                                                 syncAmountFromBranches()
                                             },
                                             placeholder = { Text("Rs.", fontSize = 12.sp) },
-                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            trailingIcon = {
+                                                val active = showCalcPad && calcTarget == branchTarget
+                                                IconButton(onClick = { toggleCalcFor(branchTarget) }, modifier = Modifier.size(28.dp)) {
+                                                    Icon(
+                                                        Icons.Rounded.Calculate,
+                                                        contentDescription = "Calculator for item",
+                                                        tint = if (active) TijoriColors.Accent else TijoriColors.TextDim,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            },
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                                             singleLine = true,
                                             shape = RoundedCornerShape(12.dp),
                                             colors = tijoriInputColors(),
-                                            modifier = Modifier.weight(0.75f)
+                                            modifier = Modifier
+                                                .weight(0.95f)
+                                                .onFocusChanged { if (it.isFocused) calcTarget = branchTarget }
                                         )
                                         IconButton(
                                             onClick = {
                                                 branchItems.removeAt(idx)
+                                                if (calcTarget == branchTarget) {
+                                                    calcTarget = "total"
+                                                    showCalcPad = false
+                                                }
                                                 if (branchItems.isEmpty()) showBranchesEditor = false
                                                 else syncAmountFromBranches()
                                             },
@@ -1002,6 +1186,14 @@ fun QuickEntrySheet(
                                         ) {
                                             Icon(Icons.Rounded.Close, contentDescription = "Remove item", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
                                         }
+                                    }
+                                    formatAmountExprPreview(bi.amountTxt)?.let { bPrev ->
+                                        Text(
+                                            text = bPrev,
+                                            style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                                            color = TijoriColors.Accent,
+                                            modifier = Modifier.padding(start = 6.dp)
+                                        )
                                     }
                                     Row(
                                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1064,6 +1256,18 @@ fun QuickEntrySheet(
                                         color = TijoriColors.TextDim
                                     )
                                 }
+                            }
+                            AnimatedVisibility(
+                                visible = showCalcPad && calcTarget.startsWith("branch_"),
+                                enter = expandVertically() + fadeIn(),
+                                exit = shrinkVertically() + fadeOut()
+                            ) {
+                                AmountCalcKeypad(
+                                    targetLabel = getCalcTargetLabel(calcTarget),
+                                    currentValue = getCalcTargetValue(calcTarget),
+                                    onValueChange = { next -> setCalcTargetValue(calcTarget, next) },
+                                    onClose = { showCalcPad = false }
+                                )
                             }
                         }
                     }
@@ -1471,6 +1675,9 @@ fun ReceiptReviewSheet(
                                 }
                             }
                         }
+                        val sharePreview = formatAmountExprPreview(yourShareTxt)
+                        var showReceiptShareCalc by remember { mutableStateOf(false) }
+                        val receiptFocus = LocalFocusManager.current
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
                                 value = splitPerson,
@@ -1483,13 +1690,53 @@ fun ReceiptReviewSheet(
                             )
                             OutlinedTextField(
                                 value = yourShareTxt,
-                                onValueChange = { yourShareTxt = it },
+                                onValueChange = { yourShareTxt = sanitizeAmountExprInput(it) },
                                 label = { Text("Your share", fontSize = 11.5.sp) },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                supportingText = if (sharePreview != null) {
+                                    { Text(sharePreview, style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Accent) }
+                                } else null,
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = {
+                                            showReceiptShareCalc = !showReceiptShareCalc
+                                            if (showReceiptShareCalc) try { receiptFocus.clearFocus() } catch (ignored: Exception) {}
+                                        },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Calculate,
+                                            contentDescription = "Calculator for your share",
+                                            tint = if (showReceiptShareCalc) TijoriColors.Accent else TijoriColors.TextDim,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                                 singleLine = true,
                                 shape = RoundedCornerShape(TijoriDimens.PillRadius),
                                 colors = tijoriInputColors(),
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1.1f)
+                            )
+                        }
+                        AmountCalcOperatorStrip(
+                            currentValue = yourShareTxt,
+                            isPadOpen = showReceiptShareCalc,
+                            onTogglePad = {
+                                showReceiptShareCalc = !showReceiptShareCalc
+                                if (showReceiptShareCalc) try { receiptFocus.clearFocus() } catch (ignored: Exception) {}
+                            },
+                            onValueChange = { yourShareTxt = sanitizeAmountExprInput(it) }
+                        )
+                        AnimatedVisibility(
+                            visible = showReceiptShareCalc,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut()
+                        ) {
+                            AmountCalcKeypad(
+                                targetLabel = "Your share",
+                                currentValue = yourShareTxt,
+                                onValueChange = { yourShareTxt = sanitizeAmountExprInput(it) },
+                                onClose = { showReceiptShareCalc = false }
                             )
                         }
                     }
@@ -1521,7 +1768,7 @@ fun ReceiptReviewSheet(
                             account = account,
                             extraNote = extraNote,
                             splitPerson = if (selectedMain == null && isSplit) splitPerson.trim() else null,
-                            yourShare = if (selectedMain == null && isSplit) yourShareTxt.toDoubleOrNull() else null,
+                            yourShare = if (selectedMain == null && isSplit) evaluateAmountExpr(yourShareTxt) else null,
                             targetMainEntryId = targetMainId
                         )
                         if (groceryItems.isNotEmpty()) {

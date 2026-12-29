@@ -419,17 +419,130 @@ private class AmountExprParser(private val clean: String) {
     }
 }
 
+fun sanitizeAmountExprInput(raw: String): String {
+    return raw.filter { it.isDigit() || it in "+-*/×÷−xX.() " }
+}
+
+/**
+ * Normalizes quick calculator input where spaces between operands act as addition:
+ * - "10 20" -> "10+20"
+ * - "10 20 30" -> "10+20+30"
+ * - "10 -20" -> "10-20"
+ * - "10 * 20" / "10×20" / "10x20" -> "10*20"
+ * - "10 / 2" / "10÷2" -> "10/2"
+ * - "(10 20)*2" -> "(10+20)*2"
+ */
+fun normalizeAmountExpr(raw: String): String {
+    val unified = raw
+        .replace(",", "")
+        .replace("×", "*")
+        .replace("÷", "/")
+        .replace("−", "-")
+        .replace('x', '*')
+        .replace('X', '*')
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+    if (unified.isEmpty()) return ""
+
+    val out = StringBuilder(unified.length)
+    for (i in unified.indices) {
+        val c = unified[i]
+        if (c == ' ') {
+            val prev = if (out.isNotEmpty()) out[out.length - 1] else null
+            val next = if (i + 1 < unified.length) unified[i + 1] else null
+            val prevIsOperandEnd = prev != null && (prev.isDigit() || prev == '.' || prev == ')')
+            val nextIsOperandStart = next != null && (next.isDigit() || next == '.' || next == '(')
+            if (prevIsOperandEnd && nextIsOperandStart) {
+                out.append('+')
+            }
+        } else {
+            out.append(c)
+        }
+    }
+    return out.toString()
+}
+
 fun evaluateAmountExpr(raw: String): Double? {
-    val clean = raw.replace(",", "").replace(" ", "").trim()
+    val clean = normalizeAmountExpr(raw)
     if (clean.isEmpty()) return null
-    clean.toDoubleOrNull()?.let { return if (it.isFinite()) it else null }
+    clean.toDoubleOrNull()?.let { return if (it.isFinite()) kotlin.math.round(it * 100.0) / 100.0 else null }
     return AmountExprParser(clean).parseAll()
 }
 
 fun hasMathOperator(raw: String): Boolean {
-    val s = raw.trim()
-    if (s.length < 2) return false
-    return s.drop(1).any { it == '+' || it == '-' || it == '*' || it == '/' || it == 'x' || it == 'X' }
+    val norm = normalizeAmountExpr(raw)
+    if (norm.length < 2) return false
+    return norm.drop(1).any { it == '+' || it == '-' || it == '*' || it == '/' }
+}
+
+fun formatAmountExprResult(v: Double): String {
+    val rounded = kotlin.math.round(v * 100.0) / 100.0
+    if (rounded % 1.0 == 0.0) return rounded.toLong().toString()
+    val s = String.format(java.util.Locale.US, "%.2f", rounded)
+    return s.trimEnd('0').trimEnd('.')
+}
+
+fun formatAmountExprPreview(raw: String): String? {
+    if (!hasMathOperator(raw)) return null
+    val evaluated = evaluateAmountExpr(raw) ?: return null
+    val norm = normalizeAmountExpr(raw)
+    val usedSpaceAsPlus = raw.trim().contains(' ') && !raw.contains('+') && norm.contains('+')
+    return if (usedSpaceAsPlus) {
+        val pretty = norm
+            .replace("+", " + ")
+            .replace("-", " - ")
+            .replace("*", " × ")
+            .replace("/", " ÷ ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        "$pretty = ${fmtRs(evaluated)}"
+    } else {
+        "= ${fmtRs(evaluated)}"
+    }
+}
+
+fun applyAmountCalcKey(current: String, key: String): String {
+    return when (key) {
+        "C" -> ""
+        "⌫" -> current.dropLast(1)
+        "SPACE" -> {
+            if (current.isBlank() || current.endsWith(' ')) current
+            else {
+                val last = current.last()
+                if (last.isDigit() || last == '.' || last == ')') "$current " else current
+            }
+        }
+        "=" -> {
+            val evaluated = evaluateAmountExpr(current) ?: return current
+            formatAmountExprResult(evaluated)
+        }
+        "+", "*", "/" -> {
+            val trimmed = current.trimEnd()
+            if (trimmed.isEmpty()) return current
+            val last = trimmed.last()
+            if (last in "+-*/×÷−") trimmed.dropLast(1) + key
+            else if (last == '(') trimmed
+            else trimmed + key
+        }
+        "-" -> {
+            val trimmed = current.trimEnd()
+            if (trimmed.isEmpty()) return "-"
+            val last = trimmed.last()
+            when {
+                last == '+' || last == '-' || last == '−' -> trimmed.dropLast(1) + "-"
+                last.isDigit() || last == '.' || last == ')' -> if (current.endsWith(' ')) "$current-" else "$trimmed-"
+                else -> "$trimmed-"
+            }
+        }
+        "." -> {
+            val tail = current.takeLastWhile { it.isDigit() || it == '.' }
+            if (tail.contains('.')) current
+            else if (tail.isEmpty()) "${current}0."
+            else "$current."
+        }
+        "(", ")" -> current + key
+        else -> sanitizeAmountExprInput(current + key)
+    }
 }
 
 enum class ApiProvider(val displayName: String, val shortTag: String) {
