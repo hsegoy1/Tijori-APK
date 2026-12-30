@@ -1161,10 +1161,12 @@ object AiClient {
     }
 
     // ═══════════════════════════════════════════════════════════════
-    // MONTHLY TALLY DETECTIVE (Runs ONLY on unmatched leftovers, masked, 40s deadline!)
+    // MONTHLY TALLY DETECTIVE (Runs ONLY on unresolved leftovers, masked, 30s deadline!)
     // ═══════════════════════════════════════════════════════════════
     fun runTallyDetective(session: TallySessionResult): List<AiDetectiveProposal>? {
-        if (session.missingInTijori.isEmpty() && session.missingOnStatement.isEmpty()) return emptyList()
+        if (session.missingInTijori.isEmpty() && session.missingOnStatement.isEmpty() && session.amountMismatches.isEmpty()) {
+            return emptyList()
+        }
         if (!hasAnyApiKey()) return null
 
         val stmtLines = session.missingInTijori.take(20).joinToString("\n") { r ->
@@ -1176,8 +1178,13 @@ object AiClient {
             "${e.id}|${e.date}|${e.type}|Rs.${e.totalAmount ?: e.amount}|${e.category}|${e.note.take(40)}"
         }.ifBlank { "(none)" }
 
+        val mismatchLines = session.amountMismatches.take(15).joinToString("\n") { m ->
+            val masked = SmsBankParser.maskSensitiveDigits(m.statementRow.description)
+            "row=${m.statementRow.id} Rs.${m.statementRow.amount} ($masked) vs entry=${m.entry.id} Rs.${m.entry.totalAmount ?: m.entry.amount} (${m.entry.note.take(36)}) delta=Rs.${m.delta} hint=${m.hint}"
+        }.ifBlank { "(none)" }
+
         val prompt = """
-            You are Tijori's reconciliation helper inspecting ONLY the unmatched leftovers from a monthly bank/wallet statement check in Nepal.
+            You are Tijori's reconciliation helper inspecting ONLY the unresolved leftovers from a monthly bank/wallet statement check in Nepal.
             Use plain everyday English. Never invent transactions. Look one by one for:
             - LINK_PAIR: a statement row that likely matches a Tijori entry despite a small fee/rounding/date difference
             - MISSING_IN_TIJORI: a real statement expense/fee the user forgot to log
@@ -1191,17 +1198,20 @@ object AiClient {
             UNMATCHED TIJORI BANK ENTRIES:
             $entryLines
 
+            AMOUNT MISMATCHES:
+            $mismatchLines
+
             Respond ONLY with valid JSON:
             {"proposals":[{"kind":"LINK_PAIR|MISSING_IN_TIJORI|LIKELY_DUPLICATE|WRONG_ACCOUNT|WALLET_FLOAT","statementRowId":"id or null","entryId":"id or null","title":"short <=45 chars","detail":"1 concise plain-English sentence","suggestedAmount":null}]}
         """.trimIndent()
 
         val heavyPlan = AiModelRouter.buildHeavyPlan(getEffectiveGeminiKeys(), getEffectiveOpenRouterKey())
-        val deadline = System.currentTimeMillis() + 40_000L
+        val deadline = System.currentTimeMillis() + 30_000L
         for (cand in heavyPlan) {
             val left = deadline - System.currentTimeMillis()
             if (left < 3_000L) break
             val attemptClient = chatHttp.newBuilder()
-                .callTimeout(minOf(left, 18_000L), TimeUnit.MILLISECONDS)
+                .callTimeout(minOf(left, 16_000L), TimeUnit.MILLISECONDS)
                 .build()
             try {
                 val isGem = cand.provider == "gemini"
@@ -1551,6 +1561,247 @@ object AiClient {
             }
         }
         return Result.failure(IllegalStateException(lastDiag))
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // AI TAKEOVER: INSTANT CLASSIFY, MULTI-EXPENSE, MERCHANT DECODE,
+    // PAYMENT SCREENSHOTS, AND ASK MY MONEY
+    // ═══════════════════════════════════════════════════════════════
+
+    fun classifySingleEntry(
+        entryId: String,
+        note: String,
+        amount: Double,
+        account: String,
+        date: String
+    ): SingleClassifyResult? {
+        if (note.isBlank() || !hasAnyApiKey()) return null
+        val userPrompt = """
+            Entry context:
+            - id: $entryId
+            - note: ${note.trim().take(120)}
+            - amount: Rs. ${kotlin.math.round(amount).toLong()}
+            - account: $account
+            - date: $date
+            Pick the single best categoryId and optional tags. Set sure=false only if truly ambiguous.
+        """.trimIndent()
+        val sys = "Classify one Kathmandu personal expense (English/Nepanglish/Nepali) into strict JSON using only allowed categoryIds."
+        val plan = AiModelRouter.buildPriorityPlan(
+            geminiPool = getEffectiveGeminiKeys(),
+            openRouterPool = getEffectiveOpenRouterKeys(),
+            chain = FAST_ENTRY_CHAIN,
+            xaiPool = getEffectiveXaiKeys(),
+            hasMedia = false
+        )
+        val deadline = System.currentTimeMillis() + 15_000L
+        val validCatIds = CategoryEngine.TAXONOMY.map { it.id }.toSet()
+        for (cand in plan) {
+            val left = deadline - System.currentTimeMillis()
+            if (left < 2_500L) break
+            val attemptClient = chatHttp.newBuilder().callTimeout(minOf(left, 10_000L), TimeUnit.MILLISECONDS).build()
+            val isGem = cand.provider == "gemini"
+            val (raw, _) = callSingleCandidate(
+                cand = cand,
+                systemText = sys,
+                userText = userPrompt,
+                imageB64 = null,
+                expectJson = true,
+                maxTokens = 320,
+                useFastTimeout = true,
+                responseSchema = if (isGem) AiTakeoverEngine.buildSingleClassifySchema() else null,
+                clientOverride = attemptClient
+            )
+            if (raw.isNullOrBlank()) continue
+            val obj = AiTakeoverEngine.parseJsonObjSafe(raw) ?: continue
+            val rawCid = obj.get("categoryId")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val cid = if (rawCid in validCatIds) rawCid else "unsorted"
+            val sure = try { obj.get("sure")?.asBoolean ?: false } catch (ignored: Exception) { false } && cid != "unsorted"
+            val tags = obj.getAsJsonArray("tags")?.mapNotNull { t ->
+                try { t.asString.trim().lowercase().takeIf { it in CategoryEngine.ALLOWED_CLASSIFIER_TAGS } }
+                catch (ignored: Exception) { null }
+            }?.distinct().orEmpty()
+            AiModelRouter.recordLastWorking(false, cand.provider, cand.apiKey, cand.model)
+            return SingleClassifyResult(categoryId = cid, tags = tags, sure = sure)
+        }
+        return null
+    }
+
+    fun parseMultiExpenseText(
+        rawText: String,
+        todayIso: String = todayIso()
+    ): List<AiParsedEntry>? {
+        if (rawText.isBlank() || !hasAnyApiKey()) return null
+        val yesterdayIso = try { LocalDate.parse(todayIso).minusDays(1).toString() } catch (ignored: Exception) { todayIso }
+        val sys = """
+            Parse messy English/Nepanglish expense dumps from Kathmandu, Nepal into clean JSON entries.
+            Rules:
+            - Default date = $todayIso ("aaja"/"today" -> $todayIso, "hijo"/"yesterday" -> $yesterdayIso).
+            - Account mapping: "cash"/"pocket"/"atm" -> "ATM Cash"; "card"/"cc"/"credit card" -> "Credit Card"; default -> "Bank".
+            - Split cues ("sanga", "split", "maile tireko"): type="split", amount=TOTAL bill, person=friend's name, personShare=friend's owed portion (half of total if unspecified).
+            - Lending/collecting: "lent/gave X" -> "lending", "got back/collected from X" -> "collect", "salary/refund" -> "income".
+            - Extract EVERY item mentioned. Clean concise note labels.
+        """.trimIndent()
+        val plan = AiModelRouter.buildPriorityPlan(
+            geminiPool = getEffectiveGeminiKeys(),
+            openRouterPool = getEffectiveOpenRouterKeys(),
+            chain = FAST_ENTRY_CHAIN,
+            xaiPool = getEffectiveXaiKeys(),
+            hasMedia = false
+        )
+        val deadline = System.currentTimeMillis() + 15_000L
+        for (cand in plan) {
+            val left = deadline - System.currentTimeMillis()
+            if (left < 2_500L) break
+            val attemptClient = chatHttp.newBuilder().callTimeout(minOf(left, 12_000L), TimeUnit.MILLISECONDS).build()
+            val isGem = cand.provider == "gemini"
+            val (raw, _) = callSingleCandidate(
+                cand = cand,
+                systemText = sys,
+                userText = "Input: \"${rawText.trim()}\"",
+                imageB64 = null,
+                expectJson = true,
+                maxTokens = 1400,
+                useFastTimeout = true,
+                responseSchema = if (isGem) AiTakeoverEngine.buildMultiExpenseSchema() else null,
+                clientOverride = attemptClient
+            )
+            if (raw.isNullOrBlank()) continue
+            val parsed = AiTakeoverEngine.parseMultiExpenseJson(raw, todayIso)
+            if (parsed.isNotEmpty()) {
+                AiModelRouter.recordLastWorking(false, cand.provider, cand.apiKey, cand.model)
+                return parsed
+            }
+        }
+        return null
+    }
+
+    fun decodeMerchantCode(rawCode: String, snippet: String = ""): DecodedMerchantResult? {
+        if (rawCode.isBlank() || !hasAnyApiKey()) return null
+        val maskedSnippet = SmsBankParser.maskSensitiveDigits(snippet.take(160))
+        val sys = "Decode cryptic Nepali bank/eSewa/Khalti/Fonepay merchant strings into a clean short display name (<=32 chars) and best categoryId."
+        val user = "Raw merchant: \"${rawCode.trim()}\"\nSMS snippet: \"$maskedSnippet\""
+        val plan = AiModelRouter.buildPriorityPlan(
+            geminiPool = getEffectiveGeminiKeys(),
+            openRouterPool = getEffectiveOpenRouterKeys(),
+            chain = FAST_ENTRY_CHAIN,
+            xaiPool = getEffectiveXaiKeys(),
+            hasMedia = false
+        )
+        val deadline = System.currentTimeMillis() + 12_000L
+        val validCatIds = CategoryEngine.TAXONOMY.map { it.id }.toSet()
+        for (cand in plan) {
+            val left = deadline - System.currentTimeMillis()
+            if (left < 2_000L) break
+            val attemptClient = chatHttp.newBuilder().callTimeout(minOf(left, 8_000L), TimeUnit.MILLISECONDS).build()
+            val isGem = cand.provider == "gemini"
+            val (raw, _) = callSingleCandidate(
+                cand = cand,
+                systemText = sys,
+                userText = user,
+                imageB64 = null,
+                expectJson = true,
+                maxTokens = 240,
+                useFastTimeout = true,
+                responseSchema = if (isGem) AiTakeoverEngine.buildMerchantDecodeSchema() else null,
+                clientOverride = attemptClient
+            )
+            if (raw.isNullOrBlank()) continue
+            val obj = AiTakeoverEngine.parseJsonObjSafe(raw) ?: continue
+            val name = obj.get("displayName")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty().take(36)
+            val rawCid = obj.get("categoryId")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val cid = if (rawCid in validCatIds) rawCid else "unsorted"
+            if (name.length >= 2) {
+                AiModelRouter.recordLastWorking(false, cand.provider, cand.apiKey, cand.model)
+                return DecodedMerchantResult(displayName = name, categoryId = cid)
+            }
+        }
+        return null
+    }
+
+    fun parsePaymentScreenshot(imagePath: String, todayIso: String = todayIso()): ParsedPaymentScreenshot? {
+        if (!hasAnyApiKey() || getEffectiveGeminiKeys().isEmpty()) return null
+        val b64 = try { compressReceiptToBase64(imagePath, maxSide = 1800, quality = 90) } catch (ignored: Exception) { return null }
+        val sys = """
+            You read Nepal payment screenshots (eSewa, Khalti, Fonepay, Sanima/NMB/Laxmi/Nabil mobile banking, Pathao, Foodmandu, Bhatbhateni/supermarket bills) OR credit card statements.
+            Rules:
+            - Extract vendor/recipient name, exact paid Rs. amount (final net total after discounts), account ("Credit Card" if Nabil/bank credit card payment/purchase, else "Bank"), AD date YYYY-MM-DD (default $todayIso), and best categoryId.
+            - If the image shows multiple distinct purchased items (supermarket/mart bill or order list), include them in lineItems using final post-discount prices (never emit discount rows).
+            - Set isStatement=true ONLY if this image is a multi-row monthly bank or credit card statement table (not a single receipt/payment screenshot).
+        """.trimIndent()
+        val plan = AiModelRouter.buildPriorityPlan(
+            geminiPool = getEffectiveGeminiKeys(),
+            openRouterPool = emptyList(),
+            chain = FAST_VISION_CHAIN,
+            hasMedia = true
+        )
+        val deadline = System.currentTimeMillis() + 25_000L
+        for (cand in plan) {
+            if (cand.provider != "gemini") continue
+            val left = deadline - System.currentTimeMillis()
+            if (left < 3_000L) break
+            val attemptClient = chatHttp.newBuilder().callTimeout(minOf(left, 18_000L), TimeUnit.MILLISECONDS).build()
+            val (raw, _) = callSingleCandidate(
+                cand = cand,
+                systemText = sys,
+                userText = "Extract payment details into strict JSON.",
+                imageB64 = b64,
+                expectJson = true,
+                maxTokens = 1600,
+                useFastTimeout = true,
+                responseSchema = AiTakeoverEngine.buildScreenshotSchema(),
+                clientOverride = attemptClient
+            )
+            if (raw.isNullOrBlank()) continue
+            val parsed = AiTakeoverEngine.parseScreenshotOutcome(raw, todayIso)
+            if (parsed != null) {
+                AiModelRouter.recordLastWorking(true, cand.provider, cand.apiKey, cand.model)
+                return parsed
+            }
+        }
+        return null
+    }
+
+    fun askMyMoney(contextBlock: String, question: String): Result<String> {
+        if (question.isBlank()) return Result.failure(IllegalArgumentException("Type a question first."))
+        if (!hasAnyApiKey()) return Result.failure(IllegalStateException(NO_KEYS_MSG))
+        val sys = """
+            You are Tijori's friendly personal money helper for a single working person in Kathmandu, Nepal.
+            Answer in 2 to 4 crisp, plain-English sentences using ONLY the exact verified numbers in SNAPSHOT.
+            STRICT RULES:
+            - Never invent, estimate, or re-sum figures missing from SNAPSHOT.
+            - Never use accounting or finance jargon (banned words: liquidity, cashflow retention, opportunity cost, float discipline, receivable ageing, discretionary burn, category concentration).
+            - Speak directly like a sharp friend ("You have...", "Food is...").
+            - If SNAPSHOT marks balances as [hidden], respect that and answer qualitatively without guessing numbers.
+        """.trimIndent()
+        val user = "SNAPSHOT:\n$contextBlock\n\nQUESTION: ${question.trim()}"
+        val plan = AiModelRouter.buildHeavyPlan(getEffectiveGeminiKeys(), getEffectiveOpenRouterKey())
+        val deadline = System.currentTimeMillis() + 25_000L
+        var lastErr = "AI busy — try again in a moment"
+        for (cand in plan) {
+            val left = deadline - System.currentTimeMillis()
+            if (left < 3_000L) break
+            val attemptClient = chatHttp.newBuilder().callTimeout(minOf(left, 15_000L), TimeUnit.MILLISECONDS).build()
+            val isGem = cand.provider == "gemini"
+            val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "LOW" else null
+            val (raw, diag) = callSingleCandidate(
+                cand = cand,
+                systemText = sys,
+                userText = user,
+                imageB64 = null,
+                expectJson = false,
+                maxTokens = 450,
+                thinkingLevel = thinkLvl,
+                useFastTimeout = true,
+                clientOverride = attemptClient
+            )
+            val cleaned = raw?.replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")?.trim().orEmpty()
+            if (cleaned.isNotBlank()) {
+                AiModelRouter.recordLastWorking(false, cand.provider, cand.apiKey, cand.model)
+                return Result.success(cleaned)
+            }
+            lastErr = diag
+        }
+        return Result.failure(IllegalStateException(lastErr))
     }
 
 }

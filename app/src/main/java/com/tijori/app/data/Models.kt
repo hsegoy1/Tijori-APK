@@ -16,6 +16,34 @@ data class EntryLineItem(
     val categoryId: String? = null
 )
 
+object AiState {
+    const val NONE = "NONE"
+    const val PENDING = "PENDING"
+    const val AI_FINAL = "AI_FINAL"
+    const val USER_LOCKED = "USER_LOCKED"
+
+    fun rank(state: String?): Int = when (state?.trim()?.uppercase()) {
+        USER_LOCKED -> 3
+        AI_FINAL -> 2
+        PENDING -> 1
+        else -> 0
+    }
+
+    fun normalize(raw: String?): String = when (raw?.trim()?.uppercase()) {
+        USER_LOCKED -> USER_LOCKED
+        AI_FINAL -> AI_FINAL
+        PENDING -> PENDING
+        else -> NONE
+    }
+}
+
+fun computeAiFingerprint(note: String, amount: Double, account: String): String {
+    val normNote = note.trim().lowercase().replace(Regex("\\s+"), " ")
+    val roundedAmt = kotlin.math.round(amount).toLong()
+    val normAcc = account.trim().lowercase().replace(Regex("\\s+"), " ")
+    return "$normNote|$roundedAmt|$normAcc"
+}
+
 data class Entry(
     val id: String,
     val date: String,
@@ -38,8 +66,37 @@ data class Entry(
     val legacyCategory: String? = null,
     val taxonomyVer: Int = 2,
     val isMixed: Boolean = false,
-    val lineItems: List<EntryLineItem>? = null
-)
+    val lineItems: List<EntryLineItem>? = null,
+    val aiState: String = AiState.NONE, // NONE, PENDING, AI_FINAL, USER_LOCKED
+    val aiFingerprint: String = ""
+) {
+    fun currentAiFingerprint(): String {
+        val effAmt = if (type == "split") (totalAmount ?: amount) else amount
+        return computeAiFingerprint(note, effAmt, account)
+    }
+
+    fun isAiFinalizedForCurrentContent(): Boolean {
+        val state = AiState.normalize(aiState)
+        return (state == AiState.AI_FINAL || state == AiState.USER_LOCKED) &&
+            aiFingerprint.isNotBlank() &&
+            aiFingerprint == currentAiFingerprint()
+    }
+}
+
+fun resolveUpgradeAiState(entry: Entry): Pair<String, String> {
+    if (entry.type != "expense" && entry.type != "split") {
+        return AiState.NONE to ""
+    }
+    val fp = entry.currentAiFingerprint()
+    val src = entry.catSource?.trim()?.uppercase().orEmpty()
+    val isUnsorted = entry.category.equals("Unsorted", ignoreCase = true) || entry.categoryId == "unsorted"
+    return when {
+        src == "USER" || src == "USER_RULE" -> AiState.USER_LOCKED to fp
+        entry.catSure && !isUnsorted -> AiState.AI_FINAL to fp
+        else -> AiState.PENDING to ""
+    }
+}
+
 
 data class PhraseRule(
     val phraseKey: String,
@@ -257,14 +314,17 @@ data class PeriodCorrectnessPacket(
 
 
 data class AiParsedEntry(
-    val type: String = "expense", // expense, income, collect, lending
+    val type: String = "expense", // expense, income, collect, lending, split, cc_payment
     val amount: Double = 0.0,
     val account: String = "Bank",
     val category: String = "Miscellaneous",
     val subcategory: String = "Uncategorized",
     val date: String = todayIso(),
     val note: String = "",
-    val person: String = ""
+    val person: String = "",
+    val personShare: Double? = null,
+    val categoryId: String? = null,
+    val tags: List<String> = emptyList()
 )
 
 data class AiChatActionResult(

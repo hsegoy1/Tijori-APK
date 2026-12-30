@@ -52,7 +52,9 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
                 legacy_category TEXT,
                 taxonomy_ver INTEGER NOT NULL DEFAULT 2,
                 is_mixed INTEGER NOT NULL DEFAULT 0,
-                line_items_json TEXT
+                line_items_json TEXT,
+                ai_state TEXT NOT NULL DEFAULT 'NONE',
+                ai_fingerprint TEXT NOT NULL DEFAULT ''
             )
         """.trimIndent())
 
@@ -133,16 +135,70 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
             """.trimIndent())
         }
         if (oldVersion < 4) {
-            val cols = mutableSetOf<String>()
-            db.rawQuery("PRAGMA table_info(entries)", null).use { c ->
-                val nameIdx = c.getColumnIndex("name")
-                while (c.moveToNext()) {
-                    if (nameIdx >= 0) cols.add(c.getString(nameIdx))
-                }
-            }
+            val cols = getTableColumns(db, "entries")
             if ("line_items_json" !in cols) {
                 db.execSQL("ALTER TABLE entries ADD COLUMN line_items_json TEXT")
             }
+        }
+        if (oldVersion < 5) {
+            migrateV4ToV5(db)
+        }
+    }
+
+    private fun getTableColumns(db: SQLiteDatabase, table: String): Set<String> {
+        val cols = mutableSetOf<String>()
+        db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0) cols.add(c.getString(nameIdx))
+            }
+        }
+        return cols
+    }
+
+    private fun migrateV4ToV5(db: SQLiteDatabase) {
+        val cols = getTableColumns(db, "entries")
+        if ("ai_state" !in cols) {
+            db.execSQL("ALTER TABLE entries ADD COLUMN ai_state TEXT NOT NULL DEFAULT 'NONE'")
+        }
+        if ("ai_fingerprint" !in cols) {
+            db.execSQL("ALTER TABLE entries ADD COLUMN ai_fingerprint TEXT NOT NULL DEFAULT ''")
+        }
+
+        // Safe one-time backfill without wiping or altering amount/date/note/category
+        val updates = mutableListOf<Triple<String, String, String>>()
+        db.rawQuery(
+            "SELECT id, type, amount, total_amount, category, account, note, category_id, cat_source, cat_sure, ai_state FROM entries",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val curState = if (c.isNull(10)) AiState.NONE else c.getString(10)
+                if (curState.isNotBlank() && curState != AiState.NONE) continue
+                val temp = Entry(
+                    id = c.getString(0),
+                    date = "",
+                    type = c.getString(1) ?: "expense",
+                    amount = c.getDouble(2),
+                    totalAmount = if (c.isNull(3)) null else c.getDouble(3),
+                    category = c.getString(4) ?: "Unsorted",
+                    account = c.getString(5) ?: "Bank",
+                    note = c.getString(6) ?: "",
+                    categoryId = if (c.isNull(7)) null else c.getString(7),
+                    catSource = if (c.isNull(8)) null else c.getString(8),
+                    catSure = if (c.isNull(9)) true else c.getInt(9) != 0
+                )
+                val (nextState, nextFp) = resolveUpgradeAiState(temp)
+                if (nextState != AiState.NONE) {
+                    updates.add(Triple(temp.id, nextState, nextFp))
+                }
+            }
+        }
+        for ((id, state, fp) in updates) {
+            val cv = ContentValues().apply {
+                put("ai_state", state)
+                put("ai_fingerprint", fp)
+            }
+            db.update("entries", cv, "id = ?", arrayOf(id))
         }
     }
 
@@ -265,7 +321,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
     fun getAllEntries(): List<Entry> {
         val out = mutableListOf<Entry>()
         readableDatabase.rawQuery(
-            "SELECT id,date,type,amount,total_amount,category,subcategory,account,person,person_share,split_group_id,note,rent_alloc_json,sync_status,category_id,cat_source,cat_sure,tags,legacy_category,taxonomy_ver,is_mixed,line_items_json FROM entries ORDER BY date DESC, CAST(id AS INTEGER) DESC",
+            "SELECT id,date,type,amount,total_amount,category,subcategory,account,person,person_share,split_group_id,note,rent_alloc_json,sync_status,category_id,cat_source,cat_sure,tags,legacy_category,taxonomy_ver,is_mixed,line_items_json,ai_state,ai_fingerprint FROM entries ORDER BY date DESC, CAST(id AS INTEGER) DESC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -300,7 +356,9 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
                         legacyCategory = if (c.isNull(18)) null else c.getString(18),
                         taxonomyVer = if (c.isNull(19)) 1 else c.getInt(19),
                         isMixed = if (c.isNull(20)) false else c.getInt(20) != 0,
-                        lineItems = li
+                        lineItems = li,
+                        aiState = if (c.isNull(22)) AiState.NONE else AiState.normalize(c.getString(22)),
+                        aiFingerprint = if (c.isNull(23)) "" else c.getString(23)
                     )
                 )
             }
@@ -334,6 +392,8 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
             put("taxonomy_ver", e.taxonomyVer)
             put("is_mixed", if (e.isMixed) 1 else 0)
             if (!e.lineItems.isNullOrEmpty()) put("line_items_json", gson.toJson(e.lineItems)) else putNull("line_items_json")
+            put("ai_state", AiState.normalize(e.aiState))
+            put("ai_fingerprint", e.aiFingerprint)
         }
         db.insertWithOnConflict("entries", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         updateFtsIndex(db, e.id, e.note)
@@ -368,7 +428,12 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
             for (r in remote) {
                 if (r.id !in pendingIds) {
                     val loc = localById[r.id]
-                    val merged = if (loc != null && CatSource.fromString(loc.catSource).rank > CatSource.fromString(r.catSource).rank) {
+                    val keepLocalLock = loc != null && (
+                        (loc.aiState == AiState.USER_LOCKED && r.aiState != AiState.USER_LOCKED) ||
+                            CatSource.fromString(loc.catSource).rank > CatSource.fromString(r.catSource).rank ||
+                            (loc.isAiFinalizedForCurrentContent() && !r.isAiFinalizedForCurrentContent() && loc.currentAiFingerprint() == r.currentAiFingerprint())
+                        )
+                    val merged = if (keepLocalLock && loc != null) {
                         r.copy(
                             category = loc.category,
                             subcategory = loc.subcategory,
@@ -379,16 +444,24 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
                             legacyCategory = loc.legacyCategory ?: r.legacyCategory,
                             taxonomyVer = loc.taxonomyVer,
                             isMixed = loc.isMixed,
+                            aiState = loc.aiState,
+                            aiFingerprint = loc.aiFingerprint,
                             syncStatus = "SYNCED"
                         )
                     } else {
                         val cid = r.categoryId ?: CategoryEngine.mapLegacyToCategoryId(r.category, r.subcategory)
-                        r.copy(
+                        val normalizedRemote = r.copy(
                             categoryId = cid,
                             catSource = r.catSource ?: CatSource.LEGACY.name,
                             legacyCategory = r.legacyCategory ?: "${r.category} / ${r.subcategory}",
                             syncStatus = "SYNCED"
                         )
+                        if (normalizedRemote.aiState == AiState.NONE || normalizedRemote.aiState.isBlank()) {
+                            val (st, fp) = resolveUpgradeAiState(normalizedRemote)
+                            normalizedRemote.copy(aiState = st, aiFingerprint = fp)
+                        } else {
+                            normalizedRemote
+                        }
                     }
                     upsertEntry(merged)
                 }
@@ -629,7 +702,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "tijori_local.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
 
         /**
          * Safely backs up tijori_local.db to filesDir/db_backups/ BEFORE any schema upgrade runs.

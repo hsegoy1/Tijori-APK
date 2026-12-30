@@ -241,14 +241,22 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleDeepLink(intent: Intent?) {
-        // Handle "Share -> Tijori" for Bank PDFs, Wallet Excels, or Nabil CC Images
+        // Handle "Share -> Tijori": route PDFs/XLSX/statements to Tally and payment screenshots to 1-tap confirm
         when (intent?.action) {
             Intent.ACTION_SEND -> {
                 @Suppress("DEPRECATION")
                 val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
                 if (uri != null) {
-                    vm.openTallyScreen()
-                    vm.importStatementFiles(listOf(uri), fromShareIntent = true)
+                    val mime = intent.type.orEmpty()
+                    if (vm.repo.isStatementUri(uri, mime)) {
+                        vm.openTallyScreen()
+                        vm.importStatementFiles(listOf(uri), fromShareIntent = true)
+                    } else if (mime.startsWith("image/") || uri.toString().lowercase().let { it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".png") || it.endsWith(".webp") }) {
+                        vm.onSharedImagesReceived(listOf(uri))
+                    } else {
+                        vm.openTallyScreen()
+                        vm.importStatementFiles(listOf(uri), fromShareIntent = true)
+                    }
                     return
                 }
             }
@@ -256,8 +264,15 @@ class MainActivity : FragmentActivity() {
                 @Suppress("DEPRECATION")
                 val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
                 if (!uris.isNullOrEmpty()) {
-                    vm.openTallyScreen()
-                    vm.importStatementFiles(uris, fromShareIntent = true)
+                    val mime = intent.type.orEmpty()
+                    val (stmts, imgs) = uris.partition { vm.repo.isStatementUri(it, mime) }
+                    if (stmts.isNotEmpty()) {
+                        vm.openTallyScreen()
+                        vm.importStatementFiles(stmts, fromShareIntent = true)
+                    }
+                    if (imgs.isNotEmpty()) {
+                        vm.onSharedImagesReceived(imgs)
+                    }
                     return
                 }
             }
@@ -343,6 +358,7 @@ private fun TijoriRootScaffold(
     val showAiChat by vm.showAiChatSheet.collectAsState()
     val showSettings by vm.showSettingsSheet.collectAsState()
     val reviewingReceipt by vm.reviewingReceipt.collectAsState()
+    val sharedScreenshots by vm.sharedScreenshots.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
     val lastDeleted by vm.lastDeletedEntry.collectAsState()
 
@@ -513,4 +529,7 @@ private fun TijoriRootScaffold(
     if (showReconcile) ReconcileSheet(vm = vm)
     if (showAiChat) AiChatSheet(vm = vm)
     if (showSettings) SecurityAndAiSettingsSheet(vm = vm)
+    if (sharedScreenshots.isNotEmpty()) {
+        SharedScreenshotConfirmSheet(vm = vm, items = sharedScreenshots)
+    }
 }

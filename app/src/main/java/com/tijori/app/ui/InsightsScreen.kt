@@ -17,14 +17,19 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,10 +61,14 @@ fun InsightsScreen(vm: TijoriViewModel) {
     val monthlySavingsGoal by vm.monthlySavingsGoal.collectAsState()
     val isRegen by vm.isRegeneratingInsight.collectAsState()
     val hidden by vm.privacyHidden.collectAsState()
+    val askAnswer by vm.askMyMoneyAnswer.collectAsState()
+    val askError by vm.askMyMoneyError.collectAsState()
+    val askLoading by vm.askMyMoneyLoading.collectAsState()
     val context = LocalContext.current
     val view = LocalView.current
 
     var period by remember { mutableStateOf("daily") }
+    var askQuery by remember { mutableStateOf("") }
     var inspectingFinding by remember { mutableStateOf<CaFinding?>(null) }
     var showArchiveSheet by remember { mutableStateOf(false) }
     var showNeedsAttention by remember { mutableStateOf(false) }
@@ -236,6 +245,116 @@ fun InsightsScreen(vm: TijoriViewModel) {
                         maxLines = 1
                     )
                     Text("Review edits", fontSize = 11.5.sp, color = TijoriColors.TextDim, maxLines = 1)
+                }
+            }
+        }
+
+        // Ask My Money plain-English Q&A bar
+        Surface(shape = RoundedCornerShape(TijoriDimens.CardRadius), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = askQuery,
+                        onValueChange = { askQuery = it },
+                        placeholder = { Text("Ask my money…", color = TijoriColors.TextDim, fontSize = 13.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(999.dp),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = {
+                            if (askQuery.isNotBlank() && !askLoading) vm.askMyMoney(askQuery)
+                        }),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = TijoriColors.Bg,
+                            unfocusedContainerColor = TijoriColors.Bg,
+                            focusedBorderColor = TijoriColors.Free,
+                            unfocusedBorderColor = TijoriColors.Hairline,
+                            focusedTextColor = TijoriColors.Ink,
+                            unfocusedTextColor = TijoriColors.Ink
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (askLoading) {
+                        TextButton(onClick = { TijoriHaptics.tick(view); vm.cancelAskMyMoney() }) {
+                            Text("Cancel", fontSize = 12.sp, color = TijoriColors.Due, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        IconButton(
+                            onClick = {
+                                if (askQuery.isNotBlank()) {
+                                    TijoriHaptics.tick(view)
+                                    vm.askMyMoney(askQuery)
+                                }
+                            },
+                            enabled = askQuery.isNotBlank(),
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Ask", tint = if (askQuery.isNotBlank()) TijoriColors.Free else TijoriColors.TextDim, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "Food spend this month?",
+                        "Who owes me money?",
+                        "Can I spend Rs. 10,000?"
+                    ).forEach { chip ->
+                        Surface(
+                            onClick = {
+                                TijoriHaptics.tick(view)
+                                askQuery = chip
+                                vm.askMyMoney(chip)
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = TijoriColors.SurfaceV2
+                        ) {
+                            Text(
+                                text = chip,
+                                fontSize = 11.5.sp,
+                                color = TijoriColors.TextDim,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+                if (askLoading) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = TijoriColors.Free)
+                        Text("Checking your numbers…", fontSize = 12.sp, color = TijoriColors.TextDim)
+                    }
+                } else if (!askAnswer.isNullOrBlank()) {
+                    Surface(shape = RoundedCornerShape(12.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = askAnswer.orEmpty(),
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                color = TijoriColors.Ink,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { askQuery = ""; vm.clearAskMyMoney() },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear answer", tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                } else if (!askError.isNullOrBlank()) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Text(askError.orEmpty(), fontSize = 12.sp, color = TijoriColors.Due, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { vm.clearAskMyMoney() }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                            Text("Clear", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                        }
+                    }
                 }
             }
         }
@@ -487,6 +606,19 @@ fun InsightsScreen(vm: TijoriViewModel) {
                                 Text(item.detail, fontSize = 12.sp, color = TijoriColors.TextDim)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     when {
+                                        item.kind == "DUPLICATE" && item.entryId != null -> {
+                                            Button(
+                                                onClick = { TijoriHaptics.reject(view); vm.deleteDuplicateHygieneItem(item.id, item.entryId) },
+                                                shape = RoundedCornerShape(TijoriDimens.FullPill),
+                                                colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.DueSolid, contentColor = TijoriColors.TextBright),
+                                                modifier = Modifier.height(36.dp)
+                                            ) { Text("Delete duplicate", fontSize = 12.sp) }
+                                            OutlinedButton(
+                                                onClick = { TijoriHaptics.tick(view); showNeedsAttention = false; vm.openEntryForEditById(item.entryId) },
+                                                shape = RoundedCornerShape(TijoriDimens.FullPill),
+                                                modifier = Modifier.height(36.dp)
+                                            ) { Text("Inspect", fontSize = 12.sp, color = TijoriColors.Ink) }
+                                        }
                                         item.kind == "ATM_SMS" && item.alertId != null -> {
                                             Button(
                                                 onClick = { TijoriHaptics.confirm(view); vm.logSmsAlert(item.alertId); vm.dismissHygieneItem(item.id) },

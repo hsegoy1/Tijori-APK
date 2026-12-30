@@ -146,7 +146,9 @@ object FirestoreRestClient {
                                 legacyCategory = readStr(f, "legacyCategory", "").takeIf { it.isNotBlank() },
                                 taxonomyVer = readInt(f, "taxonomyVer", 1),
                                 isMixed = readBool(f, "isMixed", false),
-                                lineItems = lineItemsList
+                                lineItems = lineItemsList,
+                                aiState = AiState.normalize(readStr(f, "aiState", AiState.NONE)),
+                                aiFingerprint = readStr(f, "aiFingerprint", "")
                             )
                         )
                     }
@@ -187,6 +189,8 @@ object FirestoreRestClient {
             if (!e.legacyCategory.isNullOrBlank()) add("legacyCategory", fsStr(e.legacyCategory))
             add("taxonomyVer", fsInt(e.taxonomyVer))
             add("isMixed", fsBool(e.isMixed))
+            add("aiState", fsStr(AiState.normalize(e.aiState)))
+            if (e.aiFingerprint.isNotBlank()) add("aiFingerprint", fsStr(e.aiFingerprint))
             add("createdAt", JsonObject().apply { addProperty("timestampValue", Instant.now().toString()) })
             if (!e.rentAllocation.isNullOrEmpty()) {
                 val vals = JsonArray()

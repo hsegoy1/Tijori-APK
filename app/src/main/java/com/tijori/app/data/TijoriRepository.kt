@@ -14,10 +14,13 @@ import com.google.gson.Gson
 import com.tijori.app.widget.WidgetUpdater
 import com.tijori.app.worker.ReceiptScanWorker
 import com.tijori.app.worker.SyncWorker
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.DayOfWeek
@@ -33,6 +36,9 @@ class TijoriRepository(private val appContext: Context) {
     val db = LocalDb(appContext)
     val security = SecurityManager(db)
     private val gson = Gson()
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlightClassifyIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val inFlightMerchantKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private val _entries = MutableStateFlow<List<Entry>>(emptyList())
     val entries: StateFlow<List<Entry>> = _entries.asStateFlow()
@@ -317,7 +323,9 @@ class TijoriRepository(private val appContext: Context) {
                 categoryId = "home_bills.household",
                 catSource = CatSource.WORDLIST.name,
                 catSure = true,
-                taxonomyVer = CategoryEngine.TAXONOMY_VERSION
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                aiState = AiState.NONE,
+                aiFingerprint = ""
             )
         }
         if (entry.type != "expense" && entry.type != "split") return entry
@@ -327,6 +335,12 @@ class TijoriRepository(private val appContext: Context) {
         val effectiveAccount = if (isCashSpend) AtmCashEngine.ACCOUNT_ATM_CASH else entry.account
         val noteForCat = if (isCashSpend) AtmCashEngine.stripCashWordForClassification(entry.note) else entry.note
         val entryWithAcc = entry.copy(account = effectiveAccount)
+
+        // Preserve caller-verified AI_FINAL / USER_LOCKED entries (e.g. multi-expense dump, screenshot confirm, bank fees)
+        if (entryWithAcc.isAiFinalizedForCurrentContent()) {
+            return entryWithAcc
+        }
+
         val curSrc = CatSource.fromString(entryWithAcc.catSource)
         if (curSrc == CatSource.USER) {
             val cid = entryWithAcc.categoryId ?: CategoryEngine.findIdByDisplay(entryWithAcc.category, entryWithAcc.subcategory)
@@ -344,7 +358,7 @@ class TijoriRepository(private val appContext: Context) {
                 db.upsertPhraseRule(rule)
                 db.enqueueSyncOp("UPSERT_PHRASE_RULE", rule.phraseKey, gson.toJson(rule))
             }
-            return entryWithAcc.copy(
+            val finalized = entryWithAcc.copy(
                 category = def.group,
                 subcategory = def.sub,
                 categoryId = def.id,
@@ -352,6 +366,11 @@ class TijoriRepository(private val appContext: Context) {
                 catSure = def.id != "unsorted",
                 taxonomyVer = CategoryEngine.TAXONOMY_VERSION
             )
+            return if (def.id != "unsorted") {
+                finalized.copy(aiState = AiState.USER_LOCKED, aiFingerprint = finalized.currentAiFingerprint())
+            } else {
+                finalized.copy(aiState = AiState.PENDING, aiFingerprint = "")
+            }
         }
         val norm = CategoryEngine.normalizePhrase(noteForCat)
         val rules = db.getAllPhraseRules()
@@ -360,7 +379,8 @@ class TijoriRepository(private val appContext: Context) {
         val candidates = if (ftsIds.isNotEmpty()) allEntries.filter { it.id in ftsIds } else allEntries
         val result = CategoryEngine.classifyOffline(noteForCat, rules, candidates)
         result.matchedRuleKey?.let { db.incrementPhraseRuleHit(it) }
-        return entryWithAcc.copy(
+
+        val mapped = entryWithAcc.copy(
             category = result.group,
             subcategory = result.sub,
             categoryId = result.categoryId,
@@ -371,6 +391,76 @@ class TijoriRepository(private val appContext: Context) {
             taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
             isMixed = result.isMixed
         )
+        // Only a USER_RULE match immediately settles offline as AI_FINAL (0 API calls);
+        // otherwise save as PENDING and trigger instant background gemini-3.5-flash-lite call!
+        return if (result.source == CatSource.USER_RULE && result.categoryId != "unsorted") {
+            mapped.copy(aiState = AiState.AI_FINAL, aiFingerprint = mapped.currentAiFingerprint())
+        } else {
+            mapped.copy(aiState = AiState.PENDING, aiFingerprint = "")
+        }
+    }
+
+    private fun triggerInstantClassifyAsync(entry: Entry) {
+        if (entry.type != "expense" && entry.type != "split") return
+        if (entry.note.isBlank()) return
+        if (entry.aiState == AiState.USER_LOCKED || entry.isAiFinalizedForCurrentContent()) return
+        if (!AiClient.hasAnyApiKey()) return
+        if (!inFlightClassifyIds.add(entry.id)) return
+        bgScope.launch {
+            try {
+                val res = AiClient.classifySingleEntry(
+                    entryId = entry.id,
+                    note = entry.note,
+                    amount = if (entry.type == "split") (entry.totalAmount ?: entry.amount) else entry.amount,
+                    account = entry.account,
+                    date = entry.date
+                ) ?: return@launch
+                // Re-read latest entry to guarantee we NEVER overwrite a user lock or newer edit!
+                val latest = db.getAllEntries().find { it.id == entry.id } ?: return@launch
+                if (latest.aiState == AiState.USER_LOCKED || latest.isAiFinalizedForCurrentContent()) return@launch
+                if (latest.currentAiFingerprint() != entry.currentAiFingerprint()) return@launch
+                if (CatSource.fromString(latest.catSource) == CatSource.USER) return@launch
+
+                val def = CategoryEngine.defById(res.categoryId)
+                val confident = res.sure && def.id != "unsorted"
+                val mergedTags = (latest.tags + res.tags).filter { it in CategoryEngine.ALLOWED_CLASSIFIER_TAGS }.distinct()
+                val updated = latest.copy(
+                    category = def.group,
+                    subcategory = def.sub,
+                    categoryId = def.id,
+                    catSource = CatSource.LLM.name,
+                    catSure = confident,
+                    tags = mergedTags,
+                    taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                    aiState = if (confident) AiState.AI_FINAL else AiState.PENDING,
+                    aiFingerprint = if (confident) latest.currentAiFingerprint() else "",
+                    syncStatus = "PENDING"
+                )
+                db.upsertEntry(updated)
+                db.enqueueSyncOp("UPSERT_ENTRY", updated.id, gson.toJson(updated))
+                if (confident) {
+                    markEntryAiFinalized(updated.id, updated.note)
+                    val normKey = CategoryEngine.normalizePhrase(updated.note).key
+                    if (normKey.isNotBlank()) {
+                        val rule = PhraseRule(
+                            phraseKey = normKey,
+                            categoryId = def.id,
+                            tags = mergedTags,
+                            source = CatSource.LLM.name,
+                            hits = 1,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        db.upsertPhraseRule(rule)
+                        db.enqueueSyncOp("UPSERT_PHRASE_RULE", rule.phraseKey, gson.toJson(rule))
+                    }
+                }
+                reloadEntriesAndAlertsOnly(updateWidgets = false)
+                scheduleBackgroundSync()
+            } catch (ignored: Exception) {
+            } finally {
+                inFlightClassifyIds.remove(entry.id)
+            }
+        }
     }
 
     fun addEntryOfflineFirst(entry: Entry) {
@@ -378,8 +468,10 @@ class TijoriRepository(private val appContext: Context) {
         val pending = prepared.copy(syncStatus = "PENDING")
         db.upsertEntry(pending)
         db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
-        if (CatSource.fromString(pending.catSource) == CatSource.USER && !CategoryBatchClassifier.isUnsortedEntry(pending)) {
+        if (pending.isAiFinalizedForCurrentContent()) {
             markEntryAiFinalized(pending.id, pending.note)
+        } else if (pending.aiState == AiState.PENDING) {
+            triggerInstantClassifyAsync(pending)
         }
         autoMatchSmsAlertsWithEntry(pending)
         reloadEntriesAndAlertsOnly()
@@ -393,8 +485,10 @@ class TijoriRepository(private val appContext: Context) {
             val pending = prepared.copy(syncStatus = "PENDING")
             db.upsertEntry(pending)
             db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
-            if (CatSource.fromString(pending.catSource) == CatSource.USER && !CategoryBatchClassifier.isUnsortedEntry(pending)) {
+            if (pending.isAiFinalizedForCurrentContent()) {
                 markEntryAiFinalized(pending.id, pending.note)
+            } else if (pending.aiState == AiState.PENDING) {
+                triggerInstantClassifyAsync(pending)
             }
             preparedList.add(pending)
         }
@@ -408,20 +502,63 @@ class TijoriRepository(private val appContext: Context) {
     fun updateEntryOfflineFirst(entry: Entry) {
         val prev = _entries.value.find { it.id == entry.id }
         val isExp = entry.type == "expense" || entry.type == "split"
-        val noteChanged = prev != null && prev.note.trim() != entry.note.trim()
+        val prevLocked = prev != null && (AiState.normalize(prev.aiState) == AiState.USER_LOCKED || CatSource.fromString(prev.catSource) == CatSource.USER)
+        val manualPickNow = CatSource.fromString(entry.catSource) == CatSource.USER && !CategoryBatchClassifier.isUnsortedEntry(entry)
+        val contentChanged = prev != null && prev.currentAiFingerprint() != entry.currentAiFingerprint()
         val isUnsorted = CategoryBatchClassifier.isUnsortedEntry(entry)
+
         val prepared = when {
-            isExp && noteChanged && (isUnsorted || CatSource.fromString(entry.catSource) != CatSource.USER) ->
-                classifyEntryOffline(entry.copy(catSource = null, catSure = false))
-            isExp && isUnsorted ->
-                classifyEntryOffline(entry.copy(catSource = null, catSure = false))
+            !isExp -> entry
+            manualPickNow -> {
+                val cid = entry.categoryId ?: CategoryEngine.findIdByDisplay(entry.category, entry.subcategory)
+                val def = CategoryEngine.defById(cid)
+                val norm = CategoryEngine.normalizePhrase(entry.note)
+                if (norm.key.isNotBlank() && def.id != "unsorted") {
+                    val rule = PhraseRule(
+                        phraseKey = norm.key,
+                        categoryId = def.id,
+                        tags = entry.tags,
+                        source = CatSource.USER_RULE.name,
+                        hits = (db.getAllPhraseRules()[norm.key]?.hits ?: 0) + 1,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    db.upsertPhraseRule(rule)
+                    db.enqueueSyncOp("UPSERT_PHRASE_RULE", rule.phraseKey, gson.toJson(rule))
+                }
+                entry.copy(
+                    category = def.group,
+                    subcategory = def.sub,
+                    categoryId = def.id,
+                    catSource = CatSource.USER.name,
+                    catSure = true,
+                    taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                    aiState = AiState.USER_LOCKED,
+                    aiFingerprint = entry.currentAiFingerprint()
+                )
+            }
+            prevLocked -> {
+                // Never auto-unlock USER_LOCKED entries even if note or amount changes!
+                entry.copy(
+                    aiState = AiState.USER_LOCKED,
+                    aiFingerprint = prev!!.aiFingerprint.ifBlank { entry.currentAiFingerprint() }
+                )
+            }
+            prev != null && AiState.normalize(prev.aiState) == AiState.AI_FINAL && contentChanged -> {
+                // Editing note or amount on an AI_FINAL entry unlocks it for one fresh re-evaluation
+                classifyEntryOffline(entry.copy(catSource = null, catSure = false, aiState = AiState.PENDING, aiFingerprint = ""))
+            }
+            isUnsorted -> {
+                classifyEntryOffline(entry.copy(catSource = null, catSure = false, aiState = AiState.PENDING, aiFingerprint = ""))
+            }
             else -> entry
         }
         val pending = prepared.copy(syncStatus = "PENDING")
         db.upsertEntry(pending)
         db.enqueueSyncOp("UPSERT_ENTRY", pending.id, gson.toJson(pending))
-        if (isExp && CatSource.fromString(pending.catSource) == CatSource.USER && !CategoryBatchClassifier.isUnsortedEntry(pending)) {
+        if (isExp && pending.isAiFinalizedForCurrentContent()) {
             markEntryAiFinalized(pending.id, pending.note)
+        } else if (isExp && pending.aiState == AiState.PENDING) {
+            triggerInstantClassifyAsync(pending)
         }
         reloadEntriesAndAlertsOnly()
         scheduleBackgroundSync()
@@ -893,6 +1030,20 @@ class TijoriRepository(private val appContext: Context) {
 
     suspend fun runAiCommand(text: String): Result<AiChatActionResult> = withContext(Dispatchers.IO) {
         try {
+            if (AiTakeoverEngine.shouldUseMultiExpenseAi(text) && !text.trim().endsWith("?")) {
+                val multi = AiClient.parseMultiExpenseText(text, todayIso())
+                if (!multi.isNullOrEmpty()) {
+                    return@withContext Result.success(
+                        AiChatActionResult(
+                            type = if (multi.size == 1) "complete" else "multi",
+                            message = if (multi.size == 1) "Ready to log" else "Found ${multi.size} items to check",
+                            data = multi.singleOrNull(),
+                            entries = if (multi.size > 1) multi else emptyList(),
+                            model = "gemini-3.5-flash-lite"
+                        )
+                    )
+                }
+            }
             Result.success(AiClient.handleAiCommand(text, _entries.value, _rentLedger.value))
         } catch (e: Exception) {
             Result.failure(e)
@@ -958,7 +1109,7 @@ class TijoriRepository(private val appContext: Context) {
     fun correctEntryCategory(entryId: String, newCategoryId: String): List<Entry> {
         val target = _entries.value.find { it.id == entryId } ?: return emptyList()
         val def = CategoryEngine.defById(newCategoryId)
-        val updated = target.copy(
+        val base = target.copy(
             category = def.group,
             subcategory = def.sub,
             categoryId = def.id,
@@ -968,8 +1119,10 @@ class TijoriRepository(private val appContext: Context) {
             taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
             syncStatus = "PENDING"
         )
+        val updated = base.copy(aiState = AiState.USER_LOCKED, aiFingerprint = base.currentAiFingerprint())
         db.upsertEntry(updated)
         db.enqueueSyncOp("UPSERT_ENTRY", updated.id, gson.toJson(updated))
+        markEntryAiFinalized(updated.id, updated.note)
 
         val norm = CategoryEngine.normalizePhrase(target.note)
         if (norm.key.isNotBlank()) {
@@ -992,6 +1145,40 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     /**
+     * Explicit user-requested re-classification (even on USER_LOCKED entries).
+     */
+    suspend fun reclassifyEntryNow(entryId: String): Result<Entry> = withContext(Dispatchers.IO) {
+        val cur = db.getAllEntries().find { it.id == entryId }
+            ?: return@withContext Result.failure(IllegalArgumentException("Entry not found"))
+        if (!AiClient.hasAnyApiKey()) {
+            return@withContext Result.failure(IllegalStateException(AiClient.NO_KEYS_MSG))
+        }
+        val amt = if (cur.type == "split") (cur.totalAmount ?: cur.amount) else cur.amount
+        val res = AiClient.classifySingleEntry(cur.id, cur.note, amt, cur.account, cur.date)
+            ?: return@withContext Result.failure(IllegalStateException("AI could not classify right now"))
+        val def = CategoryEngine.defById(res.categoryId)
+        val confident = res.sure && def.id != "unsorted"
+        val updated = cur.copy(
+            category = def.group,
+            subcategory = def.sub,
+            categoryId = def.id,
+            catSource = CatSource.LLM.name,
+            catSure = confident,
+            tags = (cur.tags + res.tags).filter { it in CategoryEngine.ALLOWED_CLASSIFIER_TAGS }.distinct(),
+            taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+            aiState = if (confident) AiState.AI_FINAL else AiState.PENDING,
+            aiFingerprint = if (confident) cur.currentAiFingerprint() else "",
+            syncStatus = "PENDING"
+        )
+        db.upsertEntry(updated)
+        db.enqueueSyncOp("UPSERT_ENTRY", updated.id, gson.toJson(updated))
+        if (confident) markEntryAiFinalized(updated.id, updated.note)
+        reloadEntriesAndAlertsOnly(updateWidgets = false)
+        scheduleBackgroundSync()
+        Result.success(updated)
+    }
+
+    /**
      * 1-tap confirmation on an unsure (dotted) chip: promotes to USER + saves USER_RULE.
      */
     fun confirmEntryCategory(entryId: String) {
@@ -1009,7 +1196,7 @@ class TijoriRepository(private val appContext: Context) {
         for (e in _entries.value) {
             if (e.id !in idSet) continue
             // Never overwrite an individually USER-locked entry!
-            if (CatSource.fromString(e.catSource) == CatSource.USER) continue
+            if (CatSource.fromString(e.catSource) == CatSource.USER || AiState.normalize(e.aiState) == AiState.USER_LOCKED) continue
             val upd = e.copy(
                 category = def.group,
                 subcategory = def.sub,
@@ -1018,6 +1205,8 @@ class TijoriRepository(private val appContext: Context) {
                 catSure = true,
                 legacyCategory = e.legacyCategory ?: "${e.category} / ${e.subcategory}",
                 taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                aiState = AiState.USER_LOCKED,
+                aiFingerprint = e.currentAiFingerprint(),
                 syncStatus = "PENDING"
             )
             db.upsertEntry(upd)
@@ -1042,9 +1231,9 @@ class TijoriRepository(private val appContext: Context) {
         var count = 0
         for (item in preview) {
             val orig = byId[item.entryId] ?: continue
-            // Hard guard: never touch USER or USER_RULE entries; never alter amount, date, or note!
+            // Hard guard: never touch USER, USER_RULE, or USER_LOCKED entries; never alter amount, date, or note!
             val origSrc = CatSource.fromString(orig.catSource)
-            if (origSrc == CatSource.USER || origSrc == CatSource.USER_RULE) continue
+            if (origSrc == CatSource.USER || origSrc == CatSource.USER_RULE || AiState.normalize(orig.aiState) == AiState.USER_LOCKED) continue
             undoSnapshots.add(orig)
             val upd = orig.copy(
                 category = item.newGroup,
@@ -1056,6 +1245,8 @@ class TijoriRepository(private val appContext: Context) {
                 legacyCategory = orig.legacyCategory ?: "${orig.category} / ${orig.subcategory}",
                 taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
                 isMixed = item.isMixed,
+                aiState = if (item.newSure && item.newCategoryId != "unsorted") AiState.AI_FINAL else AiState.PENDING,
+                aiFingerprint = if (item.newSure && item.newCategoryId != "unsorted") orig.currentAiFingerprint() else "",
                 syncStatus = "PENDING"
             )
             db.upsertEntry(upd)
@@ -1200,6 +1391,8 @@ class TijoriRepository(private val appContext: Context) {
                     catSure = true,
                     tags = (e.tags + cachedRule.tags).filter { it in CategoryEngine.ALLOWED_CLASSIFIER_TAGS }.distinct(),
                     taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                    aiState = AiState.AI_FINAL,
+                    aiFingerprint = e.currentAiFingerprint(),
                     syncStatus = "PENDING"
                 )
                 db.upsertEntry(upd)
@@ -1264,12 +1457,14 @@ class TijoriRepository(private val appContext: Context) {
                     catSure = confident,
                     tags = (e.tags + out.tags).filter { it in CategoryEngine.ALLOWED_CLASSIFIER_TAGS }.distinct(),
                     taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                    aiState = if (confident) AiState.AI_FINAL else AiState.PENDING,
+                    aiFingerprint = if (confident) e.currentAiFingerprint() else "",
                     syncStatus = "PENDING"
                 )
                 db.upsertEntry(upd)
                 db.enqueueSyncOp("UPSERT_ENTRY", upd.id, gson.toJson(upd))
-                // Stamp finalized for this exact note so daily AI never re-analyzes it unless edited
-                finalized[e.id] = normKey
+                // Stamp finalized for this exact content so daily AI never re-analyzes it unless edited
+                if (confident) finalized[e.id] = normKey
                 if (confident) {
                     updatedCount++
                     val pid = "hyg_ai_${e.id}"
@@ -1352,21 +1547,65 @@ class TijoriRepository(private val appContext: Context) {
         db.putKv("parsed_sms_alerts", gson.toJson(sorted))
     }
 
+    private fun decodeMerchantAsync(alertId: String, rawMerchant: String, phone: String, snippet: String) {
+        if (!AiClient.hasAnyApiKey()) return
+        val aliasKey = MerchantAliasEngine.extractKeyFromDescription(rawMerchant, phone)
+        if (aliasKey.length < 3) return
+        if (MerchantAliasEngine.isKnownAlias(rawMerchant, phone, _merchantAliases.value)) return
+        if (!inFlightMerchantKeys.add(aliasKey)) return
+        bgScope.launch {
+            try {
+                val decoded = AiClient.decodeMerchantCode(rawMerchant, snippet) ?: return@launch
+                learnMerchantAlias(rawMerchant, decoded.displayName, phone, decoded.categoryId)
+                // Also persist category phrase rule if decoded cleanly (never overrides USER_RULE)
+                val normKey = CategoryEngine.normalizePhrase(decoded.displayName).key
+                if (normKey.isNotBlank() && decoded.categoryId != "unsorted") {
+                    val rule = PhraseRule(
+                        phraseKey = normKey,
+                        categoryId = decoded.categoryId,
+                        source = CatSource.LLM.name,
+                        hits = 1,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    db.upsertPhraseRule(rule)
+                    db.enqueueSyncOp("UPSERT_PHRASE_RULE", rule.phraseKey, gson.toJson(rule))
+                }
+                val cur = loadSmsAlertsLocal()
+                val updated = cur.map { a ->
+                    if (a.id == alertId || MerchantAliasEngine.extractKeyFromDescription(a.merchant, a.recipientPhone) == aliasKey) {
+                        a.copy(merchant = decoded.displayName)
+                    } else a
+                }
+                saveSmsAlertsLocal(updated)
+                reloadEntriesAndAlertsOnly(updateWidgets = false)
+            } catch (ignored: Exception) {
+            } finally {
+                inFlightMerchantKeys.remove(aliasKey)
+            }
+        }
+    }
+
     fun ingestIncomingSms(sender: String, body: String, timestampMs: Long) {
-        val rawParsed = SmsBankParser.parseSms(sender, body, timestampMs, getOwnPhoneSet()) ?: return
-        val decodedName = MerchantAliasEngine.decodeDescription(rawParsed.merchant, rawParsed.recipientPhone, _merchantAliases.value)
+        val ownPhones = getOwnPhoneSet()
+        val rawParsed = SmsBankParser.parseSms(sender, body, timestampMs, ownPhones) ?: return
+        val knownAlias = MerchantAliasEngine.findAlias(rawParsed.merchant, rawParsed.recipientPhone, _merchantAliases.value)
+        val decodedName = knownAlias?.displayName ?: MerchantAliasEngine.decodeDescription(rawParsed.merchant, rawParsed.recipientPhone, _merchantAliases.value)
         val parsed = rawParsed.copy(merchant = decodedName)
         val existing = loadSmsAlertsLocal()
         if (existing.any { it.id == parsed.id }) return
-        val matched = matchSmsAgainstEntries(parsed, _entries.value)
+        val matched = matchSmsAgainstEntries(parsed, _entries.value, ownPhones, existing)
         saveSmsAlertsLocal(listOf(matched) + existing)
-        reloadFromLocal()
+        reloadEntriesAndAlertsOnly(updateWidgets = false)
+        if (matched.status == "UNMATCHED" && knownAlias == null && !MerchantAliasEngine.isKnownAlias(rawParsed.merchant, rawParsed.recipientPhone, _merchantAliases.value)) {
+            decodeMerchantAsync(matched.id, rawParsed.merchant, rawParsed.recipientPhone, body)
+        }
     }
 
     fun scanSmsInboxDays(days: Int = 14): Int {
         val cutoffMs = System.currentTimeMillis() - (days.toLong() * 86_400_000L)
         val ownPhones = getOwnPhoneSet()
         val existing = loadSmsAlertsLocal().associateBy { it.id }.toMutableMap()
+        val newlyUnknown = mutableListOf<Triple<String, String, String>>()
         var added = 0
         try {
             val uri = Telephony.Sms.Inbox.CONTENT_URI
@@ -1383,9 +1622,14 @@ class TijoriRepository(private val appContext: Context) {
                     val body = c.getString(1).orEmpty()
                     val ts = c.getLong(2)
                     val rawP = SmsBankParser.parseSms(sender, body, ts, ownPhones) ?: continue
-                    val parsed = rawP.copy(merchant = MerchantAliasEngine.decodeDescription(rawP.merchant, rawP.recipientPhone, _merchantAliases.value))
+                    val decoded = MerchantAliasEngine.decodeDescription(rawP.merchant, rawP.recipientPhone, _merchantAliases.value)
+                    val parsed = rawP.copy(merchant = decoded)
                     if (parsed.id !in existing) {
-                        existing[parsed.id] = matchSmsAgainstEntries(parsed, _entries.value)
+                        val m = matchSmsAgainstEntries(parsed, _entries.value, ownPhones, existing.values.toList())
+                        existing[parsed.id] = m
+                        if (m.status == "UNMATCHED" && !MerchantAliasEngine.isKnownAlias(rawP.merchant, rawP.recipientPhone, _merchantAliases.value)) {
+                            newlyUnknown.add(Triple(m.id, rawP.merchant, body))
+                        }
                         added++
                     }
                 }
@@ -1394,35 +1638,40 @@ class TijoriRepository(private val appContext: Context) {
             return -1
         } catch (ignored: Exception) {}
 
-        // Re-check unmatched SMS against latest entries
-        val refreshed = existing.values.map { a ->
-            if (a.status == "UNMATCHED") matchSmsAgainstEntries(a, _entries.value) else a
+        // Re-check unmatched SMS against latest entries & self-transfer pairs
+        val allList = existing.values.toList()
+        val refreshed = allList.map { a ->
+            if (a.status == "UNMATCHED") matchSmsAgainstEntries(a, _entries.value, ownPhones, allList) else a
         }
         saveSmsAlertsLocal(refreshed)
-        reloadFromLocal()
+        reloadEntriesAndAlertsOnly(updateWidgets = false)
+        // Silently decode up to 5 unknown merchants in background
+        newlyUnknown.take(5).forEach { (id, rawM, snip) ->
+            val phone = existing[id]?.recipientPhone.orEmpty()
+            decodeMerchantAsync(id, rawM, phone, snip)
+        }
         return added
     }
 
-    private fun matchSmsAgainstEntries(alert: ParsedSmsAlert, entries: List<Entry>): ParsedSmsAlert {
-        if (alert.isSelfWalletLoad) return alert.copy(status = "SELF_TRANSFER")
-        val deduped = FinanceEngine.dedupeSplitGroups(entries)
-        val hit = deduped.firstOrNull { e ->
-            if (e.account != alert.account) return@firstOrNull false
-            val eAmt = if (e.type == "split") (e.totalAmount ?: e.amount) else e.amount
-            val eDir = if (e.type == "income" || e.type == "collect") "CREDIT" else "DEBIT"
-            eDir == alert.direction && kotlin.math.abs(eAmt - alert.amount) < 0.01 &&
-                try {
-                    kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(LocalDate.parse(e.date), LocalDate.parse(alert.date))) <= 2L
-                } catch (ignored: Exception) { false }
+    private fun matchSmsAgainstEntries(
+        alert: ParsedSmsAlert,
+        entries: List<Entry>,
+        ownPhones: Set<String> = getOwnPhoneSet(),
+        recentAlerts: List<ParsedSmsAlert> = emptyList()
+    ): ParsedSmsAlert {
+        if (AiTakeoverEngine.isSelfTransferAlert(alert, ownPhones, recentAlerts)) {
+            return alert.copy(status = "SELF_TRANSFER")
         }
+        val hit = AiTakeoverEngine.matchIncomingSmsToExisting(alert, entries)
         return if (hit != null) alert.copy(status = "MATCHED", linkedEntryId = hit.id) else alert
     }
 
     private fun autoMatchSmsAlertsWithEntry(entry: Entry) {
         val cur = loadSmsAlertsLocal()
         if (cur.none { it.status == "UNMATCHED" }) return
+        val ownPhones = getOwnPhoneSet()
         val updated = cur.map { a ->
-            if (a.status == "UNMATCHED") matchSmsAgainstEntries(a, listOf(entry)) else a
+            if (a.status == "UNMATCHED") matchSmsAgainstEntries(a, listOf(entry), ownPhones, cur) else a
         }
         saveSmsAlertsLocal(updated)
     }
@@ -1518,6 +1767,14 @@ class TijoriRepository(private val appContext: Context) {
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    fun isStatementUri(uri: Uri, mimeHint: String = ""): Boolean {
+        val name = resolveFileName(uri)
+        val mime = mimeHint.ifBlank {
+            try { appContext.contentResolver.getType(uri).orEmpty() } catch (ignored: Exception) { "" }
+        }
+        return AiTakeoverEngine.isLikelyStatementFile(name, mime)
     }
 
     private fun resolveFileName(uri: Uri): String {
@@ -1726,7 +1983,7 @@ class TijoriRepository(private val appContext: Context) {
         val wStart = batch.windowStart.ifBlank { defStart }
         val wEnd = batch.windowEnd.ifBlank { defEnd }
         val session = runMonthlyTally(batch.statements, wStart, wEnd, batch.partialMode)
-        if (session.missingInTijori.isEmpty() && session.missingOnStatement.isEmpty()) {
+        if (session.missingInTijori.isEmpty() && session.missingOnStatement.isEmpty() && session.amountMismatches.isEmpty()) {
             saveStatementBatchLocal(batch.copy(aiStatus = "DONE", aiProposals = emptyList(), aiModelUsed = "kotlin-exact"))
             return@withContext true
         }
@@ -1844,11 +2101,15 @@ class TijoriRepository(private val appContext: Context) {
         return try { gson.fromJson(raw, t) ?: emptyMap() } catch (ignored: Exception) { emptyMap() }
     }
 
-    fun learnMerchantAlias(rawDesc: String, cleanLabel: String, phone: String = "") {
-        val alias = MerchantAliasEngine.buildLearnedAlias(rawDesc, cleanLabel, phone) ?: return
+    fun learnMerchantAlias(rawDesc: String, cleanLabel: String, phone: String = "", categoryId: String? = null) {
+        val alias = MerchantAliasEngine.buildLearnedAlias(rawDesc, cleanLabel, phone, categoryId) ?: return
         val cur = loadMerchantAliasesLocal().toMutableMap()
         val prev = cur[alias.rawKey]
-        cur[alias.rawKey] = alias.copy(hits = (prev?.hits ?: 0) + 1, updatedAt = System.currentTimeMillis())
+        cur[alias.rawKey] = alias.copy(
+            hits = (prev?.hits ?: 0) + 1,
+            updatedAt = System.currentTimeMillis(),
+            categoryId = alias.categoryId ?: prev?.categoryId
+        )
         val json = gson.toJson(cur)
         db.putKv("merchant_aliases_json", json)
         db.putKv("merchant_aliases_updated_at", Instant.now().toString())
@@ -2055,7 +2316,8 @@ class TijoriRepository(private val appContext: Context) {
             atmStatus = atmStatus,
             existingItems = curItems,
             phraseRules = db.getAllPhraseRules(),
-            asOfDate = todayIso()
+            asOfDate = todayIso(),
+            recurringBills = loadRecurringBillsLocal()
         )
         for (u in res.autoUpdates) {
             db.upsertEntry(u)
@@ -2067,6 +2329,104 @@ class TijoriRepository(private val appContext: Context) {
             if (res.autoUpdates.isNotEmpty()) scheduleBackgroundSync()
         }
         return res.items.size
+    }
+
+    fun deleteDuplicateHygieneItem(itemId: String, entryId: String): Entry? {
+        val deleted = deleteEntryOfflineFirst(entryId)
+        dismissHygieneItem(itemId)
+        return deleted
+    }
+
+    suspend fun parseMultiExpenseSmart(rawText: String): Result<List<AiParsedEntry>> = withContext(Dispatchers.IO) {
+        try {
+            if (!AiClient.hasAnyApiKey()) return@withContext Result.failure(IllegalStateException(AiClient.NO_KEYS_MSG))
+            val parsed = AiClient.parseMultiExpenseText(rawText, todayIso())
+            if (parsed.isNullOrEmpty()) Result.failure(IllegalStateException("Could not split items — try again"))
+            else Result.success(parsed)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun saveMultiEntriesAsAiFinal(items: List<AiParsedEntry>): Int {
+        val valid = items.filter { it.amount > 0.0 }
+        if (valid.isEmpty()) return 0
+        val baseId = System.currentTimeMillis()
+        val mapped = valid.mapIndexed { idx, p ->
+            AiTakeoverEngine.toAiFinalEntry(p, id = (baseId + idx).toString(), splitGroupId = "sg${baseId + idx}")
+        }
+        addEntriesOfflineFirst(mapped)
+        return mapped.size
+    }
+
+    suspend fun decodeSharedScreenshots(uris: List<Uri>): Result<List<Pair<String, ParsedPaymentScreenshot>>> = withContext(Dispatchers.IO) {
+        try {
+            if (!AiClient.hasAnyApiKey() || AiClient.getEffectiveGeminiKeys().isEmpty()) {
+                return@withContext Result.failure(IllegalStateException("Add a Gemini API key in Settings to scan screenshots"))
+            }
+            val tmpDir = File(appContext.cacheDir, "shared_shots").apply { mkdirs() }
+            val out = mutableListOf<Pair<String, ParsedPaymentScreenshot>>()
+            for ((idx, uri) in uris.take(8).withIndex()) {
+                val tmp = File(tmpDir, "shot_${System.currentTimeMillis()}_$idx.jpg")
+                try {
+                    appContext.contentResolver.openInputStream(uri)?.use { inp ->
+                        tmp.outputStream().use { inp.copyTo(it) }
+                    }
+                    if (!tmp.exists() || tmp.length() == 0L) continue
+                    val parsed = AiClient.parsePaymentScreenshot(tmp.absolutePath, todayIso()) ?: continue
+                    out.add(tmp.absolutePath to parsed)
+                } catch (ignored: Exception) {
+                    tmp.delete()
+                }
+            }
+            if (out.isEmpty()) Result.failure(IllegalStateException("Could not read payment details from image(s)"))
+            else Result.success(out)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun saveParsedScreenshot(shot: ParsedPaymentScreenshot, accountOverride: String? = null): Entry {
+        val acc = accountOverride?.takeIf { it == "Bank" || it == "Credit Card" } ?: shot.account
+        val baseId = System.currentTimeMillis().toString()
+        val distinctCats = shot.lineItems.map { it.categoryId ?: it.category }.distinct()
+        val base = Entry(
+            id = baseId,
+            date = shot.date.takeIf { it.length == 10 } ?: todayIso(),
+            type = "expense",
+            amount = shot.amount,
+            category = shot.category,
+            subcategory = shot.subcategory,
+            account = acc,
+            note = shot.vendor.ifBlank { shot.subcategory },
+            syncStatus = "PENDING",
+            categoryId = shot.categoryId,
+            catSource = CatSource.LLM.name,
+            catSure = shot.categoryId != "unsorted",
+            taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+            isMixed = distinctCats.size > 1,
+            lineItems = shot.lineItems.takeIf { it.isNotEmpty() }
+        )
+        val stamped = if (shot.categoryId != "unsorted") {
+            base.copy(aiState = AiState.AI_FINAL, aiFingerprint = base.currentAiFingerprint())
+        } else {
+            base.copy(aiState = AiState.PENDING, aiFingerprint = "")
+        }
+        addEntryOfflineFirst(stamped)
+        return stamped
+    }
+
+    suspend fun askMyMoney(question: String, hidden: Boolean): Result<String> = withContext(Dispatchers.IO) {
+        val ctx = AiTakeoverEngine.buildAskMyMoneyContext(
+            question = question,
+            entries = _entries.value,
+            rentLedger = _rentLedger.value,
+            recurringBills = _recurringBills.value,
+            monthlySavingsGoal = _monthlySavingsGoal.value,
+            hidden = hidden,
+            today = LocalDate.now()
+        )
+        AiClient.askMyMoney(ctx, question)
     }
 
     fun undoHygieneItem(itemId: String): Boolean {
@@ -2081,6 +2441,8 @@ class TijoriRepository(private val appContext: Context) {
             categoryId = item.originalCategoryId,
             catSource = CatSource.USER.name,
             catSure = true,
+            aiState = AiState.USER_LOCKED,
+            aiFingerprint = entry.currentAiFingerprint(),
             syncStatus = "PENDING"
         )
         db.upsertEntry(reverted)

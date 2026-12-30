@@ -21,6 +21,7 @@ import com.tijori.app.data.FinanceEngine
 import com.tijori.app.data.MerchantAlias
 import com.tijori.app.data.NepaliCalendar
 import com.tijori.app.data.OfflineClassification
+import com.tijori.app.data.ParsedPaymentScreenshot
 import com.tijori.app.data.ParsedSmsAlert
 import com.tijori.app.data.ParsedStatement
 import com.tijori.app.data.PhraseRule
@@ -38,6 +39,7 @@ import com.tijori.app.data.TijoriRepository
 import com.tijori.app.data.AiClient
 import com.tijori.app.data.fmtRs
 import com.tijori.app.data.todayIso
+import kotlinx.coroutines.Job
 import com.tijori.app.worker.InsightScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -165,6 +167,32 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _aiChatLoading = MutableStateFlow(false)
     val aiChatLoading: StateFlow<Boolean> = _aiChatLoading.asStateFlow()
+
+    private val _askMyMoneyAnswer = MutableStateFlow<String?>(null)
+    val askMyMoneyAnswer: StateFlow<String?> = _askMyMoneyAnswer.asStateFlow()
+
+    private val _askMyMoneyError = MutableStateFlow<String?>(null)
+    val askMyMoneyError: StateFlow<String?> = _askMyMoneyError.asStateFlow()
+
+    private val _askMyMoneyLoading = MutableStateFlow(false)
+    val askMyMoneyLoading: StateFlow<Boolean> = _askMyMoneyLoading.asStateFlow()
+
+    private var askMyMoneyJob: Job? = null
+
+    data class SharedScreenshotItem(
+        val uri: Uri,
+        val tempPath: String,
+        val parsed: ParsedPaymentScreenshot
+    )
+
+    private val _sharedScreenshots = MutableStateFlow<List<SharedScreenshotItem>>(emptyList())
+    val sharedScreenshots: StateFlow<List<SharedScreenshotItem>> = _sharedScreenshots.asStateFlow()
+
+    private val _isScanningScreenshots = MutableStateFlow(false)
+    val isScanningScreenshots: StateFlow<Boolean> = _isScanningScreenshots.asStateFlow()
+
+    private val _reclassifyingEntryId = MutableStateFlow<String?>(null)
+    val reclassifyingEntryId: StateFlow<String?> = _reclassifyingEntryId.asStateFlow()
 
     init {
         if (_uploadedStatements.value.isNotEmpty()) {
@@ -513,28 +541,134 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun logAiParsedEntries(list: List<AiParsedEntry>, accountOverride: String) {
+    fun logAiParsedEntries(list: List<AiParsedEntry>, accountOverride: String? = null) {
         val valid = list.filter { it.amount > 0.0 }
         if (valid.isEmpty()) return
-        val baseId = System.currentTimeMillis()
-        val mapped = valid.mapIndexed { idx, p ->
-            Entry(
-                id = (baseId + idx).toString(),
-                date = p.date.takeIf { it.length == 10 } ?: todayIso(),
-                type = p.type,
-                amount = p.amount,
-                category = p.category,
-                subcategory = p.subcategory,
-                account = if (accountOverride == "Credit Card") "Credit Card" else "Bank",
-                person = p.person,
-                note = p.note.ifBlank { p.category },
-                syncStatus = "PENDING"
-            )
+        val adjusted = if (!accountOverride.isNullOrBlank()) {
+            valid.map { p ->
+                val acc = if (p.account == "ATM Cash" && accountOverride == "Bank") "ATM Cash" else accountOverride
+                p.copy(account = acc)
+            }
+        } else valid
+        viewModelScope.launch {
+            val n = withContext(writes) { repo.saveMultiEntriesAsAiFinal(adjusted) }
+            _aiChatResult.value = null
+            closeAiChat()
+            showMessage(if (n == 1) "Logged ${fmtRs(adjusted.first().amount)}" else "Saved $n items ✓")
         }
-        repo.addEntriesOfflineFirst(mapped)
-        _aiChatResult.value = null
-        closeAiChat()
-        showMessage(if (mapped.size == 1) "Logged ${fmtRs(mapped.first().amount)}" else "Logged ${mapped.size} items")
+    }
+
+    fun askMyMoney(question: String) {
+        val clean = question.trim()
+        if (clean.isBlank()) return
+        askMyMoneyJob?.cancel()
+        _askMyMoneyAnswer.value = null
+        _askMyMoneyError.value = null
+        _askMyMoneyLoading.value = true
+        askMyMoneyJob = viewModelScope.launch {
+            val res = repo.askMyMoney(clean, _privacyHidden.value)
+            _askMyMoneyLoading.value = false
+            res.onSuccess { ans -> _askMyMoneyAnswer.value = ans }
+            res.onFailure { err -> _askMyMoneyError.value = err.message ?: "Could not answer right now" }
+        }
+    }
+
+    fun cancelAskMyMoney() {
+        askMyMoneyJob?.cancel()
+        askMyMoneyJob = null
+        _askMyMoneyLoading.value = false
+    }
+
+    fun clearAskMyMoney() {
+        askMyMoneyJob?.cancel()
+        askMyMoneyJob = null
+        _askMyMoneyLoading.value = false
+        _askMyMoneyAnswer.value = null
+        _askMyMoneyError.value = null
+    }
+
+    fun onSharedImagesReceived(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _isScanningScreenshots.value = true
+            showMessage("Reading ${uris.size} payment screenshot${if (uris.size == 1) "" else "s"}…")
+            val res = repo.decodeSharedScreenshots(uris)
+            _isScanningScreenshots.value = false
+            res.onSuccess { pairs ->
+                val items = pairs.mapIndexedNotNull { idx, (tmpPath, parsed) ->
+                    val u = uris.getOrNull(idx) ?: return@mapIndexedNotNull null
+                    SharedScreenshotItem(uri = u, tempPath = tmpPath, parsed = parsed)
+                }
+                if (items.size == 1 && items.first().parsed.isStatementHint) {
+                    val stmtUri = items.first().uri
+                    runCatching { java.io.File(items.first().tempPath).delete() }
+                    openTallyScreen()
+                    importStatementFiles(listOf(stmtUri), fromShareIntent = true)
+                } else {
+                    _sharedScreenshots.value = items
+                }
+            }
+            res.onFailure { err ->
+                showMessage(err.message ?: "Could not read screenshot")
+            }
+        }
+    }
+
+    fun confirmSharedScreenshots(selected: List<Pair<SharedScreenshotItem, String>>) {
+        if (selected.isEmpty()) return
+        val allItems = _sharedScreenshots.value
+        _sharedScreenshots.value = emptyList()
+        viewModelScope.launch {
+            withContext(writes) {
+                selected.forEach { (item, acc) ->
+                    repo.saveParsedScreenshot(item.parsed, accountOverride = acc)
+                }
+                allItems.forEach { runCatching { java.io.File(it.tempPath).delete() } }
+            }
+            showMessage("Saved ${selected.size} payment${if (selected.size == 1) "" else "s"} ✓")
+        }
+    }
+
+    fun routeSharedScreenshotToTally(item: SharedScreenshotItem) {
+        val next = _sharedScreenshots.value.filterNot { it.tempPath == item.tempPath }
+        _sharedScreenshots.value = next
+        runCatching { java.io.File(item.tempPath).delete() }
+        openTallyScreen()
+        importStatementFiles(listOf(item.uri), fromShareIntent = true)
+    }
+
+    fun dismissSharedScreenshots() {
+        val old = _sharedScreenshots.value
+        _sharedScreenshots.value = emptyList()
+        old.forEach { runCatching { java.io.File(it.tempPath).delete() } }
+    }
+
+    fun reclassifyEntry(entryId: String) {
+        if (_reclassifyingEntryId.value != null) return
+        viewModelScope.launch {
+            _reclassifyingEntryId.value = entryId
+            val res = repo.reclassifyEntryNow(entryId)
+            _reclassifyingEntryId.value = null
+            res.onSuccess { updated ->
+                if (_editingEntry.value?.id == entryId) {
+                    _editingEntry.value = updated
+                }
+                showMessage("Sorted as ${updated.category} · ${updated.subcategory}")
+            }
+            res.onFailure { err ->
+                showMessage(err.message ?: "Could not re-classify right now")
+            }
+        }
+    }
+
+    fun deleteDuplicateHygieneItem(itemId: String, entryId: String) {
+        viewModelScope.launch {
+            val deleted = withContext(writes) { repo.deleteDuplicateHygieneItem(itemId, entryId) }
+            if (deleted != null) {
+                _lastDeletedEntry.value = deleted
+                _toastMessage.value = "Duplicate removed"
+            }
+        }
     }
 
     fun saveFourKeyVault(slots: List<String>, openRouterKey: String) {
@@ -893,9 +1027,21 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             }
             "LINK_PAIR" -> {
                 val eid = p.entryId
-                val amt = p.suggestedAmount ?: sess.missingInTijori.find { it.id == p.statementRowId }?.amount
+                val row = (sess.missingInTijori + sess.amountMismatches.map { it.statementRow }).find { it.id == p.statementRowId }
+                val amt = p.suggestedAmount ?: row?.amount
                 if (!eid.isNullOrBlank() && amt != null && amt > 0.0) {
                     adjustEntryFromTally(eid, amt)
+                    if (row != null) {
+                        val entryNote = entries.value.find { it.id == eid }?.note.orEmpty().trim()
+                        viewModelScope.launch {
+                            withContext(writes) {
+                                repo.confirmSubsetSuggestion(row, listOf(eid))
+                                if (entryNote.length >= 3 && !entryNote.equals(row.description.trim(), ignoreCase = true)) {
+                                    repo.learnMerchantAlias(row.description, entryNote)
+                                }
+                            }
+                        }
+                    }
                 }
             }
             "LIKELY_DUPLICATE" -> { p.entryId?.let { deleteEntryFromTally(it) } }

@@ -48,12 +48,16 @@ object CategoryBatchClassifier {
         if (e.type != "expense" && e.type != "split") return false
         if (e.note.isBlank()) return false
         if (cutoffDateIso != null && e.date < cutoffDateIso) return false
+        // Hard lock guard: never re-analyze USER_LOCKED entries even if edited, and never repeat AI_FINAL entries for unchanged content
+        if (AiState.normalize(e.aiState) == AiState.USER_LOCKED) return false
+        if (e.isAiFinalizedForCurrentContent()) return false
         val normKey = CategoryEngine.normalizePhrase(e.note).key
         if (normKey.isBlank()) return false
-        // Already finalized by AI or user for this exact note -> skip to avoid repetition!
-        if (finalizedByEntry[e.id] == normKey) return false
+        // Legacy fallback map check (for entries not yet stamped with aiFingerprint)
+        if (e.aiState == AiState.NONE && finalizedByEntry[e.id] == normKey) return false
         val src = CatSource.fromString(e.catSource)
-        return isUnsortedEntry(e) || src == CatSource.PENDING_LLM || !e.catSure
+        if (src == CatSource.USER || src == CatSource.USER_RULE) return false
+        return isUnsortedEntry(e) || src == CatSource.PENDING_LLM || !e.catSure || e.aiState == AiState.PENDING
     }
 
     fun collectPendingBatch(

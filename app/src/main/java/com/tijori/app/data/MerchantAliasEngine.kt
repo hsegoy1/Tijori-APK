@@ -7,7 +7,8 @@ data class MerchantAlias(
     val displayName: String,     // clean human name e.g. "Samikshya Khaja Ghar", "Odan Sekuwa"
     val kind: String = "MERCHANT", // MERCHANT | PHONE
     val hits: Int = 1,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val categoryId: String? = null
 )
 
 /**
@@ -52,6 +53,46 @@ object MerchantAliasEngine {
         return cleaned.take(28)
     }
 
+    fun isKnownAlias(
+        rawDesc: String,
+        phone: String = "",
+        learnedAliases: Map<String, MerchantAlias> = emptyMap()
+    ): Boolean {
+        val cleanPhone = phone.filter { it.isDigit() }.takeLast(10)
+        if (cleanPhone.length == 10 && learnedAliases.containsKey(cleanPhone)) return true
+        PHONE_10.find(rawDesc)?.groupValues?.get(1)?.let { foundPhone ->
+            if (learnedAliases.containsKey(foundPhone)) return true
+        }
+        val key = extractKeyFromDescription(rawDesc, phone)
+        if (key.isBlank()) return false
+        if (learnedAliases.containsKey(key)) return true
+        if (learnedAliases.values.any { a ->
+                a.kind == "MERCHANT" && a.rawKey.length >= 4 &&
+                    (key.startsWith(a.rawKey) || a.rawKey.startsWith(key) || rawDesc.contains(a.rawKey, ignoreCase = true))
+            }
+        ) return true
+        return BUILTIN_DEFAULTS.keys.any { k -> key.startsWith(k) || rawDesc.contains(k, ignoreCase = true) }
+    }
+
+    fun findAlias(
+        rawDesc: String,
+        phone: String = "",
+        learnedAliases: Map<String, MerchantAlias> = emptyMap()
+    ): MerchantAlias? {
+        val cleanPhone = phone.filter { it.isDigit() }.takeLast(10)
+        if (cleanPhone.length == 10) learnedAliases[cleanPhone]?.let { return it }
+        PHONE_10.find(rawDesc)?.groupValues?.get(1)?.let { foundPhone ->
+            learnedAliases[foundPhone]?.let { return it }
+        }
+        val key = extractKeyFromDescription(rawDesc, phone)
+        if (key.isBlank()) return null
+        learnedAliases[key]?.let { return it }
+        return learnedAliases.values.firstOrNull { a ->
+            a.kind == "MERCHANT" && a.rawKey.length >= 4 &&
+                (key.startsWith(a.rawKey) || a.rawKey.startsWith(key) || rawDesc.contains(a.rawKey, ignoreCase = true))
+        }
+    }
+
     /**
      * Resolves a raw statement description or SMS merchant using learned user aliases first,
      * then built-in Nepal shorthand defaults.
@@ -61,24 +102,10 @@ object MerchantAliasEngine {
         phone: String = "",
         learnedAliases: Map<String, MerchantAlias> = emptyMap()
     ): String {
-        val cleanPhone = phone.filter { it.isDigit() }.takeLast(10)
-        if (cleanPhone.length == 10) {
-            learnedAliases[cleanPhone]?.let { return it.displayName }
-        }
-        PHONE_10.find(rawDesc)?.groupValues?.get(1)?.let { foundPhone ->
-            learnedAliases[foundPhone]?.let { return it.displayName }
-        }
+        findAlias(rawDesc, phone, learnedAliases)?.let { return it.displayName }
 
         val key = extractKeyFromDescription(rawDesc, phone)
         if (key.isNotBlank()) {
-            learnedAliases[key]?.let { return it.displayName }
-            // Substring/prefix match against learned merchant aliases
-            learnedAliases.values.firstOrNull { a ->
-                a.kind == "MERCHANT" && a.rawKey.length >= 4 &&
-                    (key.startsWith(a.rawKey) || a.rawKey.startsWith(key) || rawDesc.contains(a.rawKey, ignoreCase = true))
-            }?.let { return it.displayName }
-
-            // Built-in Kathmandu defaults
             BUILTIN_DEFAULTS.entries.firstOrNull { (k, _) ->
                 key.startsWith(k) || rawDesc.contains(k, ignoreCase = true)
             }?.let { return it.value }
@@ -86,7 +113,12 @@ object MerchantAliasEngine {
         return rawDesc
     }
 
-    fun buildLearnedAlias(rawDesc: String, cleanLabel: String, phone: String = ""): MerchantAlias? {
+    fun buildLearnedAlias(
+        rawDesc: String,
+        cleanLabel: String,
+        phone: String = "",
+        categoryId: String? = null
+    ): MerchantAlias? {
         val clean = cleanLabel.trim()
         if (clean.isBlank()) return null
         val key = extractKeyFromDescription(rawDesc, phone)
@@ -97,7 +129,8 @@ object MerchantAliasEngine {
             displayName = clean.take(40),
             kind = if (isPhone) "PHONE" else "MERCHANT",
             hits = 1,
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            categoryId = categoryId?.takeIf { it.isNotBlank() && it != "unsorted" }
         )
     }
 }

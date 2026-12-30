@@ -110,20 +110,37 @@ fun LedgerScreen(vm: TijoriViewModel) {
                 .padding(horizontal = TijoriDimens.ScreenPad, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Ledger", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Ledger",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TijoriColors.Text,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     if (canUndoResort) {
                         Surface(
                             onClick = { vm.undoResortHistory() },
                             shape = RoundedCornerShape(999.dp),
                             color = TijoriColors.DueSoft
                         ) {
-                            Text("Undo sort", fontSize = 11.5.sp, color = TijoriColors.Due, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                            Text(
+                                text = "Undo sort",
+                                fontSize = 11.5.sp,
+                                color = TijoriColors.Due,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
                         }
                     }
                     Surface(
@@ -131,28 +148,56 @@ fun LedgerScreen(vm: TijoriViewModel) {
                         shape = RoundedCornerShape(999.dp),
                         color = TijoriColors.Surface
                     ) {
-                        Text("Tally", fontSize = 11.5.sp, color = TijoriColors.Committed, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                        Text(
+                            text = "Tally",
+                            fontSize = 11.5.sp,
+                            color = TijoriColors.Committed,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
                     }
                     Surface(
                         onClick = { vm.openResortHistoryPreview() },
                         shape = RoundedCornerShape(999.dp),
                         color = TijoriColors.Surface
                     ) {
-                        Text("Re-sort", fontSize = 11.5.sp, color = TijoriColors.Accent, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                        Text(
+                            text = "Re-sort",
+                            fontSize = 11.5.sp,
+                            color = TijoriColors.Accent,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
                     }
                     Surface(
                         onClick = { shareExport("tijori-${todayIso()}.csv", vm.repo.exportCsvString(), "text/csv") },
                         shape = RoundedCornerShape(999.dp),
                         color = TijoriColors.Surface
                     ) {
-                        Text("CSV", fontSize = 11.5.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                        Text(
+                            text = "CSV",
+                            fontSize = 11.5.sp,
+                            color = TijoriColors.TextDim,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
                     }
                     Surface(
                         onClick = { shareExport("tijori-backup-${todayIso()}.json", vm.repo.exportJsonString(), "application/json") },
                         shape = RoundedCornerShape(999.dp),
                         color = TijoriColors.Surface
                     ) {
-                        Text("Backup", fontSize = 11.5.sp, color = TijoriColors.TextDim, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                        Text(
+                            text = "Backup",
+                            fontSize = 11.5.sp,
+                            color = TijoriColors.TextDim,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
                     }
                 }
             }
@@ -391,10 +436,7 @@ private fun EntryRowCard(
         isExpenseLike -> TijoriColors.Accent
         else -> TijoriColors.TextDim
     }
-    val titleText = buildString {
-        append(entry.note.ifBlank { entry.category })
-        if (entry.person.isNotBlank()) append(" · ${entry.person}")
-    }
+    val titleText = entry.note.ifBlank { entry.category }
     val metaText = buildString {
         append(entry.date)
         if (!isExpenseLike) {
@@ -410,6 +452,7 @@ private fun EntryRowCard(
                 }
             )
         }
+        if (entry.person.isNotBlank()) append(" · ${entry.person}")
         if (!isCcPay) append(" · ${entry.account}")
         if (entry.syncStatus == "PENDING") append(" · offline")
     }

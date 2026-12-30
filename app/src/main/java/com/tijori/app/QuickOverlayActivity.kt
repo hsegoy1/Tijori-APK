@@ -428,10 +428,45 @@ private fun FloatingEntryMode(
     var manualCatOverride by remember { mutableStateOf(false) }
     var showSubPicker by remember { mutableStateOf(false) }
     var noteTxt by remember { mutableStateOf("") }
+    val entryScope = rememberCoroutineScope()
+    var multiCandidates by remember { mutableStateOf<List<AiParsedEntry>>(emptyList()) }
+    var multiSelected by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var multiParsing by remember { mutableStateOf(false) }
 
-    // Parse spoken voice input (e.g. "250 petrol bank" or "180 momo cash") locally with zero API cost!
+    // Single short item -> instant offline fast-path; multi-item / Nepanglish sentence -> gemini-3.5-flash-lite
     LaunchedEffect(spokenPhrase) {
         val raw = spokenPhrase?.trim() ?: return@LaunchedEffect
+        onConsumeSpoken()
+        if (AiTakeoverEngine.shouldUseMultiExpenseAi(raw)) {
+            multiParsing = true
+            entryScope.launch {
+                val res = repo.parseMultiExpenseSmart(raw)
+                multiParsing = false
+                res.onSuccess { list ->
+                    if (list.size > 1 || list.any { it.type == "split" || it.account == AtmCashEngine.ACCOUNT_ATM_CASH }) {
+                        multiCandidates = list
+                        multiSelected = list.indices.toSet()
+                        return@onSuccess
+                    }
+                    list.firstOrNull()?.let { one ->
+                        amountTxt = formatCleanNum(one.amount)
+                        account = one.account
+                        category = one.category
+                        subcategory = one.subcategory
+                        noteTxt = one.note
+                    }
+                }
+                res.onFailure {
+                    // Graceful offline single-entry fallback
+                    val amtMatch = Regex("(\\d+(?:\\.\\d+)?)").find(raw)
+                    if (amtMatch != null) amountTxt = amtMatch.groupValues[1]
+                    noteTxt = raw.replace(Regex("\\b(rs\\.?|rupees|npr)\\b", RegexOption.IGNORE_CASE), " ")
+                        .replace(Regex("\\b\\d+(?:\\.\\d+)?\\b"), " ")
+                        .replace(Regex("\\s+"), " ").trim()
+                }
+            }
+            return@LaunchedEffect
+        }
         val amtMatch = Regex("(\\d+(?:\\.\\d+)?)").find(raw)
         if (amtMatch != null) {
             amountTxt = amtMatch.groupValues[1]
@@ -439,6 +474,8 @@ private fun FloatingEntryMode(
         val lower = raw.lowercase()
         if (lower.contains("credit") || lower.contains("card") || lower.contains("cc")) {
             account = "Credit Card"
+        } else if (AtmCashEngine.isStandaloneCashDescription(raw)) {
+            account = AtmCashEngine.ACCOUNT_ATM_CASH
         } else if (lower.contains("bank")) {
             account = "Bank"
         }
@@ -449,7 +486,6 @@ private fun FloatingEntryMode(
             .replace(Regex("\\s+"), " ")
             .trim()
         if (cleanedNote.isNotBlank()) noteTxt = cleanedNote
-        onConsumeSpoken()
     }
 
     val liveAuto = remember(noteTxt) { repo.previewOfflineClassification(noteTxt) }
@@ -497,6 +533,77 @@ private fun FloatingEntryMode(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (multiParsing) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = TijoriColors.Accent)
+                Text("Sorting items with AI…", fontSize = 13.sp, color = TijoriColors.TextDim)
+            }
+        }
+        if (multiCandidates.isNotEmpty()) {
+            val picked = multiCandidates.filterIndexed { i, _ -> i in multiSelected }
+            val sumAmt = picked.sumOf { it.amount }
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = TijoriColors.Bg,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Review ${multiCandidates.size} spoken items", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
+                        TextButton(onClick = { multiCandidates = emptyList(); multiSelected = emptySet() }, contentPadding = PaddingValues(0.dp)) {
+                            Text("Cancel", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                        }
+                    }
+                    multiCandidates.forEachIndexed { idx, p ->
+                        val checked = idx in multiSelected
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                multiSelected = if (checked) multiSelected - idx else multiSelected + idx
+                            },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { c -> multiSelected = if (c) multiSelected + idx else multiSelected - idx },
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(p.note.ifBlank { p.category }, fontSize = 13.sp, color = TijoriColors.Text)
+                                Text(
+                                    buildString {
+                                        append("${p.account} · ${p.category}")
+                                        if (p.type == "split" && p.person.isNotBlank()) append(" · split w/ ${p.person}")
+                                    },
+                                    fontSize = 11.sp,
+                                    color = TijoriColors.TextDim
+                                )
+                            }
+                            Text(fmtRs(p.amount), style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Accent)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            val saved = repo.saveMultiEntriesAsAiFinal(picked)
+                            multiCandidates = emptyList()
+                            multiSelected = emptySet()
+                            onDoneAndClose("Saved $saved items (${fmtRs(sumAmt)})")
+                        },
+                        enabled = picked.isNotEmpty(),
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
+                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                    ) {
+                        Text("Save All (${picked.size}) · ${fmtRs(sumAmt)}", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+            return@Column
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -831,36 +938,32 @@ private fun FloatingAiMode(
                     Surface(shape = RoundedCornerShape(16.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             r.entries.forEach { it ->
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(it.note.ifBlank { it.category }, fontSize = 13.sp, color = TijoriColors.Text)
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(it.note.ifBlank { it.category }, fontSize = 13.sp, color = TijoriColors.Text)
+                                        Text(
+                                            buildString {
+                                                append(it.account)
+                                                append(" · ${it.category}")
+                                                if (it.person.isNotBlank()) append(" · ${it.person}")
+                                            },
+                                            fontSize = 11.sp,
+                                            color = TijoriColors.TextDim
+                                        )
+                                    }
                                     Text(fmtRs(it.amount), style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold), color = TijoriColors.Accent)
                                 }
                             }
                             Button(
                                 onClick = {
-                                    val baseId = System.currentTimeMillis()
-                                    val mapped = r.entries.mapIndexed { idx, p ->
-                                        Entry(
-                                            id = (baseId + idx).toString(),
-                                            date = p.date.takeIf { it.length == 10 } ?: todayIso(),
-                                            type = p.type,
-                                            amount = p.amount,
-                                            category = p.category,
-                                            subcategory = p.subcategory,
-                                            account = if (p.account == "Credit Card") "Credit Card" else "Bank",
-                                            person = p.person,
-                                            note = p.note.ifBlank { p.category },
-                                            syncStatus = "PENDING"
-                                        )
-                                    }
-                                    repo.addEntriesOfflineFirst(mapped)
-                                    onDoneAndClose("Logged ${mapped.size} items (${fmtRs(total)})")
+                                    val savedCount = repo.saveMultiEntriesAsAiFinal(r.entries)
+                                    onDoneAndClose("Saved $savedCount items (${fmtRs(total)})")
                                 },
                                 shape = RoundedCornerShape(999.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
                                 modifier = Modifier.fillMaxWidth().height(44.dp)
                             ) {
-                                Text("Log ${r.entries.size} items · ${fmtRs(total)}", fontWeight = FontWeight.SemiBold)
+                                Text("Save All (${r.entries.size}) · ${fmtRs(total)}", fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
