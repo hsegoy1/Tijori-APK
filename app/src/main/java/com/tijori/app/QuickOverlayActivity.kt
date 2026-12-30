@@ -449,7 +449,7 @@ private fun FloatingEntryMode(
                         return@onSuccess
                     }
                     list.firstOrNull()?.let { one ->
-                        amountTxt = formatCleanNum(one.amount)
+                        amountTxt = formatAmountExprResult(one.amount)
                         account = one.account
                         category = one.category
                         subcategory = one.subcategory
