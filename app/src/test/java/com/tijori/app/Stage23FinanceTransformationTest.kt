@@ -188,9 +188,9 @@ class Stage23FinanceTransformationTest {
             Entry(id = "fix", date = "2026-12-05", type = "expense", amount = 10000.0, account = "Bank", category = "Home and bills", categoryId = "home_bills.rent", note = "Rent"),
             Entry(id = "oneoff", date = "2026-12-10", type = "expense", amount = 8000.0, account = "Bank", category = "Shopping", note = "Winter jacket"),
             Entry(id = "groc", date = "2026-12-12", type = "expense", amount = 2000.0, account = "Bank", category = "Home food", categoryId = "home_food.veg_fruit", note = "Vegetables"),
-            Entry(id = "eat1", date = "2026-12-14", type = "expense", amount = 250.0, account = "Bank", category = "Eating out", categoryId = "eating_out.tea_coffee", note = "Chiya"),
-            Entry(id = "eat2", date = "2026-12-15", type = "expense", amount = 250.0, account = "Bank", category = "Eating out", categoryId = "eating_out.tea_coffee", note = "Chiya"),
-            Entry(id = "eat3", date = "2026-12-16", type = "expense", amount = 250.0, account = "Bank", category = "Eating out", categoryId = "eating_out.tea_coffee", note = "Chiya"),
+            Entry(id = "eat1", date = "2026-12-14", type = "expense", amount = 250.0, account = "Bank", category = "Eating out", categoryId = "eat_out.tea", note = "Chiya"),
+            Entry(id = "eat2", date = "2026-12-15", type = "expense", amount = 250.0, account = "Bank", category = "Eating out", categoryId = "eat_out.tea", note = "Chiya"),
+            Entry(id = "eat3", date = "2026-12-16", type = "expense", amount = 250.0, account = "Bank", category = "Eating out", categoryId = "eat_out.tea", note = "Chiya"),
             Entry(id = "fee", date = "2026-12-18", type = "expense", amount = 15.0, account = "Bank", category = "Admin and learning", categoryId = "admin_learning.fees_docs", note = "Bank transfer fee"),
             Entry(id = "prev", date = "2026-11-05", type = "expense", amount = 2500.0, account = "Bank", category = "Eating out", note = "Lunch")
         )
