@@ -56,8 +56,9 @@ object CategoryBatchClassifier {
         // Legacy fallback map check (for entries not yet stamped with aiFingerprint)
         if (e.aiState == AiState.NONE && finalizedByEntry[e.id] == normKey) return false
         val src = CatSource.fromString(e.catSource)
-        if (src == CatSource.USER || src == CatSource.USER_RULE) return false
-        return isUnsortedEntry(e) || src == CatSource.PENDING_LLM || !e.catSure || e.aiState == AiState.PENDING
+        val unsorted = isUnsortedEntry(e)
+        if (!unsorted && (src == CatSource.USER || src == CatSource.USER_RULE)) return false
+        return unsorted || src == CatSource.PENDING_LLM || !e.catSure || e.aiState == AiState.PENDING
     }
 
     fun collectPendingBatch(
