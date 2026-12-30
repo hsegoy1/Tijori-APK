@@ -92,7 +92,7 @@ class Stage2FactsEngineTest {
             )
         )
 
-        val bundle = FactsEngine.buildFacts("monthly", entries, null, null, today = today)
+        val bundle = FactsEngine.buildFacts("monthly", entries, null, today = today)
         val shelf = bundle.byId("tijori_shelf")!!
         // Bank = 100,000 - 1,500 (total split paid) - 20,000 (lending) = 78,500
         assertEquals(78500.0, shelf.values["bank"] as Double, 0.01)
@@ -146,7 +146,7 @@ class Stage2FactsEngineTest {
         // Rare & large one-off in December (Rs 3,000 degree fee)
         entries.add(Entry(id = "deg_1", date = "2026-12-14", type = "expense", amount = 3000.0, category = "Miscellaneous", subcategory = "Uncategorized", note = "Degree certificate fee"))
 
-        val bundle = FactsEngine.buildFacts("monthly", entries, null, null, today = today)
+        val bundle = FactsEngine.buildFacts("monthly", entries, null, today = today)
 
         // Missing expected bill detected with 3 cycles
         val missingNet = bundle.byId("missing_bill_internet_mobile")
