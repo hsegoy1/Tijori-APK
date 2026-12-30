@@ -513,7 +513,7 @@ fun QuickEntrySheet(
                     }
                     val (pillTxt, pillBg, pillCol) = when {
                         abs(rem) <= 1.0 -> Triple("Balanced ✓", TijoriColors.AccentSoft, TijoriColors.Free)
-                        rem > 1.0 -> Triple("${fmtRs(rem)} left to assign", TijoriColors.KitchenSoft, TijoriColors.Committed)
+                        rem > 1.0 -> Triple("${fmtRs(rem)} left to assign", TijoriColors.WarnSoft, TijoriColors.Committed)
                         else -> Triple("Over by ${fmtRs(abs(rem))}", TijoriColors.DueSoft, TijoriColors.Due)
                     }
                     Spacer(Modifier.height(6.dp))
@@ -1579,10 +1579,6 @@ fun ReceiptReviewSheet(
                 Button(
                     onClick = {
                         TijoriHaptics.confirm(receiptView)
-                        val groceryItems = items
-                            .filter { it.category == "Home food" || it.category == "Groceries" }
-                            .map { it.note to it.amount }
-                        val receiptDate = items.firstOrNull()?.date ?: todayIso()
                         vm.commitReceipt(
                             receiptId = receipt.id,
                             items = items.toList(),
@@ -1592,9 +1588,6 @@ fun ReceiptReviewSheet(
                             yourShare = if (selectedMain == null && isSplit) evaluateAmountExpr(yourShareTxt) else null,
                             targetMainEntryId = targetMainId
                         )
-                        if (groceryItems.isNotEmpty()) {
-                            vm.restockFromReceiptItemsWithPrices(groceryItems, date = receiptDate)
-                        }
                     },
                     shape = RoundedCornerShape(TijoriDimens.FullPill),
                     colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.AccentSolid, contentColor = TijoriColors.TextBright),
@@ -2199,15 +2192,15 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                 }
             }
 
-            // Unified Unlimited API Keys Vault (Firestore-Synced)
+            // Unlimited API Keys Vault (Firestore-Synced)
             Surface(shape = RoundedCornerShape(18.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
                 val ctx = LocalContext.current
                 val pm = remember { ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager }
                 var isUnrestricted by remember { mutableStateOf(pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true) }
                 val lastDiag = remember(isRegen) { vm.repo.getLastAiDiagnostic() }
-                val kDiag = remember { vm.repo.getLastKitchenDiagnostic() }
                 val poolSummary = remember(apiKeys) { AiClient.getUnifiedKeyPoolSummary() }
-                val latestPlanModel = remember { vm.kitchen.value.mealPlan?.model.orEmpty() }
+                val savedGoal by vm.monthlySavingsGoal.collectAsState()
+                var goalTxt by remember(savedGoal) { mutableStateOf(if (savedGoal > 0.5) savedGoal.toInt().toString() else "") }
 
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
@@ -2219,19 +2212,10 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                             Text("Unlimited API Keys", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.TextBright)
                             Text("Firestore-synced · $poolSummary", fontSize = 11.5.sp, color = TijoriColors.Accent)
                         }
-                        Surface(shape = RoundedCornerShape(999.dp), color = TijoriColors.KitchenSoft) {
-                            Text(
-                                "FLAGSHIP ACTIVE",
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TijoriColors.KitchenAccent,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
                     }
 
                     Text(
-                        "• Image & audio (Kitchen Chat / Pantry): Gemini only (helium → hydrogen → neon)\n• Text Kitchen plans & Chat: Flagship Gemini → OpenRouter → xAI\n• Routine Finance sorting: Flash-Lite (preserves flagship quota)",
+                        "• Quick sorting & bill scan: Flash-Lite\n• Money briefs & monthly tally checks: Hydrogen → Helium → OpenRouter",
                         fontSize = 11.5.sp,
                         lineHeight = 16.5.sp,
                         color = TijoriColors.TextDim
@@ -2240,9 +2224,9 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                     if (apiKeys.isEmpty()) {
                         Surface(shape = RoundedCornerShape(12.dp), color = TijoriColors.SurfaceAlt, modifier = Modifier.fillMaxWidth()) {
                             Text(
-                                "No custom keys saved yet — using built-in default fallback. Tap + Add API Key to pool your own keys.",
+                                "No API keys added yet. Tap + Add API Key to enable AI features (all offline stats and KPIs always work).",
                                 fontSize = 11.5.sp,
-                                color = TijoriColors.TextDim,
+                                color = TijoriColors.Committed,
                                 modifier = Modifier.padding(12.dp)
                             )
                         }
@@ -2253,7 +2237,7 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                             val provColor = when (entry.provider) {
                                 ApiProvider.GEMINI -> TijoriColors.Free
                                 ApiProvider.OPENROUTER -> TijoriColors.Owed
-                                ApiProvider.XAI -> TijoriColors.KitchenAccent
+                                ApiProvider.XAI -> TijoriColors.Committed
                             }
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
@@ -2378,8 +2362,26 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                             shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.weight(0.8f).height(44.dp)
                         ) {
-                            Text(if (isRegen) "Running…" else "Run CA AI", fontSize = 12.sp, color = TijoriColors.Text, maxLines = 1)
+                            Text(if (isRegen) "Running…" else "Run Brief", fontSize = 12.sp, color = TijoriColors.Text, maxLines = 1)
                         }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = goalTxt,
+                            onValueChange = { goalTxt = it.filter { ch -> ch.isDigit() } },
+                            label = { Text("Monthly savings goal (Rs., optional)", fontSize = 11.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = tijoriInputColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = { vm.setMonthlySavingsGoal(goalTxt.toDoubleOrNull() ?: 0.0) },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TijoriColors.SegActive, contentColor = TijoriColors.Ink),
+                            modifier = Modifier.height(50.dp)
+                        ) { Text("Save", fontSize = 12.5.sp) }
                     }
 
                     Surface(
@@ -2419,7 +2421,7 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                                     color = TijoriColors.TextBright
                                 )
                                 Text(
-                                    text = "8:30 PM daily SMS/CA + Saturday 7:30 PM tally + 27th monthly CC",
+                                    text = "8:30 PM daily check · 1st of month 9 AM tally · 27th CC reminder",
                                     fontSize = 11.sp,
                                     color = TijoriColors.TextDim
                                 )
@@ -2432,17 +2434,11 @@ fun SecurityAndAiSettingsSheet(vm: TijoriViewModel) {
                             )
                         }
                     }
-                    if (latestPlanModel.isNotBlank()) {
-                        Text("Latest Kitchen AI model: $latestPlanModel", fontSize = 11.sp, color = TijoriColors.KitchenAccent)
-                    }
-                    if (kDiag.isNotBlank()) {
-                        Text("Last Kitchen status: $kDiag", fontSize = 10.5.sp, color = TijoriColors.TextDim)
-                    }
                     if (lastDiag.isNotBlank()) {
-                        Text("Last Finance CA status: $lastDiag", fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                        Text("Last AI status: $lastDiag", fontSize = 10.5.sp, color = TijoriColors.TextDim)
                     }
                     if (lastAuto.isNotBlank()) {
-                        Text("Last auto-analysis: ${lastAuto.take(16).replace("T", " ")} UTC", fontSize = 10.5.sp, color = TijoriColors.TextDim)
+                        Text("Last auto-check: ${lastAuto.take(16).replace("T", " ")} UTC", fontSize = 10.5.sp, color = TijoriColors.TextDim)
                     }
                 }
             }

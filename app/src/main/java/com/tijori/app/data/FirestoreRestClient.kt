@@ -421,7 +421,12 @@ object FirestoreRestClient {
             .url("$BASE/$col/$docId")
             .patch(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
-        http.newCall(req).execute().close()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) {
+                val errBody = try { res.body?.string()?.take(180).orEmpty() } catch (ignored: Exception) { "" }
+                throw RuntimeException("Firestore saveInsightDoc HTTP ${res.code}${if (errBody.isNotBlank()) ": $errBody" else ""}")
+            }
+        }
     }
 
     private fun parseInsightDoc(f: JsonObject, fallbackType: String): AiInsightDoc {
@@ -498,6 +503,21 @@ object FirestoreRestClient {
         )
     }
 
+    internal fun ensureWriteSuccess(opName: String, code: Int, errorBody: String = "", allow404: Boolean = false) {
+        if (code in 200..299 || (allow404 && code == 404)) return
+        val detail = errorBody.take(180).trim()
+        throw RuntimeException("Firestore $opName HTTP $code${if (detail.isNotBlank()) ": $detail" else ""}")
+    }
+
+    private fun executeWrite(opName: String, req: Request, allow404: Boolean = false) {
+        http.newCall(req).execute().use { res ->
+            val err = if (res.isSuccessful || (allow404 && res.code == 404)) "" else {
+                try { res.body?.string().orEmpty() } catch (ignored: Exception) { "" }
+            }
+            ensureWriteSuccess(opName, res.code, err, allow404)
+        }
+    }
+
     fun updateWidgetSummary(summary: BalancesSummary) {
         try {
             val fields = JsonObject().apply {
@@ -511,34 +531,9 @@ object FirestoreRestClient {
                 .url("$BASE/widget/summary")
                 .patch(payload.toString().toRequestBody(JSON_MEDIA))
                 .build()
-            http.newCall(req).execute().close()
+            executeWrite("updateWidgetSummary", req)
         } catch (ignored: Exception) {}
     }
-
-    fun saveKitchenStateJson(jsonBlob: String) {
-        val fields = JsonObject().apply {
-            add("blob", fsStr(jsonBlob))
-            add("updatedAt", fsStr(java.time.Instant.now().toString()))
-        }
-        val payload = JsonObject().apply { add("fields", fields) }
-        val req = Request.Builder()
-            .url("$BASE/kitchen/current")
-            .patch(payload.toString().toRequestBody(JSON_MEDIA))
-            .build()
-        http.newCall(req).execute().close()
-    }
-
-    fun fetchKitchenStateJson(): String? {
-        val req = Request.Builder().url("$BASE/kitchen/current").get().build()
-        http.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) return null
-            val body = res.body?.string().orEmpty()
-            val obj = JsonParser.parseString(body).asJsonObject
-            val f = obj.getAsJsonObject("fields") ?: return null
-            return readStr(f, "blob", "").takeIf { it.isNotBlank() }
-        }
-    }
-
 
     private fun phraseDocId(phraseKey: String): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(phraseKey.toByteArray(Charsets.UTF_8))
@@ -562,7 +557,7 @@ object FirestoreRestClient {
             .url("$BASE/phrase_rules/$docId")
             .patch(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
-        http.newCall(req).execute().close()
+        executeWrite("upsertPhraseRule", req)
     }
 
     fun fetchPhraseRules(): List<PhraseRule> {
@@ -618,13 +613,10 @@ object FirestoreRestClient {
             }
         }
         val gArr = JsonArray().apply { vault.googleKeys.forEach { add(fsStr(it)) } }
-        val kArr = JsonArray().apply { vault.kitchenGeminiKeys.forEach { add(fsStr(it)) } }
         val fields = JsonObject().apply {
             add("apiKeys", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", entriesArr) }) })
             add("googleKeys", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", gArr) }) })
             add("openRouterKey", fsStr(vault.openRouterKey))
-            add("kitchenGeminiKeys", JsonObject().apply { add("arrayValue", JsonObject().apply { add("values", kArr) }) })
-            add("kitchenOpenRouterKey", fsStr(vault.kitchenOpenRouterKey))
             add("updatedAt", fsStr(vault.updatedAt.ifBlank { java.time.Instant.now().toString() }))
         }
         val payload = JsonObject().apply { add("fields", fields) }
@@ -632,7 +624,7 @@ object FirestoreRestClient {
             .url("$BASE/config/ai_keys")
             .patch(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
-        http.newCall(req).execute().close()
+        executeWrite("saveAiKeyVault", req)
     }
 
     fun fetchAiKeyVault(): RemoteAiKeyVault? {
@@ -690,7 +682,7 @@ object FirestoreRestClient {
             .url("$BASE/ca_reports/$safeKey")
             .patch(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
-        http.newCall(req).execute().close()
+        executeWrite("saveCaReportArchive", req)
     }
 
     fun fetchCaReportArchive(): List<Pair<String, String>> {
@@ -722,7 +714,7 @@ object FirestoreRestClient {
             .url("$BASE/config/$docName")
             .patch(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
-        http.newCall(req).execute().close()
+        executeWrite("saveConfigBlob($docName)", req)
     }
 
     fun fetchConfigBlob(docName: String): Pair<String, String>? {

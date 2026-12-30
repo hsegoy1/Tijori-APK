@@ -31,28 +31,22 @@ data class ReceiptScanOutcome(
 )
 
 object AiClient {
-    private const val DEFAULT_GEMINI_KEY = "AQ.Ab8RN6JmuqPFYWKL_lgMKXTka2j76dsdxlC03HR5o0okloP5Xg"
-    private const val DEFAULT_OPENROUTER_KEY = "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"
     private const val OR_URL = "https://openrouter.ai/api/v1/chat/completions"
     private const val XAI_URL = "https://api.x.ai/v1/chat/completions"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val gson = Gson()
     private val chatHistory = mutableListOf<Pair<String, String>>()
+    internal const val NO_KEYS_MSG = "No AI API key configured — add one in Settings → API Keys"
 
     @Volatile private var apiKeyEntries: List<ApiKeyEntry> = emptyList()
     @Volatile private var userGeminiKeys: List<String> = emptyList()
     @Volatile private var userOpenRouterKey: String = ""
-    @Volatile private var kitchenGeminiKeys: List<String> = emptyList()
-    @Volatile private var kitchenOpenRouterKey: String = ""
     @Volatile var lastAnalysisDiagnostic: String = ""
-    @Volatile var lastKitchenDiagnostic: String = ""
 
     fun configureApiKeys(entries: List<ApiKeyEntry>) {
         apiKeyEntries = entries.filter { it.apiKey.isNotBlank() }
         userGeminiKeys = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.GEMINI)
         userOpenRouterKey = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.OPENROUTER).firstOrNull().orEmpty()
-        kitchenGeminiKeys = userGeminiKeys
-        kitchenOpenRouterKey = userOpenRouterKey
     }
 
     fun configureKeys(geminiKeys: List<String>, openRouterKey: String) {
@@ -62,47 +56,30 @@ object AiClient {
 
     fun getEffectiveGeminiKeys(): List<String> {
         val fromPool = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.GEMINI)
-        return when {
-            fromPool.isNotEmpty() -> fromPool
-            userGeminiKeys.isNotEmpty() -> userGeminiKeys
-            else -> listOf(DEFAULT_GEMINI_KEY)
-        }
+        return if (fromPool.isNotEmpty()) fromPool else userGeminiKeys
     }
 
-    fun getEffectiveOpenRouterKey(): String {
+    fun getEffectiveOpenRouterKeys(): List<String> {
         val fromPool = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.OPENROUTER)
-        return fromPool.firstOrNull() ?: userOpenRouterKey.ifBlank { DEFAULT_OPENROUTER_KEY }
+        return if (fromPool.isNotEmpty()) fromPool else listOfNotNull(userOpenRouterKey.takeIf { it.isNotBlank() })
     }
 
-    fun configureKitchenKeys(geminiKeys: List<String>, openRouterKey: String) {
-        kitchenGeminiKeys = geminiKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
-        kitchenOpenRouterKey = openRouterKey.trim()
-    }
-
-    fun getEffectiveKitchenGeminiKeys(): List<String> {
-        val fromPool = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.GEMINI)
-        return if (fromPool.isNotEmpty()) fromPool
-        else AiModelRouter.buildUnifiedGeminiPool(kitchenGeminiKeys, userGeminiKeys, DEFAULT_GEMINI_KEY)
-    }
-
-    fun getEffectiveKitchenOpenRouterKeys(): List<String> {
-        val fromPool = AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.OPENROUTER)
-        return if (fromPool.isNotEmpty()) fromPool
-        else AiModelRouter.buildUnifiedOpenRouterPool(kitchenOpenRouterKey, userOpenRouterKey, DEFAULT_OPENROUTER_KEY)
-    }
+    fun getEffectiveOpenRouterKey(): String =
+        getEffectiveOpenRouterKeys().firstOrNull().orEmpty()
 
     fun getEffectiveXaiKeys(): List<String> =
         AiModelRouter.poolEnabledKeysByProvider(apiKeyEntries, ApiProvider.XAI)
 
-    fun getEffectiveKitchenOpenRouterKey(): String =
-        getEffectiveKitchenOpenRouterKeys().firstOrNull().orEmpty()
+    fun hasAnyApiKey(): Boolean =
+        getEffectiveGeminiKeys().isNotEmpty() || getEffectiveOpenRouterKeys().isNotEmpty() || getEffectiveXaiKeys().isNotEmpty()
 
     fun getUnifiedKeyPoolSummary(): String {
-        val g = getEffectiveKitchenGeminiKeys().size
-        val o = getEffectiveKitchenOpenRouterKeys().size
+        val g = getEffectiveGeminiKeys().size
+        val o = getEffectiveOpenRouterKeys().size
         val x = getEffectiveXaiKeys().size
+        if (g == 0 && o == 0 && x == 0) return "0 keys added"
         return buildList {
-            add("$g Gemini")
+            if (g > 0) add("$g Gemini")
             if (o > 0) add("$o OpenRouter")
             if (x > 0) add("$x xAI")
         }.joinToString(" · ") + " enabled"
@@ -116,7 +93,7 @@ object AiClient {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    // Fast interactive client for Kitchen Chat & Cook Mode voice so dead/stalled models fail over in ~20s instead of 4 minutes
+    // Fast interactive client with bounded deadlines so dead/stalled models fail over quickly
     private val chatHttp: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -932,13 +909,6 @@ object AiClient {
         return null
     }
 
-    internal data class KitchenAiCallResult(
-        val text: String?,
-        val modelLabel: String,
-        val provider: String,
-        val diagnostic: String
-    )
-
     private fun callXai(
         apiKey: String,
         model: String,
@@ -1096,125 +1066,11 @@ object AiClient {
         }
     }
 
-    internal fun callKitchenWithPriority(
-        systemText: String?,
-        userText: String,
-        imageB64: String?,
-        expectJson: Boolean,
-        maxTokens: Int,
-        isVision: Boolean,
-        thinkingLevel: String? = null,
-        audioB64: String? = null,
-        audioMimeType: String = "audio/mp4",
-        imageB64List: List<String> = emptyList(),
-        useFastTimeout: Boolean = false,
-        chainOverride: List<Pair<String, String>>? = null,
-        responseSchema: JsonObject? = null,
-        totalDeadlineMs: Long? = null,
-        maxAttempts: Int = Int.MAX_VALUE
-    ): KitchenAiCallResult {
-        val hasMedia = isVision || !imageB64.isNullOrBlank() || imageB64List.any { it.isNotBlank() } || !audioB64.isNullOrBlank()
-        val chain = chainOverride ?: if (hasMedia) AiModelRouter.KITCHEN_MULTIMODAL_CHAIN else AiModelRouter.KITCHEN_FLAGSHIP_CHAIN
-        val candidates = AiModelRouter.buildKitchenPriorityPlan(
-            geminiPool = getEffectiveKitchenGeminiKeys(),
-            openRouterPool = getEffectiveKitchenOpenRouterKeys(),
-            chain = chain,
-            xaiPool = getEffectiveXaiKeys(),
-            hasMedia = hasMedia
-        ).take(maxAttempts)
-
-        val startMs = System.currentTimeMillis()
-        val deadline = totalDeadlineMs?.let { startMs + it }
-        val trace = mutableListOf<String>()
-        var lastDiag = "No API keys available"
-
-        for (cand in candidates) {
-            val clientOverride = if (deadline != null) {
-                val left = deadline - System.currentTimeMillis()
-                if (left < 3_000L) break
-                val attemptTimeout = minOf(left, if (hasMedia) 22_000L else 14_000L)
-                chatHttp.newBuilder()
-                    .callTimeout(attemptTimeout, TimeUnit.MILLISECONDS)
-                    .build()
-            } else null
-
-            val effThinking = if (cand.provider == "gemini" && AiModelRouter.supportsThinkingConfig(cand.model)) thinkingLevel else null
-            val (text, diag) = callSingleCandidate(
-                cand = cand,
-                systemText = systemText,
-                userText = userText,
-                imageB64 = imageB64,
-                expectJson = expectJson,
-                maxTokens = maxTokens,
-                thinkingLevel = effThinking,
-                audioB64 = audioB64,
-                audioMimeType = audioMimeType,
-                imageB64List = imageB64List,
-                useFastTimeout = useFastTimeout,
-                responseSchema = if (cand.provider == "gemini") responseSchema else null,
-                clientOverride = clientOverride
-            )
-            if (!text.isNullOrBlank()) {
-                AiModelRouter.recordLastWorking(hasMedia, cand.provider, cand.apiKey, cand.model)
-                val label = cand.model.substringAfterLast("/").removeSuffix(":free")
-                val fmt = AiModelRouter.formatDiagnostic(label, chain.first().second, effThinking, trace, cand.keyIndex)
-                lastKitchenDiagnostic = fmt
-                return KitchenAiCallResult(text = text, modelLabel = label, provider = cand.provider, diagnostic = fmt)
-            }
-            val cleanModel = cand.model.substringAfterLast("/").removeSuffix(":free")
-            val shortErr = when {
-                diag.contains("429") -> "429"
-                diag.contains("404") -> "404"
-                diag.contains("401") || diag.contains("403") -> "auth"
-                diag.contains("503") -> "503"
-                diag.contains("timeout", ignoreCase = true) -> "timeout"
-                else -> diag.take(28)
-            }
-            trace.add("$cleanModel [$shortErr]")
-            lastDiag = diag
-        }
-        val elapsedSec = ((System.currentTimeMillis() - startMs) / 1000L).coerceAtLeast(1L)
-        val summary = if (deadline != null && trace.isNotEmpty()) {
-            "Timed out after ${elapsedSec}s — tried: ${trace.joinToString(", ")}"
-        } else {
-            trace.joinToString(" | ").take(240).ifBlank { lastDiag }
-        }
-        lastKitchenDiagnostic = summary
-        return KitchenAiCallResult(text = null, modelLabel = "", provider = "", diagnostic = summary)
-    }
-
-    internal fun callKitchenModel(
-        provider: String,
-        model: String,
-        systemText: String?,
-        userText: String,
-        imageB64: String?,
-        expectJson: Boolean,
-        maxTokens: Int,
-        thinkingLevel: String? = null
-    ): Pair<String?, String> {
-        val candidates = AiModelRouter.buildKitchenPriorityPlan(
-            geminiPool = getEffectiveKitchenGeminiKeys(),
-            openRouterPool = getEffectiveKitchenOpenRouterKeys(),
-            chain = listOf(provider to model)
-        )
-        var lastDiag = "no keys available"
-        for (cand in candidates) {
-            val (text, diag) = callSingleCandidate(cand, systemText, userText, imageB64, expectJson, maxTokens, thinkingLevel)
-            if (!text.isNullOrBlank()) return text to diag
-            lastDiag = diag
-        }
-        return null to lastDiag
-    }
-
-    internal fun parseJsonObjectShared(raw: String): JsonObject? = parseJsonObject(raw)
-
-
     // ═══════════════════════════════════════════════════════════════
     // STAGE 4: BATCHED LLM CATEGORY CLASSIFIER (gemini-3.5-flash-lite)
     // ═══════════════════════════════════════════════════════════════
     fun classifyPendingPhrasesBatch(batch: List<BatchClassifyItem>): List<BatchClassifyOutcome> {
-        if (batch.isEmpty()) return emptyList()
+        if (batch.isEmpty() || !hasAnyApiKey()) return emptyList()
         val userPrompt = CategoryBatchClassifier.buildUserPrompt(batch)
         for ((provider, model) in FAST_ENTRY_CHAIN) {
             try {
@@ -1243,17 +1099,20 @@ object AiClient {
         entries: List<Entry>,
         dismissedKinds: Set<FactKind> = emptySet()
     ): AnalystV2Doc {
-        // Quiet day: zero LLM call!
         if (bundle.isQuietDay) {
-            lastAnalysisDiagnostic = "Quiet day · skipped LLM (offline template)"
+            lastAnalysisDiagnostic = "Quiet day · skipped AI (offline summary)"
+            return AnalystV2.buildTemplateFallback(bundle)
+        }
+        if (!hasAnyApiKey()) {
+            lastAnalysisDiagnostic = NO_KEYS_MSG
             return AnalystV2.buildTemplateFallback(bundle)
         }
 
         val trace = mutableListOf<String>()
         for ((provider, model) in DEEP_ANALYSIS_CHAIN) {
             val label = model.substringAfterLast("/").removeSuffix(":free")
-            val thinkLvl = if (provider == "gemini" && model.startsWith("gemini-4")) "HIGH" else null
-            val maxTok = if (provider == "gemini") 65536 else 8192
+            val thinkLvl = if (provider == "gemini" && AiModelRouter.supportsThinkingConfig(model)) "LOW" else null
+            val maxTok = if (provider == "gemini") 4096 else 4096
 
             var retryFeedback: String? = null
             for (attempt in 0..1) {
@@ -1297,16 +1156,16 @@ object AiClient {
             }
         }
 
-        // Deterministic offline template fallback if every model fails or rejects validation
-        lastAnalysisDiagnostic = "template fallback · ${trace.joinToString(" | ")}".take(320)
+        lastAnalysisDiagnostic = "offline fallback · ${trace.joinToString(" | ")}".take(320)
         return AnalystV2.buildTemplateFallback(bundle)
     }
 
     // ═══════════════════════════════════════════════════════════════
-    // WEEKLY TALLY AI DETECTIVE (Runs ONLY on unmatched leftovers, masked!)
+    // MONTHLY TALLY DETECTIVE (Runs ONLY on unmatched leftovers, masked, 40s deadline!)
     // ═══════════════════════════════════════════════════════════════
     fun runTallyDetective(session: TallySessionResult): List<AiDetectiveProposal>? {
         if (session.missingInTijori.isEmpty() && session.missingOnStatement.isEmpty()) return emptyList()
+        if (!hasAnyApiKey()) return null
 
         val stmtLines = session.missingInTijori.take(20).joinToString("\n") { r ->
             val masked = SmsBankParser.maskSensitiveDigits(r.description)
@@ -1318,13 +1177,13 @@ object AiClient {
         }.ifBlank { "(none)" }
 
         val prompt = """
-            You are Tijori's reconciliation detective inspecting ONLY the unmatched leftovers from a weekly bank/wallet tally in Nepal.
-            Never invent transactions. Look one by one for:
-            - LINK_PAIR: a statement row that likely matches a Tijori entry despite small fee/rounding/date difference
+            You are Tijori's reconciliation helper inspecting ONLY the unmatched leftovers from a monthly bank/wallet statement check in Nepal.
+            Use plain everyday English. Never invent transactions. Look one by one for:
+            - LINK_PAIR: a statement row that likely matches a Tijori entry despite a small fee/rounding/date difference
             - MISSING_IN_TIJORI: a real statement expense/fee the user forgot to log
             - LIKELY_DUPLICATE: an entry logged twice in Tijori when bank debited once
             - WRONG_ACCOUNT: an entry in Tijori Bank that might actually be Credit Card or another wallet
-            - WALLET_FLOAT: an internal wallet/bank transfer or float
+            - WALLET_FLOAT: an internal wallet/bank transfer between own accounts
 
             UNMATCHED STATEMENT ROWS:
             $stmtLines
@@ -1333,48 +1192,38 @@ object AiClient {
             $entryLines
 
             Respond ONLY with valid JSON:
-            {"proposals":[{"kind":"LINK_PAIR|MISSING_IN_TIJORI|LIKELY_DUPLICATE|WRONG_ACCOUNT|WALLET_FLOAT","statementRowId":"id or null","entryId":"id or null","title":"short <=45 chars","detail":"1 concise sentence","suggestedAmount":null}]}
+            {"proposals":[{"kind":"LINK_PAIR|MISSING_IN_TIJORI|LIKELY_DUPLICATE|WRONG_ACCOUNT|WALLET_FLOAT","statementRowId":"id or null","entryId":"id or null","title":"short <=45 chars","detail":"1 concise plain-English sentence","suggestedAmount":null}]}
         """.trimIndent()
 
         val heavyPlan = AiModelRouter.buildHeavyPlan(getEffectiveGeminiKeys(), getEffectiveOpenRouterKey())
+        val deadline = System.currentTimeMillis() + 40_000L
         for (cand in heavyPlan) {
+            val left = deadline - System.currentTimeMillis()
+            if (left < 3_000L) break
+            val attemptClient = chatHttp.newBuilder()
+                .callTimeout(minOf(left, 18_000L), TimeUnit.MILLISECONDS)
+                .build()
             try {
                 val isGem = cand.provider == "gemini"
-                val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "HIGH" else null
-                val maxTok = if (isGem) 32768 else 8192
-                val (raw, diag) = if (isGem) {
-                    callGemini(
-                        apiKey = cand.apiKey,
-                        model = cand.model,
-                        systemText = "You are a Personal Chartered Accountant reconciling unmatched Nepali bank/wallet statement lines against ledger entries into strict JSON.",
-                        userText = prompt,
-                        imageB64 = null,
-                        expectJson = true,
-                        maxTokens = maxTok,
-                        thinkingLevel = thinkLvl
-                    )
-                } else {
-                    callOpenRouter(
-                        apiKey = cand.apiKey,
-                        model = cand.model,
-                        systemText = "You are a Personal Chartered Accountant reconciling unmatched Nepali bank/wallet statement lines against ledger entries into strict JSON.",
-                        userText = prompt,
-                        imageB64 = null,
-                        expectJson = true,
-                        maxTokens = maxTok
-                    )
-                }
-                if (raw.isNullOrBlank()) {
-                    if (isGem && diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
-                    else if (isGem && diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
-                    continue
-                }
-                if (isGem) AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
-                lastAnalysisDiagnostic = "${cand.model.substringAfterLast("/").removeSuffix(":free")}${if (cand.keyIndex >= 0) " [Key #${cand.keyIndex + 1}]" else ""} · tally OK"
+                val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "LOW" else null
+                val maxTok = if (isGem) 4096 else 4096
+                val (raw, diag) = callSingleCandidate(
+                    cand = cand,
+                    systemText = "You match unmatched Nepali bank and wallet statement lines against ledger entries into strict JSON using plain English.",
+                    userText = prompt,
+                    imageB64 = null,
+                    expectJson = true,
+                    maxTokens = maxTok,
+                    thinkingLevel = thinkLvl,
+                    useFastTimeout = true,
+                    clientOverride = attemptClient
+                )
                 if (raw.isNullOrBlank()) continue
                 val obj = parseJsonObject(raw) ?: continue
                 val arr = obj.getAsJsonArray("proposals") ?: continue
-                val out = arr.mapNotNull { el ->
+                AiModelRouter.recordLastWorking(false, cand.provider, cand.apiKey, cand.model)
+                lastAnalysisDiagnostic = "${cand.model.substringAfterLast("/").removeSuffix(":free")}${if (cand.keyIndex >= 0) " [Key #${cand.keyIndex + 1}]" else ""} · tally OK ($diag)"
+                return arr.mapNotNull { el ->
                     val o = try { el.asJsonObject } catch (ignored: Exception) { return@mapNotNull null }
                     val kind = o.get("kind")?.asString?.trim()?.uppercase().orEmpty()
                     val title = o.get("title")?.asString?.trim().orEmpty()
@@ -1388,7 +1237,6 @@ object AiClient {
                         suggestedAmount = o.get("suggestedAmount")?.takeIf { !it.isJsonNull }?.asDouble
                     )
                 }
-                return out
             } catch (ignored: Exception) {}
         }
         return null
@@ -1396,7 +1244,7 @@ object AiClient {
 
 
     // ═══════════════════════════════════════════════════════════════
-    // PERSONAL CA / ECONOMIST REPORT (Strictly Heavy Tier: Helium / Hydrogen / Nemotron)
+    // PLAIN-ENGLISH MONEY COACH REPORT (Heavy Tier, thinkingLevel=LOW, 30s deadline)
     // ═══════════════════════════════════════════════════════════════
     fun generateCaReport(
         bundle: FactsBundle,
@@ -1406,48 +1254,48 @@ object AiClient {
         archivedHistory: List<CaReportDoc> = emptyList(),
         upcomingRadarLine: String = ""
     ): CaReportDoc? {
+        if (!hasAnyApiKey()) {
+            lastAnalysisDiagnostic = NO_KEYS_MSG
+            return null
+        }
         val userPrompt = CaAnalystEngine.buildUserPrompt(bundle, entries, unmatchedSmsCount, bankFeesInWindow, archivedHistory, upcomingRadarLine)
         val plan = AiModelRouter.buildHeavyPlan(getEffectiveGeminiKeys(), getEffectiveOpenRouterKey())
         val trace = mutableListOf<String>()
+        val deadline = System.currentTimeMillis() + 30_000L
 
         for (cand in plan) {
+            val left = deadline - System.currentTimeMillis()
+            if (left < 3_000L) {
+                trace.add("deadline reached")
+                break
+            }
+            val attemptClient = chatHttp.newBuilder()
+                .callTimeout(minOf(left, 15_000L), TimeUnit.MILLISECONDS)
+                .build()
             val label = cand.model.substringAfterLast("/").removeSuffix(":free")
             val isGem = cand.provider == "gemini"
-            val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "HIGH" else null
-            val maxTok = if (isGem) 65536 else 8192
+            val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "LOW" else null
+            val maxTok = if (isGem) 4096 else 8192
             try {
-                val (raw, diag) = if (isGem) {
-                    callGemini(
-                        apiKey = cand.apiKey,
-                        model = cand.model,
-                        systemText = CaAnalystEngine.SYSTEM_PROMPT,
-                        userText = userPrompt,
-                        imageB64 = null,
-                        expectJson = true,
-                        maxTokens = maxTok,
-                        thinkingLevel = thinkLvl,
-                        responseSchema = CaAnalystEngine.buildGeminiResponseSchema()
-                    )
-                } else {
-                    callOpenRouter(
-                        apiKey = cand.apiKey,
-                        model = cand.model,
-                        systemText = CaAnalystEngine.SYSTEM_PROMPT,
-                        userText = userPrompt,
-                        imageB64 = null,
-                        expectJson = true,
-                        maxTokens = maxTok
-                    )
-                }
+                val (raw, diag) = callSingleCandidate(
+                    cand = cand,
+                    systemText = CaAnalystEngine.SYSTEM_PROMPT,
+                    userText = userPrompt,
+                    imageB64 = null,
+                    expectJson = true,
+                    maxTokens = maxTok,
+                    thinkingLevel = thinkLvl,
+                    useFastTimeout = true,
+                    responseSchema = if (isGem) CaAnalystEngine.buildGeminiResponseSchema() else null,
+                    clientOverride = attemptClient
+                )
                 if (raw.isNullOrBlank()) {
-                    if (isGem && diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
-                    else if (isGem && diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
                     trace.add("$label${if (cand.keyIndex >= 0) "#${cand.keyIndex + 1}" else ""}: $diag")
                     continue
                 }
                 val parsed = CaAnalystEngine.parseResponse(raw, bundle, label, cand.keyIndex)
                 if (parsed != null) {
-                    if (isGem) AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
+                    AiModelRouter.recordLastWorking(false, cand.provider, cand.apiKey, cand.model)
                     lastAnalysisDiagnostic = AiModelRouter.formatDiagnostic(
                         usedModel = label,
                         primaryModel = AiModelRouter.PRIMARY_ANALYST_MODEL,
@@ -1463,18 +1311,19 @@ object AiClient {
                 trace.add("$label: ${e.message ?: "error"}")
             }
         }
-        lastAnalysisDiagnostic = "heavy models unavailable · ${trace.joinToString(" | ")}".take(320)
+        lastAnalysisDiagnostic = "AI busy · ${trace.joinToString(" | ")}".take(320)
         return null
     }
 
     // ═══════════════════════════════════════════════════════════════
-    // AUTONOMOUS DAILY SMS TALLY DETECTIVE (Strictly Heavy Tier: Helium / Hydrogen / Nemotron)
+    // AUTONOMOUS DAILY SMS CHECK (Heavy Tier, thinkingLevel=LOW, 30s deadline)
     // ═══════════════════════════════════════════════════════════════
     fun runDailySmsDetective(
         unmatchedAlerts: List<ParsedSmsAlert>,
         recentEntries: List<Entry>
     ): List<AiDetectiveProposal>? {
         if (unmatchedAlerts.isEmpty()) return emptyList()
+        if (!hasAnyApiKey()) return null
         val smsLines = unmatchedAlerts.take(15).joinToString("\n") { a ->
             "${a.id}|${a.sender}|${a.account}|${a.date} ${a.timeLabel}|${a.direction}|Rs.${a.amount}|${a.merchant}"
         }
@@ -1486,10 +1335,10 @@ object AiClient {
             }.ifBlank { "(none)" }
 
         val prompt = """
-            You are Tijori's Personal CA reviewing today's UNMATCHED Bank & Credit Card SMS alerts against recent ledger entries.
+            You are Tijori's plain-English helper reviewing today's UNMATCHED Bank & Credit Card SMS alerts against recent ledger entries.
             Check each SMS alert one by one:
             - MISSING_IN_TIJORI: real unlogged card swipe, QR payment, or direct eSewa payment that needs logging
-            - LINK_PAIR: SMS likely corresponds to an existing entry with a small fee/rounding/account difference
+            - LINK_PAIR: SMS likely matches an existing entry with a small fee/rounding/account difference
             - LIKELY_DUPLICATE: alert already covered or duplicated
 
             UNMATCHED SMS ALERTS:
@@ -1499,28 +1348,35 @@ object AiClient {
             $entryLines
 
             Respond ONLY with valid JSON:
-            {"proposals":[{"kind":"MISSING_IN_TIJORI|LINK_PAIR|LIKELY_DUPLICATE","statementRowId":"sms_id","entryId":"entry_id or null","title":"short <=45 chars","detail":"1 concise sentence explaining what needs action","suggestedAmount":null}]}
+            {"proposals":[{"kind":"MISSING_IN_TIJORI|LINK_PAIR|LIKELY_DUPLICATE","statementRowId":"sms_id","entryId":"entry_id or null","title":"short <=45 chars","detail":"1 concise plain-English sentence explaining what needs action","suggestedAmount":null}]}
         """.trimIndent()
 
         val plan = AiModelRouter.buildHeavyPlan(getEffectiveGeminiKeys(), getEffectiveOpenRouterKey())
+        val deadline = System.currentTimeMillis() + 30_000L
         for (cand in plan) {
+            val left = deadline - System.currentTimeMillis()
+            if (left < 3_000L) break
+            val attemptClient = chatHttp.newBuilder()
+                .callTimeout(minOf(left, 15_000L), TimeUnit.MILLISECONDS)
+                .build()
             val isGem = cand.provider == "gemini"
-            val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "HIGH" else null
-            val maxTok = if (isGem) 16384 else 6000
+            val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "LOW" else null
+            val maxTok = if (isGem) 4096 else 4096
             try {
-                val (raw, diag) = if (isGem) {
-                    callGemini(cand.apiKey, cand.model, "You audit unmatched Nepali bank & credit card SMS alerts into strict JSON.", prompt, null, true, maxTok, thinkLvl)
-                } else {
-                    callOpenRouter(cand.apiKey, cand.model, "You audit unmatched Nepali bank & credit card SMS alerts into strict JSON.", prompt, null, true, maxTok)
-                }
-                if (raw.isNullOrBlank()) {
-                    if (isGem && diag.startsWith("HTTP 429")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 429)
-                    else if (isGem && diag.startsWith("HTTP 503")) AiModelRouter.recordServerRateLimit(cand.keyIndex, cand.model, 503)
-                    continue
-                }
+                val (raw, _) = callSingleCandidate(
+                    cand = cand,
+                    systemText = "You check unmatched Nepali bank & credit card SMS alerts into strict JSON using plain English.",
+                    userText = prompt,
+                    imageB64 = null,
+                    expectJson = true,
+                    maxTokens = maxTok,
+                    thinkingLevel = thinkLvl,
+                    useFastTimeout = true,
+                    clientOverride = attemptClient
+                )
+                if (raw.isNullOrBlank()) continue
                 val obj = parseJsonObject(raw) ?: continue
                 val arr = obj.getAsJsonArray("proposals") ?: continue
-                if (isGem) AiModelRouter.recordCallSuccess(cand.keyIndex, cand.model)
                 return arr.mapNotNull { el ->
                     val o = try { el.asJsonObject } catch (ignored: Exception) { return@mapNotNull null }
                     val kind = o.get("kind")?.asString?.trim()?.uppercase().orEmpty()
@@ -1545,6 +1401,7 @@ object AiClient {
      * Parses a Nabil Credit Card statement image/screenshot into a ParsedStatement using fast vision.
      */
     fun parseNabilCcImage(imagePath: String, fileName: String): ParsedStatement? {
+        if (!hasAnyApiKey()) return null
         val b64 = compressReceiptToBase64(imagePath, maxSide = 1600, quality = 85)
         val prompt = """
             Extract this Nabil Bank Credit Card Statement into strict JSON.
@@ -1628,7 +1485,7 @@ object AiClient {
     )
 
     /**
-     * Manual, concise, formal AI review for a single spending category and date range.
+     * Manual, concise, plain-English AI review for a single spending category and date range.
      */
     fun analyzeCategorySpend(
         category: String,
@@ -1637,6 +1494,7 @@ object AiClient {
         items: List<FinanceEngine.CategorySpendItem>
     ): Result<CategoryAiSummary> {
         if (items.isEmpty()) return Result.failure(IllegalArgumentException("No transactions in this category."))
+        if (!hasAnyApiKey()) return Result.failure(IllegalStateException(NO_KEYS_MSG))
         val txLines = items.take(40).joinToString("\n") { it ->
             val sub = it.subcategory.takeIf { s -> s.isNotBlank() && s != category }?.let { s -> " [$s]" } ?: ""
             val src = if (it.isBranch && it.parentNote.isNotBlank()) " (${it.parentNote.take(24)})" else ""

@@ -1127,4 +1127,257 @@ object FinanceEngine {
         return Upcoming14DayRadar(total, items, line)
     }
 
+    data class MoneyWidgetState(
+        val hidden: Boolean,
+        val yoursAfterDuesText: String,
+        val rentText: String,
+        val cardText: String,
+        val privacyButtonLabel: String,
+        val freeCash: Double,
+        val unpaidRent: Double,
+        val cardDue: Double
+    )
+
+    fun mapMoneyWidgetState(
+        entries: List<Entry>,
+        rentLedger: RentLedger,
+        hidden: Boolean,
+        today: LocalDate = LocalDate.now()
+    ): MoneyWidgetState {
+        if (hidden) {
+            return MoneyWidgetState(
+                hidden = true,
+                yoursAfterDuesText = "••••••",
+                rentText = "Rent ••••",
+                cardText = "Card ••••",
+                privacyButtonLabel = "Show",
+                freeCash = 0.0,
+                unpaidRent = 0.0,
+                cardDue = 0.0
+            )
+        }
+        val summary = computeSummary(entries, rentLedger, today)
+        val rentDue = summary.unpaidRent
+        val cardDue = summary.ccDue
+        val rentTxt = if (rentDue > 0.5) "Rent ${fmtRs(rentDue, false)}" else "Rent clear"
+        val cardTxt = if (cardDue > 0.5) "Card ${fmtRs(cardDue, false)}" else "Card clear"
+        return MoneyWidgetState(
+            hidden = false,
+            yoursAfterDuesText = fmtRs(summary.freeCash, false),
+            rentText = rentTxt,
+            cardText = cardTxt,
+            privacyButtonLabel = "Hide",
+            freeCash = summary.freeCash,
+            unpaidRent = rentDue,
+            cardDue = cardDue
+        )
+    }
+
+    data class DrainItem(
+        val label: String,
+        val amount: Double,
+        val count: Int
+    )
+
+    data class HumanKpis(
+        val safeSpendTotal: Double,
+        val safeSpendPerDay: Double,
+        val daysLeftInMonth: Int,
+        val monthlySavingsGoal: Double,
+        val upcomingBillsThisMonth: Double,
+        val paceLabel: String,
+        val paceDeltaRs: Double?,
+        val paceIsGood: Boolean,
+        val fixedSpend: Double,
+        val everydaySpend: Double,
+        val oneOffSpend: Double,
+        val monthSpendTotal: Double,
+        val monthIncome: Double,
+        val savedRs: Double,
+        val savingsRatePct: Int?,
+        val eatingOutSpend: Double,
+        val eatingOutCount: Int,
+        val groceriesSpend: Double,
+        val groceriesCount: Int,
+        val topDrains: List<DrainItem>,
+        val feeTotalRs: Double,
+        val feeCount: Int,
+        val smallRepeatTotalRs: Double,
+        val smallRepeatCount: Int,
+        val smallRepeatTopLabel: String
+    )
+
+    private val FEE_NOTE_WORDS = listOf(
+        "fee", "charge", "chg", "ibft", "asba", "tds", "commission", "service chg", "sms fee", "card fee", "annual fee"
+    )
+
+    fun isFeeOrChargeEntry(e: Entry): Boolean {
+        if (e.categoryId == "admin_learning.fees_docs") return true
+        if (e.subcategory.equals("Fees and documents", ignoreCase = true)) return true
+        val n = e.note.lowercase(Locale.US)
+        return FEE_NOTE_WORDS.any { w ->
+            if (w.length <= 3) Regex("\\b${Regex.escape(w)}\\b").containsMatchIn(n) else n.contains(w)
+        }
+    }
+
+    fun computeHumanKpis(
+        entries: List<Entry>,
+        rentLedger: RentLedger? = null,
+        recurringBills: List<RecurringBill> = emptyList(),
+        monthlySavingsGoal: Double = 0.0,
+        today: LocalDate = LocalDate.now()
+    ): HumanKpis {
+        val summary = computeSummary(entries, rentLedger, today)
+        val deduped = dedupeSplitGroups(entries)
+        val allExp = deduped.filter { it.type == "expense" || it.type == "split" }
+        val todayStr = today.toString()
+        val mStart = today.withDayOfMonth(1)
+        val mStartStr = mStart.toString()
+        val daysLeftInclusive = (today.lengthOfMonth() - today.dayOfMonth + 1).coerceAtLeast(1)
+
+        // 1. Daily Safe Spend (free cash minus remaining recurring bills due this month minus savings goal)
+        val curMonthExp = allExp.filter { it.date in mStartStr..todayStr }
+        val paidNotesAndSubs = curMonthExp.map { "${it.note} ${it.subcategory}".lowercase(Locale.US) }
+        val upcomingBillsThisMonth = round(
+            recurringBills.filter { bill ->
+                bill.dueDay >= today.dayOfMonth &&
+                    bill.dueDay <= today.lengthOfMonth() &&
+                    paidNotesAndSubs.none { txt ->
+                        val bKey = bill.name.lowercase(Locale.US).trim()
+                        bKey.length >= 3 && txt.contains(bKey)
+                    }
+            }.sumOf { it.amountRs } * 100.0
+        ) / 100.0
+
+        val goal = monthlySavingsGoal.coerceAtLeast(0.0)
+        val safePool = round((summary.freeCash - upcomingBillsThisMonth - goal) * 100.0) / 100.0
+        val safePerDay = round((safePool / daysLeftInclusive.toDouble()) * 100.0) / 100.0
+
+        // 2. 3-Bucket Money Split (Fixed · Everyday · One-Offs) + Savings Rate
+        val earliestExpDate = allExp.minOfOrNull { it.date }?.let {
+            try { LocalDate.parse(it) } catch (ignored: Exception) { null }
+        }
+        val historyDays = if (earliestExpDate != null) {
+            java.time.temporal.ChronoUnit.DAYS.between(earliestExpDate, today).coerceAtLeast(0L)
+        } else 0L
+        val nonOneOffCats = setOf("Housing & Utilities", "Home and bills", "Groceries", "Home food", "Finance & Fees")
+        val recent42Start = today.minusDays(42).toString()
+        val counts42 = allExp.filter { it.date in recent42Start..todayStr && it.note.isNotBlank() }
+            .groupBy { it.note.trim().lowercase(Locale.US) }
+            .mapValues { it.value.size }
+        val medianExp = computeMedian(allExp.map { it.amount })
+        val oneOffThreshold = max(2000.0, medianExp * 3.0)
+
+        val fixedList = mutableListOf<Entry>()
+        val oneOffList = mutableListOf<Entry>()
+        val everydayList = mutableListOf<Entry>()
+        for (e in curMonthExp) {
+            val isFixed = isFixedOrRentExpense(e) ||
+                e.categoryId in setOf("home_bills.rent", "home_bills.utilities", "home_bills.internet_mobile", "home_bills.household")
+            val noteKey = e.note.trim().lowercase(Locale.US)
+            val isOneOff = !isFixed &&
+                e.category !in nonOneOffCats &&
+                e.amount >= oneOffThreshold &&
+                (historyDays < 42L || noteKey.isBlank() || (counts42[noteKey] ?: 1) <= 1) &&
+                e.amount >= 3000.0
+            when {
+                isFixed -> fixedList.add(e)
+                isOneOff -> oneOffList.add(e)
+                else -> everydayList.add(e)
+            }
+        }
+        val fixedSpend = round(fixedList.sumOf { it.amount } * 100.0) / 100.0
+        val oneOffSpend = round(oneOffList.sumOf { it.amount } * 100.0) / 100.0
+        val everydaySpend = round(everydayList.sumOf { it.amount } * 100.0) / 100.0
+        val monthSpendTotal = round((fixedSpend + oneOffSpend + everydaySpend) * 100.0) / 100.0
+        val monthIncome = round(summary.monthIncome * 100.0) / 100.0
+        val savedRs = round((monthIncome - monthSpendTotal) * 100.0) / 100.0
+        val savingsRatePct = if (monthIncome > 0.5) round((savedRs / monthIncome) * 100.0).toInt() else null
+
+        // 3. Same-Day Pace vs Last Month (everyday spend, comparing Day 1..dom vs prev month Day 1..min(dom, len))
+        val prevM = today.minusMonths(1)
+        val prevStartStr = prevM.withDayOfMonth(1).toString()
+        val prevEndStr = prevM.withDayOfMonth(kotlin.math.min(today.dayOfMonth, prevM.lengthOfMonth())).toString()
+        val prevWindowExp = allExp.filter { it.date in prevStartStr..prevEndStr && !isFixedOrRentExpense(it) }
+        val prevDaysLogged = prevWindowExp.map { it.date }.toSet().size
+        val curEverydayComparable = round(curMonthExp.filter { !isFixedOrRentExpense(it) && it !in oneOffList }.sumOf { it.amount } * 100.0) / 100.0
+        val prevSum = round(prevWindowExp.sumOf { it.amount } * 100.0) / 100.0
+        val minDaysNeeded = kotlin.math.min(3, max(1, today.dayOfMonth / 5))
+        val (paceLabel, paceDeltaRs, paceIsGood) = if (prevDaysLogged >= minDaysNeeded && prevSum > 0.5) {
+            val diff = round((curEverydayComparable - prevSum) * 100.0) / 100.0
+            when {
+                diff < -50.0 -> Triple("${fmtRs(abs(diff), false)} less than this point last month ✓", diff, true)
+                diff > 50.0 -> Triple("${fmtRs(diff, false)} ahead of this point last month", diff, false)
+                else -> Triple("Right on pace with last month", diff, true)
+            }
+        } else {
+            Triple("Needs a bit more last-month data to compare", null, true)
+        }
+
+        // 4. Food Spend Split & Top 3 Money Drains
+        val eatingOutList = curMonthExp.filter { CategoryEngine.isEatingOut(it) }
+        val groceriesList = curMonthExp.filter { CategoryEngine.isHomeFood(it) }
+        val eatingOutSpend = round(eatingOutList.sumOf { it.amount } * 100.0) / 100.0
+        val groceriesSpend = round(groceriesList.sumOf { it.amount } * 100.0) / 100.0
+
+        val topDrains = computeCategoryBreakdown(entries, "M", today)
+            .take(3)
+            .map { (cat, amt) ->
+                val cnt = curMonthExp.count { e ->
+                    if (!e.lineItems.isNullOrEmpty()) e.lineItems.any { it.category == cat }
+                    else e.category == cat
+                }
+                DrainItem(label = cat, amount = round(amt * 100.0) / 100.0, count = cnt)
+            }
+
+        // 5. Quiet Fee & Repeat Leak Counter (last 30 days)
+        val last30Start = today.minusDays(29).toString()
+        val exp30 = allExp.filter { it.date in last30Start..todayStr }
+        val feeEntries = exp30.filter { isFeeOrChargeEntry(it) }
+        val feeTotalRs = round(feeEntries.sumOf { it.amount } * 100.0) / 100.0
+        val feeCount = feeEntries.size
+
+        val repeatLeakGroups = exp30.filter {
+            !isFeeOrChargeEntry(it) &&
+                !isFixedOrRentExpense(it) &&
+                !CategoryEngine.isHomeFood(it) &&
+                it.note.isNotBlank() &&
+                it.amount <= 1000.0
+        }.groupBy { it.note.trim().lowercase(Locale.US) }
+            .values
+            .filter { it.size >= 3 }
+            .sortedByDescending { g -> g.sumOf { it.amount } }
+        val smallRepeatTotalRs = round(repeatLeakGroups.sumOf { g -> g.sumOf { it.amount } } * 100.0) / 100.0
+        val smallRepeatCount = repeatLeakGroups.sumOf { it.size }
+        val smallRepeatTopLabel = repeatLeakGroups.firstOrNull()?.firstOrNull()?.note?.trim().orEmpty()
+
+        return HumanKpis(
+            safeSpendTotal = safePool,
+            safeSpendPerDay = safePerDay,
+            daysLeftInMonth = daysLeftInclusive,
+            monthlySavingsGoal = goal,
+            upcomingBillsThisMonth = upcomingBillsThisMonth,
+            paceLabel = paceLabel,
+            paceDeltaRs = paceDeltaRs,
+            paceIsGood = paceIsGood,
+            fixedSpend = fixedSpend,
+            everydaySpend = everydaySpend,
+            oneOffSpend = oneOffSpend,
+            monthSpendTotal = monthSpendTotal,
+            monthIncome = monthIncome,
+            savedRs = savedRs,
+            savingsRatePct = savingsRatePct,
+            eatingOutSpend = eatingOutSpend,
+            eatingOutCount = eatingOutList.size,
+            groceriesSpend = groceriesSpend,
+            groceriesCount = groceriesList.size,
+            topDrains = topDrains,
+            feeTotalRs = feeTotalRs,
+            feeCount = feeCount,
+            smallRepeatTotalRs = smallRepeatTotalRs,
+            smallRepeatCount = smallRepeatCount,
+            smallRepeatTopLabel = smallRepeatTopLabel
+        )
+    }
+
 }

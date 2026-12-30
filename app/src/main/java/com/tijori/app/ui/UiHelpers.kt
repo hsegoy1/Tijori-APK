@@ -18,7 +18,7 @@ import com.tijori.app.data.fmtRs
 
 /**
  * Unified tactile feedback helper tuned for crisp One UI / S24 Ultra linear motor feel.
- *  - tick():    light crisp tap (keypad, tabs, filters, SpaceToggle)
+ *  - tick():    light crisp tap (keypad, tabs, filters)
  *  - confirm(): satisfying success pulse (save, check-off, restock, biometric unlock)
  *  - reject():  soft warning double-buzz (wrong PIN, delete, failed biometric)
  */
@@ -100,7 +100,7 @@ private val thumbnailCache = android.util.LruCache<String, androidx.compose.ui.g
 
 /**
  * Decodes local image thumbnails off the main UI thread with a small in-memory LRU cache,
- * eliminating micro-stutters when opening receipt, pantry, or meal photo sheets.
+ * eliminating micro-stutters when opening receipt photo sheets.
  */
 @Composable
 fun rememberThumbnailBitmap(imagePath: String?, sampleSize: Int = 4): androidx.compose.ui.graphics.ImageBitmap? {

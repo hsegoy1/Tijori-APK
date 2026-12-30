@@ -21,16 +21,18 @@ class ScheduledInsightReceiver : BroadcastReceiver() {
         InsightScheduler.scheduleNextEveningAlarm(context)
 
         when (action) {
-            ACTION_SATURDAY_TALLY_REMINDER -> {
+            ACTION_MONTHLY_TALLY_REMINDER -> {
                 val repo = TijoriRepository.get(context)
-                if (repo.shouldSendSaturdayStatementReminderToday()) {
+                if (repo.shouldSendMonthlyTallyReminderToday()) {
+                    val lastMonth = java.time.YearMonth.now().minusMonths(1)
+                    val monthName = lastMonth.month.name.lowercase().replaceFirstChar { it.uppercase() }
                     postReminder(
                         context,
                         7950,
-                        "Saturday Weekly Tally",
-                        "Upload your bank PDFs & eSewa/Khalti Excels tonight — AI will audit them overnight for your Sunday review."
+                        "Monthly Tally · Check $monthName",
+                        "Upload your $monthName bank PDFs & eSewa/Khalti Excels when you have 2 minutes to spot any missed charges or entries."
                     )
-                    repo.markSaturdayStatementReminderSent()
+                    repo.markMonthlyTallyReminderSent()
                 }
             }
             ACTION_MONTHLY_CC_REMINDER -> {
@@ -45,20 +47,11 @@ class ScheduledInsightReceiver : BroadcastReceiver() {
                     repo.markMonthlyCcReminderSent()
                 }
             }
-            ACTION_REFRESH_KITCHEN_WIDGETS -> {
-                com.tijori.app.widget.WidgetUpdater.refreshKitchenWidgets(context)
-                InsightScheduler.scheduleNextKitchenWidgetRefresh(context)
-            }
             ACTION_OFFPEAK_RETRY -> InsightScheduler.enqueueOffPeakWorker(context)
             ACTION_RUN_NIGHTLY -> InsightScheduler.enqueueImmediateAutoInsight(context)
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
-                com.tijori.app.widget.WidgetUpdater.refreshKitchenWidgets(context)
                 InsightScheduler.enqueueImmediateAutoInsight(context)
-            }
-            Intent.ACTION_TIMEZONE_CHANGED,
-            Intent.ACTION_TIME_CHANGED -> {
-                com.tijori.app.widget.WidgetUpdater.refreshKitchenWidgets(context)
             }
         }
     }
@@ -87,9 +80,8 @@ class ScheduledInsightReceiver : BroadcastReceiver() {
 
     companion object {
         const val ACTION_RUN_NIGHTLY = "com.tijori.app.ACTION_RUN_NIGHTLY_INSIGHT"
-        const val ACTION_SATURDAY_TALLY_REMINDER = "com.tijori.app.ACTION_SATURDAY_TALLY_REMINDER"
+        const val ACTION_MONTHLY_TALLY_REMINDER = "com.tijori.app.ACTION_MONTHLY_TALLY_REMINDER"
         const val ACTION_MONTHLY_CC_REMINDER = "com.tijori.app.ACTION_MONTHLY_CC_REMINDER"
         const val ACTION_OFFPEAK_RETRY = "com.tijori.app.ACTION_OFFPEAK_RETRY"
-        const val ACTION_REFRESH_KITCHEN_WIDGETS = "com.tijori.app.ACTION_REFRESH_KITCHEN_WIDGETS"
     }
 }

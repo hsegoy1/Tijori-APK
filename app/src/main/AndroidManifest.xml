@@ -20,7 +20,7 @@
 
     <application
         android:name=".TijoriApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -64,15 +64,6 @@
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.Tijori.Translucent" />
 
-        <activity
-            android:name=".QuickMealOverlayActivity"
-            android:exported="true"
-            android:excludeFromRecents="true"
-            android:launchMode="singleInstance"
-            android:taskAffinity="com.tijori.app.mealoverlay"
-            android:windowSoftInputMode="adjustResize"
-            android:theme="@style/Theme.Tijori.Translucent" />
-
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -83,7 +74,7 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- 4x1 Action-First Quick Bar Widget (Expense | Meal | Voice) -->
+        <!-- 4x1 Action-First Quick Bar Widget (Expense | Snap Bill | Voice) -->
         <receiver
             android:name=".widget.QuickBarWidget"
             android:exported="true"
@@ -109,37 +100,6 @@
                 android:resource="@xml/widget_smart_radar_info" />
         </receiver>
 
-        <!-- 4x2 Tonight Widget (Dish + Use first + Cooked / Another / Ask) -->
-        <receiver
-            android:name=".widget.TonightWidget"
-            android:exported="true"
-            android:label="@string/widget_tonight_name">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_tonight_info" />
-        </receiver>
-
-        <!-- 4x2 Buy List Widget (Tick items + Done Shopping) -->
-        <receiver
-            android:name=".widget.ShoppingListWidget"
-            android:exported="true"
-            android:label="@string/widget_shop_list_name">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_shop_list_info" />
-        </receiver>
-
-        <service
-            android:name=".widget.WidgetListService"
-            android:exported="false"
-            android:permission="android.permission.BIND_REMOTEVIEWS" />
-
         <receiver
             android:name=".widget.QuickHabitReceiver"
             android:exported="false" />
@@ -152,10 +112,6 @@
                 <action android:name="android.provider.Telephony.SMS_RECEIVED" />
             </intent-filter>
         </receiver>
-
-        <receiver
-            android:name=".worker.CookTimerAlarmReceiver"
-            android:exported="false" />
 
         <receiver
             android:name=".worker.ScheduledInsightReceiver"

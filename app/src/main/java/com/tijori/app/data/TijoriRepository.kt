@@ -12,7 +12,6 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.google.gson.Gson
 import com.tijori.app.widget.WidgetUpdater
-import com.tijori.app.worker.MealSnapScanWorker
 import com.tijori.app.worker.ReceiptScanWorker
 import com.tijori.app.worker.SyncWorker
 import kotlinx.coroutines.Dispatchers
@@ -53,9 +52,6 @@ class TijoriRepository(private val appContext: Context) {
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
-    private val _kitchen = MutableStateFlow(KitchenStateBlob(zones = KitchenDefaults.defaultZones()))
-    val kitchen: StateFlow<KitchenStateBlob> = _kitchen.asStateFlow()
-
     private val _phraseRules = MutableStateFlow<Map<String, PhraseRule>>(emptyMap())
     val phraseRules: StateFlow<Map<String, PhraseRule>> = _phraseRules.asStateFlow()
 
@@ -65,17 +61,14 @@ class TijoriRepository(private val appContext: Context) {
     private val _smsAlerts = MutableStateFlow<List<ParsedSmsAlert>>(emptyList())
     val smsAlerts: StateFlow<List<ParsedSmsAlert>> = _smsAlerts.asStateFlow()
 
-    private val _plateDrafts = MutableStateFlow<List<PlateDraft>>(emptyList())
-    val plateDrafts: StateFlow<List<PlateDraft>> = _plateDrafts.asStateFlow()
-
-    private val _groceryDrafts = MutableStateFlow<List<GroceryRestockDraft>>(emptyList())
-    val groceryDrafts: StateFlow<List<GroceryRestockDraft>> = _groceryDrafts.asStateFlow()
-
     private val _hygieneItems = MutableStateFlow<List<AiCleanupItem>>(emptyList())
     val hygieneItems: StateFlow<List<AiCleanupItem>> = _hygieneItems.asStateFlow()
 
     private val _recurringBills = MutableStateFlow<List<RecurringBill>>(RecurringBillsEngine.defaultBills())
     val recurringBills: StateFlow<List<RecurringBill>> = _recurringBills.asStateFlow()
+
+    private val _monthlySavingsGoal = MutableStateFlow(0.0)
+    val monthlySavingsGoal: StateFlow<Double> = _monthlySavingsGoal.asStateFlow()
 
     private val _caReports = MutableStateFlow<Map<String, CaReportDoc>>(emptyMap())
     val caReports: StateFlow<Map<String, CaReportDoc>> = _caReports.asStateFlow()
@@ -98,12 +91,6 @@ class TijoriRepository(private val appContext: Context) {
     private val _apiKeys = MutableStateFlow<List<ApiKeyEntry>>(emptyList())
     val apiKeys: StateFlow<List<ApiKeyEntry>> = _apiKeys.asStateFlow()
 
-    private val _queuedMealSnaps = MutableStateFlow<List<QueuedMealSnap>>(emptyList())
-    val queuedMealSnaps: StateFlow<List<QueuedMealSnap>> = _queuedMealSnaps.asStateFlow()
-
-    private val _cookTimers = MutableStateFlow<Map<String, CookTimerState>>(emptyMap())
-    val cookTimers: StateFlow<Map<String, CookTimerState>> = _cookTimers.asStateFlow()
-
     private val routerPrefs by lazy {
         appContext.getSharedPreferences("tijori_ai_router", Context.MODE_PRIVATE)
     }
@@ -119,11 +106,6 @@ class TijoriRepository(private val appContext: Context) {
         } catch (ignored: Exception) {}
         loadAndApplyApiKeys()
         reloadFromLocal()
-        _queuedMealSnaps.value = getQueuedMealSnaps()
-        _cookTimers.value = loadCookTimersLocal()
-        Thread {
-            try { cleanupOrphanedKitchenImages() } catch (ignored: Exception) {}
-        }.start()
     }
 
     fun getApiKeysLocal(): List<ApiKeyEntry> {
@@ -182,8 +164,6 @@ class TijoriRepository(private val appContext: Context) {
         val orKey = AiModelRouter.poolEnabledKeysByProvider(clean, ApiProvider.OPENROUTER).firstOrNull().orEmpty()
         db.putKv("user_gemini_keys", gemKeys.joinToString("\n"))
         db.putKv("user_openrouter_key", orKey)
-        db.putKv("kitchen_gemini_keys", gemKeys.joinToString("\n"))
-        db.putKv("kitchen_openrouter_key", orKey)
         db.putKv("ai_keys_updated_at", nowIso)
         _apiKeys.value = clean
         AiClient.configureApiKeys(clean)
@@ -192,8 +172,6 @@ class TijoriRepository(private val appContext: Context) {
             apiKeys = clean,
             googleKeys = gemKeys,
             openRouterKey = orKey,
-            kitchenGeminiKeys = gemKeys,
-            kitchenOpenRouterKey = orKey,
             updatedAt = nowIso
         )
         db.enqueueSyncOp("SAVE_AI_KEYS", "ai_keys", gson.toJson(vault))
@@ -222,9 +200,6 @@ class TijoriRepository(private val appContext: Context) {
 
     fun getUserGeminiKeysRaw(): String = db.getKv("user_gemini_keys").orEmpty()
     fun getUserOpenRouterKey(): String = db.getKv("user_openrouter_key").orEmpty()
-    fun getKitchenGeminiKeysRaw(): String = db.getKv("kitchen_gemini_keys").orEmpty()
-    fun getKitchenOpenRouterKey(): String = db.getKv("kitchen_openrouter_key").orEmpty()
-    fun getLastKitchenDiagnostic(): String = db.getKv("last_kitchen_diag").orEmpty().ifBlank { AiClient.lastKitchenDiagnostic }
 
     fun saveApiKeys(geminiMultiline: String, openRouterKey: String) {
         val migrated = AiModelRouter.migrateLegacyKeysToEntries(
@@ -232,18 +207,6 @@ class TijoriRepository(private val appContext: Context) {
             openRouterKey.trim()
         )
         saveApiKeysToFirebase(migrated)
-    }
-
-    fun saveKitchenApiKeys(geminiMultiline: String, openRouterKey: String) {
-        val extra = AiModelRouter.migrateLegacyKeysToEntries(
-            googleKeys = geminiMultiline.lines().map { it.trim() }.filter { it.isNotBlank() },
-            openRouterKey = openRouterKey.trim()
-        )
-        val merged = getApiKeysLocal().toMutableList()
-        for (e in extra) {
-            if (merged.none { it.provider == e.provider && it.apiKey == e.apiKey }) merged.add(e)
-        }
-        saveApiKeysToFirebase(merged)
     }
 
     fun getNoSpendDates(): Set<String> {
@@ -278,17 +241,15 @@ class TijoriRepository(private val appContext: Context) {
         }
         _insights.value = insMap
         _phraseRules.value = db.getAllPhraseRules()
-        _kitchen.value = loadKitchenBlobLocal()
         val v2Map = mutableMapOf<String, AnalystV2Doc>()
         for (p in listOf("daily", "weekly", "monthly")) {
             loadAnalystV2Local(p)?.let { v2Map[p] = it }
         }
         _analystV2Docs.value = v2Map
         _smsAlerts.value = loadSmsAlertsLocal()
-        _plateDrafts.value = loadPlateDraftsLocal()
-        _groceryDrafts.value = loadGroceryDraftsLocal()
         _hygieneItems.value = loadHygieneItemsLocal()
         _recurringBills.value = loadRecurringBillsLocal()
+        _monthlySavingsGoal.value = getMonthlySavingsGoal()
         val caMap = mutableMapOf<String, CaReportDoc>()
         for (p in listOf("daily", "weekly", "monthly")) {
             loadCaReportLocal(p)?.let { caMap[p] = it }
@@ -299,7 +260,7 @@ class TijoriRepository(private val appContext: Context) {
         _caArchive.value = loadCaArchiveLocal()
         _merchantAliases.value = loadMerchantAliasesLocal()
         _watermarks.value = loadWatermarksLocal()
-        WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap, _kitchen.value)
+        WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, insMap)
     }
 
     private fun reloadEntriesAndAlertsOnly(updateWidgets: Boolean = true) {
@@ -309,20 +270,8 @@ class TijoriRepository(private val appContext: Context) {
         _receipts.value = db.getAllReceipts()
         _pendingSyncCount.value = db.getPendingSyncOps().size
         _smsAlerts.value = loadSmsAlertsLocal()
-        _plateDrafts.value = loadPlateDraftsLocal()
-        _groceryDrafts.value = loadGroceryDraftsLocal()
         if (updateWidgets) {
-            WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, _insights.value, _kitchen.value)
-        }
-    }
-
-    private fun reloadKitchenOnly(updateWidgets: Boolean = true) {
-        val k = loadKitchenBlobLocal()
-        _kitchen.value = k
-        _pendingSyncCount.value = db.getPendingSyncOps().size
-        if (updateWidgets) {
-            WidgetUpdater.updateAll(appContext, _entries.value, _rentLedger.value, _pendingSyncCount.value, _receipts.value, _insights.value, k)
-            com.tijori.app.worker.InsightScheduler.scheduleNextKitchenWidgetRefresh(appContext)
+            WidgetUpdater.updateAll(appContext, list, _rentLedger.value, _pendingSyncCount.value, _receipts.value, _insights.value)
         }
     }
 
@@ -332,11 +281,7 @@ class TijoriRepository(private val appContext: Context) {
 
     private fun reloadBillsOnly() {
         _recurringBills.value = loadRecurringBillsLocal()
-    }
-
-    private fun reloadDraftsOnly() {
-        _plateDrafts.value = loadPlateDraftsLocal()
-        _groceryDrafts.value = loadGroceryDraftsLocal()
+        _monthlySavingsGoal.value = getMonthlySavingsGoal()
     }
 
     private fun seedLocalRentLedger(list: List<Entry>): RentLedger {
@@ -436,8 +381,6 @@ class TijoriRepository(private val appContext: Context) {
         if (CatSource.fromString(pending.catSource) == CatSource.USER && !CategoryBatchClassifier.isUnsortedEntry(pending)) {
             markEntryAiFinalized(pending.id, pending.note)
         }
-        maybeCreatePlateDraftForEntry(pending)
-        maybeCreateGroceryDraftForEntry(pending)
         autoMatchSmsAlertsWithEntry(pending)
         reloadEntriesAndAlertsOnly()
         scheduleBackgroundSync()
@@ -456,8 +399,6 @@ class TijoriRepository(private val appContext: Context) {
             preparedList.add(pending)
         }
         for (p in FinanceEngine.dedupeSplitGroups(preparedList)) {
-            maybeCreatePlateDraftForEntry(p)
-            maybeCreateGroceryDraftForEntry(p)
             autoMatchSmsAlertsWithEntry(p)
         }
         reloadEntriesAndAlertsOnly()
@@ -721,9 +662,6 @@ class TijoriRepository(private val appContext: Context) {
                             val l = gson.fromJson(op.payloadJson, RentLedger::class.java)
                             FirestoreRestClient.saveRentLedger(l)
                         }
-                        "SAVE_KITCHEN" -> {
-                            FirestoreRestClient.saveKitchenStateJson(op.payloadJson)
-                        }
                         "UPSERT_PHRASE_RULE" -> {
                             val pr = gson.fromJson(op.payloadJson, PhraseRule::class.java)
                             FirestoreRestClient.upsertPhraseRule(pr)
@@ -836,17 +774,6 @@ class TijoriRepository(private val appContext: Context) {
                 db.saveRentLedger(remoteRent)
             }
 
-            try {
-                val remoteKitchenRaw = FirestoreRestClient.fetchKitchenStateJson()
-                if (!remoteKitchenRaw.isNullOrBlank()) {
-                    val remoteK = gson.fromJson(remoteKitchenRaw, KitchenStateBlob::class.java)
-                    val localK = loadKitchenBlobLocal()
-                    if (remoteK != null && remoteK.updatedAt > localK.updatedAt) {
-                        db.putKv("kitchen_state_blob", remoteKitchenRaw)
-                    }
-                }
-            } catch (ignored: Exception) {}
-
             for (p in listOf("daily", "weekly", "monthly")) {
                 try {
                     val localDoc = db.loadInsight(p)
@@ -897,7 +824,7 @@ class TijoriRepository(private val appContext: Context) {
             } else {
                 db.putKv("ca_pending_$periodType", "1")
                 reloadFromLocal()
-                Result.failure(RuntimeException("Heavy models busy — queued for off-peak retry (${AiClient.lastAnalysisDiagnostic})"))
+                Result.failure(RuntimeException(if (!AiClient.hasAnyApiKey()) AiClient.NO_KEYS_MSG else "AI busy — queued for off-peak retry (${AiClient.lastAnalysisDiagnostic})"))
             }
         } catch (e: Exception) {
             db.putKv("ca_pending_$periodType", "1")
@@ -1008,1048 +935,6 @@ class TijoriRepository(private val appContext: Context) {
                 "entries" to _entries.value
             )
         )
-    }
-
-
-    // ═══════════════════════════════════════════════════════════════
-    // KITCHEN INVENTORY, 4-DAY CHEF PLAN, MEAL TRACKING & SHOP
-    // ═══════════════════════════════════════════════════════════════
-
-    private fun loadKitchenBlobLocal(): KitchenStateBlob {
-        val raw = db.getKv("kitchen_state_blob")
-        if (!raw.isNullOrBlank()) {
-            try {
-                val parsed = gson.fromJson(raw, KitchenStateBlob::class.java)
-                if (parsed != null) {
-                    return KitchenEngine.sanitizeLegacyBlob(parsed)
-                }
-            } catch (ignored: Exception) {}
-        }
-        return KitchenStateBlob(zones = KitchenDefaults.defaultZones())
-    }
-
-    fun updateKitchenState(transform: (KitchenStateBlob) -> KitchenStateBlob) {
-        val cur = loadKitchenBlobLocal()
-        val updated = transform(cur).copy(updatedAt = Instant.now().toString())
-        val json = gson.toJson(updated)
-        db.putKv("kitchen_state_blob", json)
-        db.enqueueSyncOp("SAVE_KITCHEN", "current", json)
-        _kitchen.value = updated
-        reloadKitchenOnly(updateWidgets = true)
-        scheduleBackgroundSync()
-    }
-
-    fun getActiveSpace(): String = db.getKv("active_space") ?: "FINANCE"
-    fun setActiveSpace(space: String) { db.putKv("active_space", space) }
-
-    fun getChefWidgetSwapOffset(): Int = db.getKv("chef_widget_swap")?.toIntOrNull() ?: 0
-    fun bumpChefWidgetSwapOffset() {
-        val next = (getChefWidgetSwapOffset() + 1) % 12
-        db.putKv("chef_widget_swap", next.toString())
-        reloadKitchenOnly(updateWidgets = true)
-    }
-
-    fun toggleShopItemChecked(itemId: String) {
-        updateKitchenState { k ->
-            k.copy(shopItems = k.shopItems.map { if (it.id == itemId) it.copy(checked = !it.checked) else it })
-        }
-    }
-
-    fun addShopItem(
-        name: String,
-        category: String = "Produce",
-        quantityHint: String = "1 pack",
-        reason: String = "Manual",
-        targetZoneId: String = "",
-        estPriceRs: Double = 0.0
-    ) {
-        val clean = name.trim()
-        if (clean.isBlank()) return
-        updateKitchenState { k ->
-            if (k.shopItems.any { it.name.equals(clean, ignoreCase = true) && !it.checked }) k
-            else {
-                val est = if (estPriceRs > 0.0) estPriceRs
-                else FoodEconomyEngine.matchPriceStat(clean, k.priceHistory)?.lastPriceRs ?: KitchenEngine.defaultEstPriceRs(clean)
-                k.copy(
-                    shopItems = listOf(
-                        ShopItem(
-                            id = "shop_${System.currentTimeMillis()}_${clean.hashCode()}",
-                            name = clean,
-                            category = category,
-                            quantityHint = quantityHint,
-                            estPriceRs = est,
-                            reason = reason,
-                            checked = false,
-                            targetZoneId = targetZoneId
-                        )
-                    ) + k.shopItems
-                )
-            }
-        }
-    }
-
-    fun deleteShopItem(itemId: String) {
-        updateKitchenState { k -> k.copy(shopItems = k.shopItems.filterNot { it.id == itemId }) }
-    }
-
-    /**
-     * Done Shopping: moves ticked Buy List items into Pantry using sensible default zones
-     * (including FREEZER), real quantity units, and safe freshness durations, then clears them.
-     */
-    fun restockCheckedShopItems(): Int {
-        val cur = loadKitchenBlobLocal()
-        val bought = cur.shopItems.filter { it.checked }
-        if (bought.isEmpty()) return 0
-        val itemsMut = cur.items.toMutableList()
-        val today = todayIso()
-
-        for ((iIdx, s) in bought.withIndex()) {
-            val key = KitchenEngine.normalizeBaseItemKey(s.name)
-            val idx = itemsMut.indexOfFirst {
-                it.name.equals(s.name, ignoreCase = true) || (key.length >= 3 && KitchenEngine.normalizeBaseItemKey(it.name) == key)
-            }
-            val zoneForNew = s.targetZoneId.ifBlank { KitchenEngine.pickDefaultZoneId(s.name, s.category, cur.zones) }
-            val zKind = cur.zones.firstOrNull { it.id == zoneForNew }?.kind ?: "FRIDGE"
-            val (qty, unit) = KitchenEngine.parseReceiptQuantityAndUnit("${s.name} ${s.quantityHint}", s.category, zKind)
-            val fresh = KitchenEngine.safeFreshnessDays(s.name, s.category, zKind)
-            if (idx >= 0) {
-                val ex = itemsMut[idx]
-                val exKind = cur.zones.firstOrNull { it.id == ex.zoneId }?.kind ?: zKind
-                itemsMut[idx] = ex.copy(
-                    fillLevel = "FULL",
-                    estimatedPortions = max(qty, ex.estimatedPortions),
-                    portionUnit = ex.portionUnit.ifBlank { unit },
-                    addedDate = today,
-                    freshDays = KitchenEngine.safeFreshnessDays(ex.name, ex.category, exKind)
-                )
-            } else {
-                itemsMut.add(
-                    0,
-                    PantryItem(
-                        id = "pi_${System.currentTimeMillis()}_${iIdx}_${s.name.hashCode()}",
-                        zoneId = zoneForNew,
-                        name = s.name,
-                        category = s.category,
-                        fillLevel = "FULL",
-                        estimatedPortions = qty,
-                        portionUnit = unit,
-                        isPerishable = s.category in listOf("Produce", "Meat & Eggs", "Dairy & Other") || zKind == "FREEZER",
-                        addedDate = today,
-                        freshDays = fresh
-                    )
-                )
-            }
-        }
-        updateKitchenState { k ->
-            k.copy(
-                items = itemsMut,
-                shopItems = k.shopItems.filterNot { it.checked }
-            )
-        }
-        return bought.size
-    }
-
-    /**
-     * Finance -> Kitchen bridge: restocks grocery line items from a scanned receipt straight into Pantry.
-     */
-    fun restockFromGroceryNames(names: List<String>): Int {
-        return restockFromGroceryItems(
-            items = names.map { it to 0.0 },
-            source = "receipt"
-        )
-    }
-
-    /**
-     * Finance -> Kitchen bridge: restocks grocery line items with real parsed qty/units,
-     * safe FREEZER/FRIDGE freshness days, clears matched Buy List rows, and records learned prices.
-     */
-    fun restockFromGroceryItems(
-        items: List<Pair<String, Double>>,
-        source: String = "receipt",
-        date: String = todayIso()
-    ): Int {
-        val clean = items
-            .map { (nm, px) -> nm.trim() to px }
-            .filter { it.first.isNotBlank() }
-            .distinctBy { it.first.lowercase() }
-        if (clean.isEmpty()) return 0
-
-        val newPriceRecords = mutableListOf<GroceryPriceRecord>()
-        updateKitchenState { k ->
-            val itemsMut = k.items.toMutableList()
-            val shopMut = k.shopItems.toMutableList()
-            for ((idxCounter, pair) in clean.withIndex()) {
-                val (nm, px) = pair
-                val guessedCat = FoodEconomyEngine.guessKitchenCategory(nm)
-                val targetKey = FoodEconomyEngine.normalizeItemKey(nm)
-                val zoneForNew = KitchenEngine.pickDefaultZoneId(nm, guessedCat, k.zones)
-                val zKind = k.zones.firstOrNull { it.id == zoneForNew }?.kind ?: "DRY"
-                val (parsedQty, parsedUnit) = KitchenEngine.parseReceiptQuantityAndUnit(nm, guessedCat, zKind)
-                val freshDays = KitchenEngine.safeFreshnessDays(nm, guessedCat, zKind)
-
-                val idx = itemsMut.indexOfFirst {
-                    it.name.equals(nm, ignoreCase = true) ||
-                        nm.contains(it.name, ignoreCase = true) ||
-                        (targetKey.length >= 3 && FoodEconomyEngine.normalizeItemKey(it.name) == targetKey)
-                }
-                if (idx >= 0) {
-                    val ex = itemsMut[idx]
-                    val exKind = k.zones.firstOrNull { it.id == ex.zoneId }?.kind ?: zKind
-                    itemsMut[idx] = ex.copy(
-                        fillLevel = "FULL",
-                        estimatedPortions = max(parsedQty, ex.estimatedPortions),
-                        portionUnit = if (ex.portionUnit.isBlank() || ex.portionUnit == "servings") parsedUnit else ex.portionUnit,
-                        addedDate = date,
-                        freshDays = KitchenEngine.safeFreshnessDays(ex.name, ex.category, exKind)
-                    )
-                } else {
-                    itemsMut.add(
-                        0,
-                        PantryItem(
-                            id = "pi_${System.currentTimeMillis()}_${idxCounter}_${nm.hashCode()}",
-                            zoneId = zoneForNew,
-                            name = nm,
-                            category = guessedCat,
-                            fillLevel = "FULL",
-                            estimatedPortions = parsedQty,
-                            portionUnit = parsedUnit,
-                            isPerishable = guessedCat in listOf("Produce", "Meat & Eggs", "Dairy & Other") || zKind == "FREEZER",
-                            addedDate = date,
-                            freshDays = freshDays
-                        )
-                    )
-                }
-                shopMut.removeAll {
-                    it.name.equals(nm, ignoreCase = true) ||
-                        (targetKey.length >= 3 && FoodEconomyEngine.normalizeItemKey(it.name) == targetKey)
-                }
-                if (px > 0.0) {
-                    newPriceRecords.add(
-                        GroceryPriceRecord(
-                            id = "gp_${System.currentTimeMillis()}_${idxCounter}_${nm.hashCode()}",
-                            itemName = nm,
-                            normalizedKey = targetKey,
-                            priceRs = px,
-                            source = source,
-                            date = date,
-                            category = guessedCat
-                        )
-                    )
-                }
-            }
-            val nextHistory = FoodEconomyEngine.appendPriceRecords(k.priceHistory, newPriceRecords)
-            k.copy(items = itemsMut, shopItems = shopMut, priceHistory = nextHistory)
-        }
-        return clean.size
-    }
-
-    fun recordShopItemPrice(
-        itemName: String,
-        priceRs: Double,
-        category: String = FoodEconomyEngine.guessKitchenCategory(itemName),
-        source: String = "manual",
-        date: String = todayIso()
-    ) {
-        val clean = itemName.trim()
-        if (clean.isBlank() || priceRs <= 0.0) return
-        val rec = GroceryPriceRecord(
-            id = "gp_${System.currentTimeMillis()}_${clean.hashCode()}",
-            itemName = clean,
-            normalizedKey = FoodEconomyEngine.normalizeItemKey(clean),
-            priceRs = priceRs,
-            source = source,
-            date = date,
-            category = category
-        )
-        updateKitchenState { k ->
-            k.copy(priceHistory = FoodEconomyEngine.appendPriceRecords(k.priceHistory, listOf(rec)))
-        }
-    }
-
-    /**
-     * Updates a PantryItem fill level; if moved to EMPTY, automatically registers an Empty Dabba (if container)
-     * and pushes to Buy List ONLY for non-staple items without a stocked backup pair.
-     */
-    fun setPantryItemFill(itemId: String, nextFill: String) {
-        updateKitchenState { k ->
-            val target = k.items.find { it.id == itemId } ?: return@updateKitchenState k
-            val zoneKind = k.zones.firstOrNull { it.id == target.zoneId }?.kind ?: "DRY"
-            val nextItems = k.items.map {
-                if (it.id == itemId) {
-                    val cap = KitchenEngine.effectiveCapacity(it, zoneKind)
-                    val nextPortions = KitchenEngine.portionsForFillBand(nextFill, cap)
-                    it.copy(fillLevel = nextFill, estimatedPortions = nextPortions, capacity = cap)
-                } else it
-            }
-            val nextEmpty = k.emptyDabbas.toMutableList()
-            val nextShop = k.shopItems.toMutableList()
-            val hasBackup = KitchenEngine.detectBackupMatch(target, nextItems, k.zones) != null
-            val isStaple = KitchenEngine.isStapleItem(target)
-            if (nextFill == "EMPTY" && target.fillLevel != "EMPTY") {
-                if (target.dabbaSize != "Packet") {
-                    nextEmpty.add(
-                        0,
-                        EmptyDabba(
-                            id = "ed_${System.currentTimeMillis()}",
-                            zoneId = target.zoneId,
-                            size = target.dabbaSize.ifBlank { "Medium" },
-                            label = "Was ${target.name}",
-                            lastHeld = target.name
-                        )
-                    )
-                }
-                if (!hasBackup && !isStaple && nextShop.none { it.name.equals(target.name, ignoreCase = true) }) {
-                    nextShop.add(
-                        0,
-                        ShopItem(
-                            id = "shop_${System.currentTimeMillis()}",
-                            name = target.name,
-                            category = target.category,
-                            quantityHint = "Refill",
-                            reason = if (target.dabbaSize != "Packet") "Empty dabba" else "Out of stock",
-                            targetZoneId = target.zoneId
-                        )
-                    )
-                }
-            } else if (nextFill == "LOW" && !hasBackup && !isStaple && nextShop.none { it.name.equals(target.name, ignoreCase = true) }) {
-                nextShop.add(
-                    0,
-                    ShopItem(
-                        id = "shop_${System.currentTimeMillis()}",
-                        name = target.name,
-                        category = target.category,
-                        quantityHint = "Restock",
-                        reason = "Low",
-                        targetZoneId = target.zoneId
-                    )
-                )
-            }
-            k.copy(items = nextItems, emptyDabbas = nextEmpty, shopItems = nextShop)
-        }
-    }
-
-    fun refillFromBackup(primaryItemId: String, backupItemId: String) {
-        val today = todayIso()
-        updateKitchenState { k ->
-            val primary = k.items.find { it.id == primaryItemId } ?: return@updateKitchenState k
-            val backup = k.items.find { it.id == backupItemId } ?: return@updateKitchenState k
-            val pKind = k.zones.firstOrNull { it.id == primary.zoneId }?.kind ?: "DRY"
-            val bKind = k.zones.firstOrNull { it.id == backup.zoneId }?.kind ?: "DRY"
-            val pCap = KitchenEngine.effectiveCapacity(primary, pKind)
-            val bCap = KitchenEngine.effectiveCapacity(backup, bKind)
-            val nextBackupFill = if (backup.fillLevel == "FULL") "HALF" else "EMPTY"
-            val nextBackupPortions = KitchenEngine.portionsForFillBand(nextBackupFill, bCap)
-            val nextItems = k.items.map {
-                when (it.id) {
-                    primary.id -> it.copy(fillLevel = "FULL", estimatedPortions = pCap, capacity = pCap, addedDate = today)
-                    backup.id -> it.copy(fillLevel = nextBackupFill, estimatedPortions = nextBackupPortions, capacity = bCap)
-                    else -> it
-                }
-            }
-            val key = KitchenEngine.normalizeBaseItemKey(primary.name)
-            val nextShop = k.shopItems.filterNot { KitchenEngine.normalizeBaseItemKey(it.name) == key }
-            k.copy(items = nextItems, shopItems = nextShop)
-        }
-    }
-
-    fun updatePantryItem(updated: PantryItem) {
-        updateKitchenState { k ->
-            val zKind = k.zones.firstOrNull { it.id == updated.zoneId }?.kind ?: "DRY"
-            val cap = max(updated.capacity, updated.estimatedPortions).takeIf { it > 0 }
-                ?: KitchenEngine.effectiveCapacity(updated, zKind)
-            val syncedFill = KitchenEngine.deriveFillBand(updated.estimatedPortions, cap)
-            val clean = updated.copy(capacity = cap, fillLevel = syncedFill)
-            k.copy(items = k.items.map { if (it.id == updated.id) clean else it })
-        }
-    }
-
-    private fun retainAndArchiveMeals(existing: List<MealLog>, newMeal: MealLog): List<MealLog> {
-        val combined = listOf(newMeal) + existing
-        if (combined.size > 120) {
-            val overflow = combined.drop(120)
-            appendMealArchive(overflow)
-            return combined.take(120)
-        }
-        return combined
-    }
-
-    fun logMealAndApplyDeductions(meal: MealLog, deductions: List<PantryDeductionProposal>) {
-        val effectiveDate = meal.date.takeIf { it.length == 10 && it != todayIso() } ?: KitchenEngine.effectiveMealDateIso()
-        updateKitchenState { k ->
-            val selectedIds = deductions.filter { it.selected }.associateBy { it.pantryItemId }
-            val nextEmpty = k.emptyDabbas.toMutableList()
-            val nextShop = k.shopItems.toMutableList()
-            val appliedNames = mutableListOf<String>()
-
-            val nextItems = k.items.map { item ->
-                val prop = selectedIds[item.id]
-                // 2-tier anti-drift: never auto-deduct Staples (spices/oils/salt/sugar/tea)
-                if (prop != null && !meal.ateOutside && !KitchenEngine.isStapleItem(item)) {
-                    appliedNames.add(item.name)
-                    val zKind = k.zones.firstOrNull { it.id == item.zoneId }?.kind ?: "DRY"
-                    val cap = KitchenEngine.effectiveCapacity(item, zKind)
-                    val remPortions = max(0, item.estimatedPortions - prop.portionsUsed)
-                    // Single source of truth: numeric remPortions drives fillLevel whenever numeric stock existed
-                    val nf = if (item.estimatedPortions > 0 || remPortions == 0) {
-                        KitchenEngine.deriveFillBand(remPortions, cap)
-                    } else prop.nextFill
-                    val hasBackup = KitchenEngine.detectBackupMatch(item, k.items, k.zones) != null
-                    if (nf == "EMPTY" && item.fillLevel != "EMPTY") {
-                        if (item.dabbaSize != "Packet") {
-                            nextEmpty.add(
-                                0,
-                                EmptyDabba(
-                                    id = "ed_${System.currentTimeMillis()}_${item.id.hashCode()}",
-                                    zoneId = item.zoneId,
-                                    size = item.dabbaSize.ifBlank { "Medium" },
-                                    label = "Was ${item.name}",
-                                    lastHeld = item.name
-                                )
-                            )
-                        }
-                        if (!hasBackup && nextShop.none { it.name.equals(item.name, ignoreCase = true) }) {
-                            nextShop.add(
-                                0,
-                                ShopItem(
-                                    id = "shop_${System.currentTimeMillis()}_${item.id.hashCode()}",
-                                    name = item.name,
-                                    category = item.category,
-                                    quantityHint = "Refill",
-                                    reason = if (item.dabbaSize != "Packet") "Empty dabba" else "Finished",
-                                    targetZoneId = item.zoneId
-                                )
-                            )
-                        }
-                    } else if (nf == "LOW" && !hasBackup && nextShop.none { it.name.equals(item.name, ignoreCase = true) }) {
-                        nextShop.add(
-                            0,
-                            ShopItem(
-                                id = "shop_${System.currentTimeMillis()}_${item.id.hashCode()}",
-                                name = item.name,
-                                category = item.category,
-                                quantityHint = "Restock",
-                                reason = "Low",
-                                targetZoneId = item.zoneId
-                            )
-                        )
-                    }
-                    item.copy(fillLevel = nf, estimatedPortions = remPortions, capacity = cap)
-                } else item
-            }
-            val finalMeal = meal.copy(date = effectiveDate, deductedItems = appliedNames)
-            k.copy(
-                items = nextItems,
-                emptyDabbas = nextEmpty,
-                shopItems = nextShop,
-                mealLogs = retainAndArchiveMeals(k.mealLogs, finalMeal)
-            )
-        }
-    }
-
-    fun deleteMealLog(mealId: String) {
-        updateKitchenState { k -> k.copy(mealLogs = k.mealLogs.filterNot { it.id == mealId }) }
-    }
-
-    @Volatile private var lastKitchenUndoSnapshot: KitchenStateBlob? = null
-
-    fun snapshotKitchenForUndo() {
-        lastKitchenUndoSnapshot = loadKitchenBlobLocal()
-    }
-
-    fun undoLastKitchenChange(): Boolean {
-        val snap = lastKitchenUndoSnapshot ?: return false
-        lastKitchenUndoSnapshot = null
-        updateKitchenState { snap }
-        return true
-    }
-
-    fun quickLogUsualMeal(usual: UsualMeal): List<String> {
-        snapshotKitchenForUndo()
-        val nowMs = System.currentTimeMillis()
-        val effectiveDate = KitchenEngine.effectiveMealDateIso()
-        val deductedNames = mutableListOf<String>()
-        updateKitchenState { k ->
-            val (afterDeduct, applied) = if (!usual.ateOutside && usual.usesPantryNames.isNotEmpty()) {
-                val props = KitchenEngine.computeAutoDeductions(k, usual.label, usual.usesPantryNames)
-                KitchenEngine.applyDeductionsToBlob(k, props, nowMs)
-            } else {
-                k to emptyList()
-            }
-            deductedNames.addAll(applied)
-            val meal = MealLog(
-                id = "meal_$nowMs",
-                date = effectiveDate,
-                slot = KitchenEngine.normalizeSlot(usual.slot),
-                title = usual.label,
-                kcal = usual.kcal,
-                proteinG = usual.proteinG,
-                carbsG = usual.carbsG,
-                fatG = usual.fatG,
-                fiberG = usual.fiberG,
-                ateOutside = usual.ateOutside,
-                feedback = if (applied.isNotEmpty()) "Quick-logged · deducted ${applied.joinToString(", ")}" else "Quick-logged from My Usuals",
-                deductedItems = applied
-            )
-            afterDeduct.copy(mealLogs = retainAndArchiveMeals(afterDeduct.mealLogs, meal))
-        }
-        return deductedNames
-    }
-
-    fun addUsualMeal(usual: UsualMeal) {
-        updateKitchenState { k ->
-            val id = usual.id.ifBlank { "u_${System.currentTimeMillis()}" }
-            k.copy(usualMeals = k.usualMeals + usual.copy(id = id))
-        }
-    }
-
-    fun removeUsualMeal(usualId: String) {
-        updateKitchenState { k -> k.copy(usualMeals = k.usualMeals.filterNot { it.id == usualId }) }
-    }
-
-    fun confirmQuickFridgeCheck(stillHaveIds: List<String>, goneIds: List<String>) {
-        val today = todayIso()
-        snapshotKitchenForUndo()
-        updateKitchenState { k ->
-            val goneSet = goneIds.toSet()
-            val nextEmpty = k.emptyDabbas.toMutableList()
-            val nextShop = k.shopItems.toMutableList()
-            val nextItems = k.items.map { item ->
-                when (item.id) {
-                    in goneSet -> {
-                        if (item.dabbaSize != "Packet" && item.fillLevel != "EMPTY") {
-                            nextEmpty.add(0, EmptyDabba(id = "ed_${System.currentTimeMillis()}_${item.id.hashCode()}", zoneId = item.zoneId, size = item.dabbaSize.ifBlank { "Medium" }, label = "Was ${item.name}", lastHeld = item.name))
-                        }
-                        if (!KitchenEngine.isStapleItem(item) && KitchenEngine.detectBackupMatch(item, k.items, k.zones) == null && nextShop.none { it.name.equals(item.name, ignoreCase = true) }) {
-                            nextShop.add(0, ShopItem(id = "shop_${System.currentTimeMillis()}_${item.id.hashCode()}", name = item.name, category = item.category, quantityHint = "Refill", reason = "Empty", targetZoneId = item.zoneId))
-                        }
-                        item.copy(fillLevel = "EMPTY", estimatedPortions = 0)
-                    }
-                    // Presence confirmation ("Still have") must NOT reset addedDate — keeps real expiry alerts intact!
-                    else -> item
-                }
-            }
-            k.copy(items = nextItems, emptyDabbas = nextEmpty, shopItems = nextShop, lastFridgeCheckDate = today, dismissedFridgeCheckDate = "")
-        }
-    }
-
-    fun dismissQuickFridgeCheck() {
-        val today = todayIso()
-        updateKitchenState { k -> k.copy(dismissedFridgeCheckDate = today) }
-    }
-
-    fun applyKitchenChatAction(messageId: String, action: KitchenChatAction) {
-        snapshotKitchenForUndo()
-        updateKitchenState { k ->
-            val reduced = KitchenEngine.applyChatAction(k, action, todayIso = KitchenEngine.effectiveMealDateIso())
-            val nextHistory = reduced.chatHistory.map { msg ->
-                if (msg.id == messageId && action.id !in msg.appliedActionIds) {
-                    msg.copy(appliedActionIds = msg.appliedActionIds + action.id)
-                } else msg
-            }
-            reduced.copy(chatHistory = nextHistory)
-        }
-    }
-
-    fun clearKitchenChat() {
-        updateKitchenState { k -> k.copy(chatHistory = emptyList()) }
-    }
-
-    suspend fun sendKitchenChatMessage(
-        userText: String,
-        audioB64: String? = null,
-        audioMimeType: String = "audio/mp4",
-        imagePath: String? = null,
-        imagePaths: List<String> = emptyList()
-    ): Result<KitchenChatMessage> = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        val allPaths = (imagePaths + listOfNotNull(imagePath)).filter { it.isNotBlank() }.distinct().take(6)
-        val displayLabel = when {
-            userText.isNotBlank() -> userText.trim()
-            audioB64 != null && allPaths.isNotEmpty() -> "Voice note + ${allPaths.size} photo${if (allPaths.size == 1) "" else "s"}"
-            audioB64 != null -> "Voice note"
-            allPaths.size > 1 -> "${allPaths.size} photos"
-            allPaths.size == 1 -> "Photo"
-            else -> ""
-        }
-        if (displayLabel.isBlank()) return@withContext Result.failure(IllegalArgumentException("Empty message"))
-        val userMsg = KitchenChatMessage(
-            id = "ku_$now",
-            role = "user",
-            text = displayLabel,
-            timestampMs = now,
-            hasAudio = audioB64 != null,
-            imagePath = allPaths.firstOrNull().orEmpty(),
-            imagePaths = allPaths
-        )
-        val before = loadKitchenBlobLocal()
-        updateKitchenState { k -> k.copy(chatHistory = (k.chatHistory + userMsg).takeLast(40)) }
-        try {
-            val reply = KitchenAiClient.sendKitchenChat(
-                blob = before,
-                userText = userText.trim(),
-                audioB64 = audioB64,
-                audioMimeType = audioMimeType,
-                imagePaths = allPaths,
-                recentTurns = before.chatHistory
-            )
-            updateKitchenState { k -> k.copy(chatHistory = (k.chatHistory + reply).takeLast(40)) }
-            Result.success(reply)
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val errMsg = KitchenChatMessage(
-                id = "ke_${System.currentTimeMillis()}",
-                role = "assistant",
-                text = e.message ?: "Offline — check internet and retry.",
-                timestampMs = System.currentTimeMillis()
-            )
-            updateKitchenState { k -> k.copy(chatHistory = (k.chatHistory + errMsg).takeLast(40)) }
-            Result.failure(e)
-        }
-    }
-
-    suspend fun adjustPlannedMealNow(
-        targetDate: String,
-        targetSlot: String,
-        reason: String,
-        targetKcal: Int,
-        targetProteinG: Int
-    ): Result<MealSlotPlan> = withContext(Dispatchers.IO) {
-        try {
-            val cur = loadKitchenBlobLocal()
-            val slotKey = KitchenEngine.normalizeSlot(targetSlot)
-            val replacement = KitchenAiClient.adjustSingleMeal(cur, slotKey, reason, targetKcal, targetProteinG)
-            snapshotKitchenForUndo()
-            updateKitchenState { k ->
-                val plan = k.mealPlan
-                if (plan == null || plan.days.isEmpty()) {
-                    val d = DayMealPlan(date = targetDate, dayLabel = "Today", meals = listOf(replacement))
-                    k.copy(mealPlan = MealPlanBundle(generatedAt = Instant.now().toString(), startDate = targetDate, model = "Priority AI", days = listOf(d)))
-                } else {
-                    val nextDays = plan.days.map { d ->
-                        if (d.date == targetDate) {
-                            val had = d.meals.any { KitchenEngine.normalizeSlot(it.slot) == slotKey }
-                            val nm = if (had) d.meals.map { if (KitchenEngine.normalizeSlot(it.slot) == slotKey) replacement else it } else d.meals + replacement
-                            d.copy(meals = nm)
-                        } else d
-                    }
-                    k.copy(mealPlan = plan.copy(days = nextDays))
-                }
-            }
-            Result.success(replacement)
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    suspend fun askCookModeChefNow(
-        meal: MealSlotPlan,
-        question: String,
-        audioB64: String? = null,
-        audioMimeType: String = "audio/mp4"
-    ): String = withContext(Dispatchers.IO) {
-        KitchenAiClient.askChefVoiceQuestion(meal, question, audioB64, audioMimeType)
-    }
-
-    /**
-     * Logs a meal (Tonight card / Saved dish / Cook Mode) AND automatically deducts matching Active ingredients.
-     * Returns the list of deducted pantry item names.
-     */
-    fun logTonightMealAndDeduct(meal: MealSlotPlan, ateOutside: Boolean = false): List<String> {
-        snapshotKitchenForUndo()
-        val deductedNames = mutableListOf<String>()
-        val nowMs = System.currentTimeMillis()
-        val effectiveDate = KitchenEngine.effectiveMealDateIso()
-        updateKitchenState { k ->
-            val props = if (ateOutside) emptyList() else {
-                KitchenEngine.computeAutoDeductions(k, meal.title, meal.usesPantryNames, meal.ingredients)
-            }
-            val (afterDeduct, applied) = KitchenEngine.applyDeductionsToBlob(k, props, nowMs)
-            deductedNames.addAll(applied)
-            val log = MealLog(
-                id = "meal_$nowMs",
-                date = effectiveDate,
-                slot = KitchenEngine.normalizeSlot(meal.slot),
-                title = meal.title.ifBlank { "Home Meal" },
-                kcal = meal.kcal,
-                proteinG = meal.proteinG,
-                ateOutside = ateOutside,
-                feedback = if (applied.isNotEmpty()) "Auto-deducted: ${applied.joinToString(", ")}" else "Logged",
-                deductedItems = applied
-            )
-            afterDeduct.copy(mealLogs = retainAndArchiveMeals(afterDeduct.mealLogs, log))
-        }
-        return deductedNames
-    }
-
-    // ─── Standing Preference Rules / Memory ────────────────────────────
-    fun addPreferenceRule(text: String) {
-        val clean = text.trim()
-        if (clean.isBlank()) return
-        val today = todayIso()
-        updateKitchenState { k ->
-            val exists = k.profile.preferenceRules.any { it.text.equals(clean, ignoreCase = true) }
-            if (exists) k else {
-                val rule = PreferenceRule(
-                    id = "pr_${System.currentTimeMillis()}",
-                    text = clean,
-                    updatedAt = today
-                )
-                k.copy(profile = k.profile.copy(preferenceRules = k.profile.preferenceRules + rule))
-            }
-        }
-    }
-
-    fun updatePreferenceRule(updated: PreferenceRule) {
-        val clean = updated.text.trim()
-        if (clean.isBlank()) return
-        val today = todayIso()
-        updateKitchenState { k ->
-            val next = k.profile.preferenceRules.map {
-                if (it.id == updated.id) it.copy(text = clean, updatedAt = today) else it
-            }
-            k.copy(profile = k.profile.copy(preferenceRules = next))
-        }
-    }
-
-    fun deletePreferenceRule(ruleId: String) {
-        updateKitchenState { k ->
-            val next = k.profile.preferenceRules.filterNot { it.id == ruleId }
-            k.copy(profile = k.profile.copy(preferenceRules = next))
-        }
-    }
-
-    // ─── Offline Meal Snap Queue (mirrors ReceiptScanWorker) ───────────
-    fun getQueuedMealSnaps(): List<QueuedMealSnap> {
-        val raw = db.getKv("queued_meal_snaps_v1") ?: return emptyList()
-        return try {
-            val type = object : com.google.gson.reflect.TypeToken<List<QueuedMealSnap>>() {}.type
-            gson.fromJson<List<QueuedMealSnap>>(raw, type).orEmpty()
-        } catch (ignored: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun saveQueuedMealSnaps(list: List<QueuedMealSnap>) {
-        db.putKv("queued_meal_snaps_v1", gson.toJson(list))
-        _queuedMealSnaps.value = list
-    }
-
-    fun enqueueOfflineMealSnap(imagePath: String, hint: String, ateOutside: Boolean): QueuedMealSnap {
-        val snap = QueuedMealSnap(
-            id = "msnap_${System.currentTimeMillis()}",
-            imagePath = imagePath,
-            hint = hint.trim(),
-            ateOutside = ateOutside,
-            date = KitchenEngine.effectiveMealDateIso(),
-            status = "PENDING",
-            errorMsg = "",
-            createdAtMs = System.currentTimeMillis()
-        )
-        saveQueuedMealSnaps(listOf(snap) + getQueuedMealSnaps())
-        scheduleMealSnapScanner()
-        return snap
-    }
-
-    fun updateQueuedMealSnap(updated: QueuedMealSnap) {
-        val next = getQueuedMealSnaps().map { if (it.id == updated.id) updated else it }
-        saveQueuedMealSnaps(next)
-    }
-
-    fun removeQueuedMealSnap(id: String) {
-        val next = getQueuedMealSnaps().filterNot { it.id == id }
-        saveQueuedMealSnaps(next)
-    }
-
-    fun retryQueuedMealSnap(id: String) {
-        val next = getQueuedMealSnaps().map {
-            if (it.id == id) it.copy(status = "PENDING", errorMsg = "") else it
-        }
-        saveQueuedMealSnaps(next)
-        scheduleMealSnapScanner()
-    }
-
-    fun scheduleMealSnapScanner() {
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.CONNECTED)
-            .build()
-        val req = OneTimeWorkRequestBuilder<MealSnapScanWorker>()
-            .setConstraints(constraints)
-            .build()
-        WorkManager.getInstance(appContext)
-            .enqueueUniqueWork("tijori_meal_snap_scan", ExistingWorkPolicy.REPLACE, req)
-    }
-
-    // ─── Process-Death-Resilient Cook Mode Timer Storage ───────────────
-    fun loadCookTimersLocal(): Map<String, CookTimerState> {
-        val raw = db.getKv("active_cook_timers_v1") ?: return emptyMap()
-        return try {
-            val type = object : com.google.gson.reflect.TypeToken<Map<String, CookTimerState>>() {}.type
-            gson.fromJson<Map<String, CookTimerState>>(raw, type).orEmpty()
-        } catch (ignored: Exception) {
-            emptyMap()
-        }
-    }
-
-    fun saveCookTimers(timers: Map<String, CookTimerState>) {
-        db.putKv("active_cook_timers_v1", gson.toJson(timers))
-        _cookTimers.value = timers
-    }
-
-    // ─── Meal Log Archive & Conservative Orphaned Image Cleanup ────────
-    private fun mealArchiveFile(): File = File(appContext.filesDir, "kitchen_meals_archive.json")
-
-    fun loadArchivedMeals(): List<MealLog> {
-        val f = mealArchiveFile()
-        if (!f.exists()) return emptyList()
-        return try {
-            val type = object : com.google.gson.reflect.TypeToken<List<MealLog>>() {}.type
-            gson.fromJson<List<MealLog>>(f.readText(), type).orEmpty()
-        } catch (ignored: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun appendMealArchive(overflow: List<MealLog>) {
-        if (overflow.isEmpty()) return
-        try {
-            val merged = (overflow + loadArchivedMeals())
-                .distinctBy { it.id }
-                .take(1500)
-            mealArchiveFile().writeText(gson.toJson(merged))
-        } catch (ignored: Exception) {}
-    }
-
-    fun cleanupOrphanedKitchenImages(): Int {
-        val cutoffMs = System.currentTimeMillis() - 86_400_000L // keep anything newer than 24h unconditionally
-        val k = loadKitchenBlobLocal()
-        val referenced = HashSet<String>()
-        fun track(path: String?) {
-            if (path.isNullOrBlank()) return
-            referenced.add(path)
-            referenced.add(File(path).name)
-        }
-        k.mealLogs.forEach { track(it.photoPath) }
-        loadArchivedMeals().forEach { track(it.photoPath) }
-        k.chatHistory.forEach { msg -> msg.allImagePaths().forEach { track(it) } }
-        k.items.forEach { track(it.photoPath) }
-        k.zones.forEach { track(it.photoPath) }
-        getQueuedMealSnaps().forEach { track(it.imagePath) }
-        db.getAllReceipts().forEach { track(it.imagePath) }
-
-        var deleted = 0
-        val dirs = listOf("meals", "kitchen", "chat").map { File(appContext.filesDir, it) }
-        for (dir in dirs) {
-            if (!dir.exists() || !dir.isDirectory) continue
-            dir.listFiles()?.forEach { file ->
-                if (!file.isFile) return@forEach
-                val nm = file.name
-                val isManaged = nm.startsWith("meal_") || nm.startsWith("img_")
-                if (isManaged && file.lastModified() < cutoffMs &&
-                    file.absolutePath !in referenced && nm !in referenced
-                ) {
-                    if (runCatching { file.delete() }.getOrDefault(false)) deleted++
-                }
-            }
-        }
-        return deleted
-    }
-
-    /**
-     * Offline [Cooked] handler for the Tonight home-screen widget.
-     */
-    fun logTonightWidgetCookedOffline(): Pair<String, List<String>> {
-        val cur = loadKitchenBlobLocal()
-        val tw = KitchenEngine.mapTonightWidgetState(cur, KitchenEngine.effectiveMealDateIso())
-        val meal = MealSlotPlan(
-            slot = tw.slot,
-            title = tw.dishTitle,
-            cookMinutes = tw.cookMinutes,
-            gearBadge = tw.gearBadges,
-            kcal = tw.kcal,
-            proteinG = tw.proteinG,
-            ingredients = tw.ingredients,
-            usesPantryNames = tw.usesPantryNames
-        )
-        val deducted = logTonightMealAndDeduct(meal, ateOutside = false)
-        return tw.dishTitle to deducted
-    }
-
-    /**
-     * Offline [Another] rotation handler for the Tonight home-screen widget (zero API calls).
-     */
-    fun bumpWidgetDishIndex() {
-        updateKitchenState { k ->
-            val next = k.widgetDishIndex + 1
-            k.copy(widgetDishIndex = next)
-        }
-    }
-
-    /**
-     * Splits bulk chicken/meat into N solo Freezer packs (~200g/pack) in the real FREEZER zone (60-day freshness).
-     */
-    fun splitIntoFreezerPacks(itemId: String, packCount: Int, gramsPerPack: Int = 200) {
-        val count = packCount.coerceIn(1, 20)
-        val grams = gramsPerPack.coerceIn(80, 1000)
-        snapshotKitchenForUndo()
-        updateKitchenState { k ->
-            var nextZones = k.zones
-            var freezerZone = nextZones.firstOrNull { it.kind == "FREEZER" }
-            if (freezerZone == null) {
-                freezerZone = KitchenZone(id = "z_freezer", name = "Freezer", kind = "FREEZER")
-                nextZones = listOf(freezerZone) + nextZones
-            }
-            val nextItems = k.items.map { item ->
-                if (item.id == itemId) {
-                    val freshDays = KitchenEngine.safeFreshnessDays(item.name, item.category, "FREEZER")
-                    item.copy(
-                        zoneId = freezerZone.id,
-                        fillLevel = "FULL",
-                        estimatedPortions = count,
-                        portionUnit = "packs",
-                        isPerishable = true,
-                        addedDate = todayIso(),
-                        freshDays = freshDays,
-                        note = "$count packs × ~${grams}g each (thaw 1 at 9 PM)"
-                    )
-                } else item
-            }
-            k.copy(zones = nextZones, items = nextItems)
-        }
-    }
-
-    fun saveOrUpdateDish(dish: SavedDish) {
-        updateKitchenState { k ->
-            val id = dish.id.ifBlank { "sd_${System.currentTimeMillis()}" }
-            val clean = dish.copy(
-                id = id,
-                rating = dish.rating.coerceIn(1, 5),
-                gearBadge = KitchenEngine.sanitizeGearBadge(dish.gearBadge)
-            )
-            val idx = k.savedDishes.indexOfFirst { it.id == id }
-            val next = if (idx >= 0) k.savedDishes.toMutableList().apply { this[idx] = clean } else listOf(clean) + k.savedDishes
-            k.copy(savedDishes = next)
-        }
-    }
-
-    fun rateSavedDish(dishId: String, stars: Int) {
-        updateKitchenState { k ->
-            k.copy(savedDishes = k.savedDishes.map { if (it.id == dishId) it.copy(rating = stars.coerceIn(1, 5)) else it })
-        }
-    }
-
-    fun deleteSavedDish(dishId: String) {
-        updateKitchenState { k -> k.copy(savedDishes = k.savedDishes.filterNot { it.id == dishId }) }
-    }
-
-    suspend fun refreshTonightOptionsNow(reason: String): Result<List<MealSlotPlan>> = withContext(Dispatchers.IO) {
-        try {
-            val cur = loadKitchenBlobLocal()
-            val fresh = KitchenAiClient.generateTonightOptions(cur, reason)
-            snapshotKitchenForUndo()
-            updateKitchenState { k ->
-                k.copy(tonightOptions = fresh.take(3), tonightOptionsDate = todayIso(), widgetDishIndex = 0)
-            }
-            Result.success(fresh.take(3))
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    suspend fun planWeeklyShopNow(monthFoodSpendRs: Double): Result<Pair<String, List<ShopItem>>> = withContext(Dispatchers.IO) {
-        try {
-            val cur = loadKitchenBlobLocal()
-            Result.success(KitchenAiClient.planWeeklyShoppingRun(cur, monthFoodSpendRs))
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    suspend fun scanPantryPhotoNow(imagePath: String, zoneName: String): Result<List<ScannedPantryItem>> = withContext(Dispatchers.IO) {
-        try {
-            Result.success(KitchenAiClient.scanPantryPhoto(imagePath, zoneName))
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    suspend fun analyzeMealPlateNow(imagePath: String?, hint: String, ateOutside: Boolean): Result<MealPhotoAnalysis> = withContext(Dispatchers.IO) {
-        try {
-            val k = loadKitchenBlobLocal()
-            Result.success(KitchenAiClient.analyzeMealPlate(imagePath, hint, ateOutside, k.items))
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    fun addOrUpdateUtensil(utensil: KitchenUtensil) {
-        updateKitchenState { k ->
-            val id = utensil.id.ifBlank { "ut_${System.currentTimeMillis()}" }
-            val clean = utensil.copy(id = id, count = utensil.count.coerceAtLeast(1))
-            val idx = k.utensils.indexOfFirst { it.id == id }
-            val next = if (idx >= 0) {
-                k.utensils.toMutableList().apply { this[idx] = clean }
-            } else {
-                k.utensils + clean
-            }
-            k.copy(utensils = next)
-        }
-    }
-
-    fun removeUtensil(utensilId: String) {
-        updateKitchenState { k -> k.copy(utensils = k.utensils.filterNot { it.id == utensilId }) }
-    }
-
-    fun importKitchenInventory(
-        rawJson: String,
-        mode: KitchenInventoryCodec.ImportMode
-    ): Result<KitchenInventoryCodec.ParsedKitchenImport> {
-        val current = loadKitchenBlobLocal()
-        val parsedRes = KitchenInventoryCodec.parse(rawJson, existingZones = current.zones)
-        val parsed = parsedRes.getOrElse { return Result.failure(it) }
-        updateKitchenState { cur -> KitchenInventoryCodec.mergeInto(cur, parsed, mode) }
-        return Result.success(parsed)
-    }
-
-    fun exportKitchenInventoryJson(): String = KitchenInventoryCodec.exportPrettyJson(loadKitchenBlobLocal())
-
-    suspend fun generateFourDayPlanNow(): Result<MealPlanBundle> = withContext(Dispatchers.IO) {
-        try {
-            val k = loadKitchenBlobLocal()
-            val plan = KitchenAiClient.generateFourDayMealPlan(
-                profile = k.profile,
-                zones = k.zones,
-                items = k.items,
-                emptyDabbas = k.emptyDabbas,
-                recentMeals = k.mealLogs,
-                utensils = k.utensils
-            )
-            if (AiClient.lastKitchenDiagnostic.isNotBlank()) {
-                db.putKv("last_kitchen_diag", AiClient.lastKitchenDiagnostic)
-            }
-            updateKitchenState { cur -> cur.copy(mealPlan = plan) }
-            Result.success(plan)
-        } catch (e: Exception) {
-            if (AiClient.lastKitchenDiagnostic.isNotBlank()) {
-                db.putKv("last_kitchen_diag", AiClient.lastKitchenDiagnostic)
-            }
-            Result.failure(e)
-        }
-    }
-
-    /**
-     * Auto-refreshes the 4-day rolling backup meal plan if mapping is complete and <= 1 future day remains cached.
-     */
-    suspend fun refreshKitchenPlanIfLowBackup(): Boolean = withContext(Dispatchers.IO) {
-        val k = loadKitchenBlobLocal()
-        if (!k.profile.mappingCompleted) return@withContext false
-        val todayStr = todayIso()
-        val remainingDays = k.mealPlan?.days?.count { it.date >= todayStr } ?: 0
-        if (remainingDays <= 1) {
-            val res = generateFourDayPlanNow()
-            return@withContext res.isSuccess
-        }
-        false
     }
 
 
@@ -2248,7 +1133,6 @@ class TijoriRepository(private val appContext: Context) {
             periodType = periodType,
             entries = _entries.value,
             rentLedger = _rentLedger.value,
-            kitchen = _kitchen.value,
             confirmedNoSpendDates = getNoSpendDates(),
             dismissedFactIds = getDismissedFactIds(),
             dismissedKinds = getDismissedFactKinds()
@@ -2432,102 +1316,16 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     // ═══════════════════════════════════════════════════════════════
-    // STAGE 8: KITCHEN PLATE DRAFT LINK (Eating-out entry -> 1-tap meal draft)
+    // SMS RADAR & MONTHLY MULTI-FILE STATEMENT TALLY
     // ═══════════════════════════════════════════════════════════════
 
-    private fun loadPlateDraftsLocal(): List<PlateDraft> {
-        val raw = db.getKv("kitchen_plate_drafts") ?: return emptyList()
-        val t = object : com.google.gson.reflect.TypeToken<List<PlateDraft>>() {}.type
-        return try { gson.fromJson(raw, t) ?: emptyList() } catch (ignored: Exception) { emptyList() }
+    fun getMonthlySavingsGoal(): Double = db.getKv("monthly_savings_goal")?.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+    fun setMonthlySavingsGoal(goalRs: Double) {
+        val clean = goalRs.coerceAtLeast(0.0)
+        db.putKv("monthly_savings_goal", clean.toString())
+        _monthlySavingsGoal.value = clean
+        reloadFromLocal()
     }
-
-    private fun savePlateDraftsLocal(list: List<PlateDraft>) {
-        db.putKv("kitchen_plate_drafts", gson.toJson(list.take(12)))
-    }
-
-    private fun maybeCreatePlateDraftForEntry(entry: Entry) {
-        if (entry.type != "expense" && entry.type != "split") return
-        if (!CategoryEngine.isEatingOut(entry)) return
-        if (entry.note.isBlank()) return
-        val cur = loadPlateDraftsLocal()
-        if (cur.any { it.entryId == entry.id }) return
-        val draft = PlateDraft(
-            id = "pd_${entry.id}",
-            entryId = entry.id,
-            date = entry.date,
-            title = entry.note.trim(),
-            amountRs = entry.amount
-        )
-        savePlateDraftsLocal(listOf(draft) + cur)
-    }
-
-    fun dismissPlateDraft(draftId: String) {
-        val next = loadPlateDraftsLocal().filterNot { it.id == draftId }
-        savePlateDraftsLocal(next)
-        reloadDraftsOnly()
-    }
-
-    // ═══════════════════════════════════════════════════════════════
-    // STAGE 11: FINANCE -> KITCHEN GROCERY RESTOCK & PRICE BRIDGE
-    // ═══════════════════════════════════════════════════════════════
-
-    private fun loadGroceryDraftsLocal(): List<GroceryRestockDraft> {
-        val raw = db.getKv("kitchen_grocery_drafts") ?: return emptyList()
-        val t = object : com.google.gson.reflect.TypeToken<List<GroceryRestockDraft>>() {}.type
-        return try { gson.fromJson(raw, t) ?: emptyList() } catch (ignored: Exception) { emptyList() }
-    }
-
-    private fun saveGroceryDraftsLocal(list: List<GroceryRestockDraft>) {
-        db.putKv("kitchen_grocery_drafts", gson.toJson(list.take(12)))
-    }
-
-    private fun maybeCreateGroceryDraftForEntry(entry: Entry) {
-        if (entry.type != "expense" && entry.type != "split") return
-        if (!CategoryEngine.isHomeFood(entry)) return
-        if (entry.note.isBlank() || entry.amount <= 0.0) return
-        val cur = loadGroceryDraftsLocal()
-        if (cur.any { it.entryId == entry.id }) return
-        val k = loadKitchenBlobLocal()
-        val candidates = FoodEconomyEngine.extractCandidateGroceryItems(
-            note = entry.note,
-            knownPantryNames = k.items.map { it.name },
-            openShopNames = k.shopItems.filterNot { it.checked }.map { it.name }
-        )
-        if (candidates.isEmpty()) return
-        val draft = GroceryRestockDraft(
-            id = "gd_${entry.id}",
-            entryId = entry.id,
-            date = entry.date,
-            note = entry.note.trim(),
-            amountRs = entry.amount,
-            candidateItems = candidates
-        )
-        saveGroceryDraftsLocal(listOf(draft) + cur)
-    }
-
-    fun confirmGroceryDraft(draftId: String): Int {
-        val cur = loadGroceryDraftsLocal()
-        val draft = cur.find { it.id == draftId } ?: return 0
-        val next = cur.filterNot { it.id == draftId }
-        saveGroceryDraftsLocal(next)
-        _groceryDrafts.value = next
-        val perItemPairs = if (draft.candidateItems.size == 1 && draft.amountRs > 0.0) {
-            listOf(draft.candidateItems.first() to draft.amountRs)
-        } else {
-            draft.candidateItems.map { it to 0.0 }
-        }
-        return restockFromGroceryItems(perItemPairs, source = "expense", date = draft.date)
-    }
-
-    fun dismissGroceryDraft(draftId: String) {
-        val next = loadGroceryDraftsLocal().filterNot { it.id == draftId }
-        saveGroceryDraftsLocal(next)
-        reloadDraftsOnly()
-    }
-
-    // ═══════════════════════════════════════════════════════════════
-    // SMS RADAR & WEEKLY MULTI-FILE STATEMENT TALLY
-    // ═══════════════════════════════════════════════════════════════
 
     fun isSmsRadarEnabled(): Boolean = db.getKv("sms_radar_enabled") == "1"
     fun setSmsRadarEnabled(enabled: Boolean) { db.putKv("sms_radar_enabled", if (enabled) "1" else "0") }
@@ -2731,34 +1529,43 @@ class TijoriRepository(private val appContext: Context) {
         return uri.lastPathSegment?.substringAfterLast("/") ?: "statement.pdf"
     }
 
-    fun runWeeklyTally(
+    fun runMonthlyTally(
         statements: List<ParsedStatement>,
-        days: Int = 7,
-        partialMode: Boolean = false
+        windowStart: String = TallyEngine.defaultMonthlyWindow().first,
+        windowEnd: String = TallyEngine.defaultMonthlyWindow().second,
+        partialMode: Boolean = true
     ): TallySessionResult {
-        val rows = statements.filter { !it.isCreditCardStatement }.flatMap { it.rows }
-        val today = LocalDate.now().toString()
-        val start = rows.minOfOrNull { it.date } ?: today
-        val end = rows.maxOfOrNull { it.date } ?: today
-        return TallyEngine.reconcileWeekly(
+        return TallyEngine.reconcileMonthly(
             statements = statements,
             tijoriEntries = _entries.value,
             smsAlerts = _smsAlerts.value,
             ownPhones = getOwnPhoneSet(),
             learnedAliases = _merchantAliases.value,
             watermarks = _watermarks.value,
-            windowStart = start,
-            windowEnd = end,
+            windowStart = windowStart,
+            windowEnd = windowEnd,
             partialMode = partialMode,
             savedLinks = db.getAllTallyLinks()
         )
+    }
+
+    fun runWeeklyTally(
+        statements: List<ParsedStatement>,
+        days: Int = 30,
+        partialMode: Boolean = true
+    ): TallySessionResult {
+        val rows = statements.filter { !it.isCreditCardStatement }.flatMap { it.rows }
+        val (defStart, defEnd) = TallyEngine.defaultMonthlyWindow()
+        val start = rows.minOfOrNull { it.date } ?: defStart
+        val end = rows.maxOfOrNull { it.date } ?: defEnd
+        return runMonthlyTally(statements, start, end, partialMode)
     }
 
     suspend fun runTallyAiDetectiveNow(session: TallySessionResult): Result<List<AiDetectiveProposal>> = withContext(Dispatchers.IO) {
         try {
             val props = AiClient.runTallyDetective(session)
             if (props != null) Result.success(props)
-            else Result.failure(RuntimeException("Heavy AI unavailable — queued for off-peak retry"))
+            else Result.failure(RuntimeException(if (!AiClient.hasAnyApiKey()) AiClient.NO_KEYS_MSG else "AI busy — queued for off-peak retry"))
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -2776,6 +1583,34 @@ class TijoriRepository(private val appContext: Context) {
         )
         addEntryOfflineFirst(entry)
         db.replaceTallyLinks(TallyEngine.fingerprint(row), listOf(entry.id))
+    }
+
+    fun logAllInterestAndTds(rows: List<StatementRow>): Int {
+        if (rows.isEmpty()) return 0
+        val baseId = System.currentTimeMillis()
+        val entriesToAdd = rows.mapIndexed { idx, row ->
+            val isCredit = row.direction == "CREDIT"
+            Entry(
+                id = (baseId + idx).toString(),
+                date = row.date,
+                type = if (isCredit) "income" else "expense",
+                amount = row.amount,
+                category = if (isCredit) "Other Income" else "Admin and learning",
+                subcategory = if (isCredit) "Other Income" else "Fees and documents",
+                categoryId = if (isCredit) "income.other" else "admin_learning.fees_docs",
+                catSource = CatSource.USER.name,
+                catSure = true,
+                taxonomyVer = CategoryEngine.TAXONOMY_VERSION,
+                account = "Bank",
+                note = "${row.sourceName} ${if (isCredit) "interest" else "TDS"}: ${row.description.take(36)}",
+                syncStatus = "PENDING"
+            )
+        }
+        addEntriesOfflineFirst(entriesToAdd)
+        rows.zip(entriesToAdd).forEach { (row, entry) ->
+            db.replaceTallyLinks(TallyEngine.fingerprint(row), listOf(entry.id))
+        }
+        return entriesToAdd.size
     }
 
     fun ignoreStatementRow(row: StatementRow) {
@@ -2805,7 +1640,7 @@ class TijoriRepository(private val appContext: Context) {
 
 
     // ═══════════════════════════════════════════════════════════════
-    // v2.3: 4-KEY FIREBASE VAULT, CA REPORTS, PERSISTENT TALLY & AUTO SMS
+    // API KEY VAULT, MONEY BRIEF STORAGE, PERSISTENT TALLY & AUTO SMS
     // ═══════════════════════════════════════════════════════════════
 
     fun getGoogleKeySlots(): List<String> {
@@ -2816,15 +1651,9 @@ class TijoriRepository(private val appContext: Context) {
     fun saveFourKeyVaultToFirebase(slots: List<String>, openRouterKey: String) {
         val migrated = AiModelRouter.migrateLegacyKeysToEntries(
             googleKeys = slots,
-            openRouterKey = openRouterKey,
-            kitchenGeminiKeys = getKitchenGeminiKeysRaw().lines().map { it.trim() }.filter { it.isNotBlank() },
-            kitchenOpenRouterKey = getKitchenOpenRouterKey()
+            openRouterKey = openRouterKey
         )
         saveApiKeysToFirebase(migrated)
-    }
-
-    fun saveKitchenKeysWithFirebase(geminiMultiline: String, openRouterKey: String) {
-        saveKitchenApiKeys(geminiMultiline, openRouterKey)
     }
 
     private fun saveCaReportLocal(periodType: String, doc: CaReportDoc) {
@@ -2893,7 +1722,10 @@ class TijoriRepository(private val appContext: Context) {
         val batch = loadSavedStatementBatchLocal() ?: return@withContext true
         if (batch.statements.isEmpty() || batch.aiStatus == "DONE") return@withContext true
 
-        val session = runWeeklyTally(batch.statements, batch.days, batch.partialMode)
+        val (defStart, defEnd) = TallyEngine.defaultMonthlyWindow()
+        val wStart = batch.windowStart.ifBlank { defStart }
+        val wEnd = batch.windowEnd.ifBlank { defEnd }
+        val session = runMonthlyTally(batch.statements, wStart, wEnd, batch.partialMode)
         if (session.missingInTijori.isEmpty() && session.missingOnStatement.isEmpty()) {
             saveStatementBatchLocal(batch.copy(aiStatus = "DONE", aiProposals = emptyList(), aiModelUsed = "kotlin-exact"))
             return@withContext true
@@ -2903,7 +1735,7 @@ class TijoriRepository(private val appContext: Context) {
             saveStatementBatchLocal(
                 batch.copy(
                     aiStatus = "DONE",
-                    aiModelUsed = AiClient.lastAnalysisDiagnostic.substringBefore(" ").ifBlank { "gemini-helium" },
+                    aiModelUsed = AiClient.lastAnalysisDiagnostic.substringBefore(" ").ifBlank { "gemini-4-hydrogen" },
                     aiProposals = props
                 )
             )
@@ -2915,25 +1747,44 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     fun hasAnyPendingOffPeakAiWork(): Boolean {
+        if (!AiClient.hasAnyApiKey()) return false
         val batchPending = loadSavedStatementBatchLocal()?.aiStatus == "PENDING_AI"
         val smsPending = db.getKv("sms_audit_pending") == "1"
         val caPending = listOf("daily", "weekly", "monthly").any { db.getKv("ca_pending_$it") == "1" }
         return batchPending || smsPending || caPending
     }
 
-    fun shouldSendSaturdayStatementReminderToday(): Boolean {
+    fun shouldSendMonthlyTallyReminderToday(): Boolean {
         val today = LocalDate.now()
-        if (today.dayOfWeek != DayOfWeek.SATURDAY) return false
-        return db.getKv("last_sat_tally_reminder_day").orEmpty() != today.toString()
+        if (today.dayOfMonth != 1) return false
+        if (isLastMonthTallied(today)) return false
+        return db.getKv("last_monthly_tally_reminder_ym").orEmpty() != today.toString().take(7)
     }
 
-    fun markSaturdayStatementReminderSent() {
-        db.putKv("last_sat_tally_reminder_day", LocalDate.now().toString())
+    fun markMonthlyTallyReminderSent() {
+        db.putKv("last_monthly_tally_reminder_ym", LocalDate.now().toString().take(7))
+    }
+
+    fun lastMonthKey(today: LocalDate = LocalDate.now()): String =
+        java.time.YearMonth.from(today).minusMonths(1).toString()
+
+    fun isLastMonthTallied(today: LocalDate = LocalDate.now()): Boolean =
+        db.getKv("last_tallied_ym").orEmpty() >= lastMonthKey(today)
+
+    fun markMonthTallied(yearMonthStr: String) {
+        if (yearMonthStr.isNotBlank()) db.putKv("last_tallied_ym", yearMonthStr)
+    }
+
+    fun isTallyBannerDismissedForLastMonth(today: LocalDate = LocalDate.now()): Boolean =
+        db.getKv("tally_banner_dismissed_ym").orEmpty() == lastMonthKey(today)
+
+    fun dismissTallyBannerForLastMonth(today: LocalDate = LocalDate.now()) {
+        db.putKv("tally_banner_dismissed_ym", lastMonthKey(today))
     }
 
 
     // ═══════════════════════════════════════════════════════════════
-    // v2.4: CA ARCHIVE, MERCHANT ALIASES, WATERMARKS, ATM ENVELOPE & CC REMINDERS
+    // ARCHIVE, MERCHANT ALIASES, WATERMARKS, ATM ENVELOPE & CC REMINDERS
     // ═══════════════════════════════════════════════════════════════
 
     private fun caArchiveKeyFor(doc: CaReportDoc): String {
@@ -2978,7 +1829,6 @@ class TijoriRepository(private val appContext: Context) {
             val existing = map[key]
             if (existing == null || parsed.generatedAt > existing.generatedAt) {
                 map[key] = parsed
-                // Also hydrate latest per-period slot if newer than local
                 val curSlot = loadCaReportLocal(parsed.periodType)
                 if (curSlot == null || parsed.generatedAt > curSlot.generatedAt) {
                     saveCaReportLocal(parsed.periodType, parsed)
@@ -3014,10 +1864,10 @@ class TijoriRepository(private val appContext: Context) {
     }
 
     /**
-     * Finish Week Purge: updates Continuity Watermarks per account (and syncs to Firestore),
-     * then wipes raw imported statement rows from local SQLite so nothing sensitive lingers!
+     * Finish Month Purge: marks the reconciled month complete, updates Continuity Watermarks
+     * per account (and syncs to Firestore), then wipes raw imported statement rows from local SQLite.
      */
-    fun finishWeeklyTallyAndPurge(): Int {
+    fun finishMonthlyTallyAndPurge(): Int {
         val batch = loadSavedStatementBatchLocal() ?: return 0
         val curWm = loadWatermarksLocal().toMutableMap()
         var updated = 0
@@ -3028,15 +1878,18 @@ class TijoriRepository(private val appContext: Context) {
             curWm[st.sourceName] = AccountWatermark(st.sourceName, lastDate, closeBal)
             updated++
         }
+        val reconciledYm = batch.windowEnd.take(7).ifBlank { lastMonthKey() }
+        markMonthTallied(reconciledYm)
         val json = gson.toJson(curWm)
         db.putKv("tally_watermarks_json", json)
         db.putKv("tally_watermarks_updated_at", Instant.now().toString())
         db.enqueueSyncOp("SAVE_WATERMARKS", "tally_watermarks", json)
-        // Purge raw statement batch from SQLite!
         saveStatementBatchLocal(null)
         scheduleBackgroundSync()
         return updated
     }
+
+    fun finishWeeklyTallyAndPurge(): Int = finishMonthlyTallyAndPurge()
 
     fun logAllUnloggedBankFees(fees: List<StatementRow>): Int {
         if (fees.isEmpty()) return 0

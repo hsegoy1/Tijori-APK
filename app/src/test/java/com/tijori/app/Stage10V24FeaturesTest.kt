@@ -215,19 +215,16 @@ class Stage10V24FeaturesTest {
         assertFalse(healed.executiveBrief.contains("[{\"kind\""))
         assertFalse(healed.executiveBrief.contains("[\"Rent"))
         assertEquals("No spend today vs 1.3k baseline. Free cash 551k after earmarking 34.4k for dues.", healed.executiveBrief)
-        assertEquals("Liquidity strong: 551k free cash covers 16.2 months.", healed.shelfCommentary)
-        assertEquals("Daily burn zero vs 1.3k baseline; 14-day median variable 675/day.", healed.paceOrStructureNote)
-        assertEquals("Month-end forecast 42.3k. Runway holds at 16.2m.", healed.forecastOrAnnualNote)
         assertEquals(2, healed.findings.size)
-        assertEquals("PRIORITY", healed.findings[0].kind)
+        assertEquals("HEADS UP", healed.findings[0].kind)
         assertEquals("MARK_RENT_PAID", healed.findings[0].action)
         assertEquals(listOf("101"), healed.findings[1].evidenceIds)
-        assertEquals(2, healed.watchlist.size)
 
         val schema = CaAnalystEngine.buildGeminiResponseSchema()
         assertEquals("OBJECT", schema.get("type").asString)
+        assertTrue(schema.getAsJsonObject("properties").has("headline"))
+        assertTrue(schema.getAsJsonObject("properties").has("executiveBrief"))
         assertTrue(schema.getAsJsonObject("properties").has("findings"))
-        assertTrue(schema.getAsJsonObject("properties").has("watchlist"))
     }
 
 }

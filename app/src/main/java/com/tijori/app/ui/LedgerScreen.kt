@@ -471,7 +471,7 @@ private fun EntryRowCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val dashColor = if (isUnsure) TijoriColors.KitchenAccent else TijoriColors.Hairline
+                    val dashColor = if (isUnsure) TijoriColors.Committed else TijoriColors.Hairline
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
@@ -498,7 +498,7 @@ private fun EntryRowCard(
                         Text(
                             text = if (isUnsure && !isPendingLlm) "$chipLabel ?" else chipLabel,
                             fontSize = 11.sp,
-                            color = if (isUnsure) TijoriColors.KitchenAccent else TijoriColors.TextDim
+                            color = if (isUnsure) TijoriColors.Committed else TijoriColors.TextDim
                         )
                     }
 

@@ -19,10 +19,7 @@ enum class FactKind {
     ONE_OFF,
     WEEKDAY_PEAK,
     MISSING_BILL,
-    DATA_CONFIDENCE,
-    PROTEIN_PRICE,
-    EMPTY_DABBA_EFFECT,
-    BUY_VS_EAT
+    DATA_CONFIDENCE
 }
 
 enum class FactConfidence {
@@ -55,21 +52,19 @@ data class FactsBundle(
 }
 
 /**
- * Deterministic, offline-first Facts Engine (Stage 2).
+ * Deterministic, offline-first Facts Engine.
  * Kotlin calculates every number, window, weekday, and evidence ID;
- * downstream AI only selects, ranks, and phrases facts using placeholders.
+ * downstream AI only selects, ranks, and phrases facts in plain English.
  */
 object FactsEngine {
     private val RECURRING_BILL_SUBCATS = listOf("Internet/Mobile", "Electricity", "Water", "Gas", "Gym")
     private val NON_HABIT_CATEGORIES = setOf("Housing & Utilities", "Home and bills", "Finance & Fees", "Admin and learning")
     private val NON_ONEOFF_CATEGORIES = setOf("Housing & Utilities", "Home and bills", "Groceries", "Home food", "Finance & Fees")
-    private val PROTEIN_KEYWORDS = listOf("chicken", "mutton", "egg", "anda", "kukhura", "khasi", "paneer", "curd", "dahi", "sattu", "soy", "masu", "protein", "whey")
 
     fun buildFacts(
         periodType: String,
         entries: List<Entry>,
         rentLedger: RentLedger? = null,
-        kitchen: KitchenStateBlob? = null,
         confirmedNoSpendDates: Set<String> = emptySet(),
         dismissedFactIds: Set<String> = emptySet(),
         dismissedKinds: Set<FactKind> = emptySet(),
@@ -450,11 +445,6 @@ object FactsEngine {
             }
         }
 
-        // 13. Kitchen Cross-Space Facts (cleanly silent when Kitchen isn't mapped yet or lacks threshold data)
-        if (kitchen != null && kitchen.profile.mappingCompleted) {
-            addKitchenFactsIfEligible(facts, allExpenses, kitchen, today)
-        }
-
         // Filter out user-dismissed facts/kinds cleanly before LLM sees them
         val visibleFacts = facts.filter { it.id !in dismissedFactIds && it.kind !in dismissedKinds }
 
@@ -475,114 +465,6 @@ object FactsEngine {
             personRealToAlias = realToAlias,
             isQuietDay = isQuietDay
         )
-    }
-
-    private fun addKitchenFactsIfEligible(
-        facts: MutableList<InsightFact>,
-        allExpenses: List<Entry>,
-        kitchen: KitchenStateBlob,
-        today: LocalDate
-    ) {
-        val todayStr = today.toString()
-        val last30Start = today.minusDays(29).toString()
-        val recentMeals = kitchen.mealLogs.filter { it.date in last30Start..todayStr && it.proteinG > 0 }
-        val homeMeals = recentMeals.filter { !it.ateOutside }
-        val outsideMeals = recentMeals.filter { it.ateOutside }
-
-        // A) Protein price: Rs per 10g protein home vs outside (ONLY when 5+ items on each side)
-        if (homeMeals.size >= 5 && outsideMeals.size >= 5) {
-            val homeFoodSpend = allExpenses.filter { it.date in last30Start..todayStr && CategoryEngine.isHomeFood(it) }
-            val outFoodSpend = allExpenses.filter { it.date in last30Start..todayStr && CategoryEngine.isEatingOut(it) }
-            val homeProtTotal = homeMeals.sumOf { it.proteinG }
-            val outProtTotal = outsideMeals.sumOf { it.proteinG }
-            val homeRs = homeFoodSpend.sumOf { it.amount }
-            val outRs = outFoodSpend.sumOf { it.amount }
-            if (homeFoodSpend.size >= 5 && outFoodSpend.size >= 5 && homeProtTotal > 0 && outProtTotal > 0 && homeRs > 0 && outRs > 0) {
-                val homeRsPer10g = round2((homeRs / homeProtTotal.toDouble()) * 10.0)
-                val outRsPer10g = round2((outRs / outProtTotal.toDouble()) * 10.0)
-                facts.add(
-                    InsightFact(
-                        id = "protein_price",
-                        kind = FactKind.PROTEIN_PRICE,
-                        window = "30d:$last30Start..$todayStr",
-                        values = mapOf(
-                            "homeRsPer10g" to homeRsPer10g,
-                            "outsideRsPer10g" to outRsPer10g,
-                            "homeMealsCount" to homeMeals.size,
-                            "outsideMealsCount" to outsideMeals.size,
-                            "isRangeEstimate" to true
-                        ),
-                        evidence = (homeFoodSpend + outFoodSpend).map { it.id },
-                        confidence = FactConfidence.MEDIUM
-                    )
-                )
-            }
-        }
-
-        // B) Empty-dabba effect: outside food on days with no ready protein vs days with it (ONLY when 4+ weeks of data)
-        val earliestMeal = kitchen.mealLogs.minOfOrNull { it.date }?.let {
-            try { LocalDate.parse(it) } catch (ignored: Exception) { null }
-        }
-        val kitchenDays = if (earliestMeal != null) ChronoUnit.DAYS.between(earliestMeal, today) else 0L
-        if (kitchenDays >= 28L) {
-            val readyProteinNow = kitchen.items.any { it.fillLevel != "EMPTY" && isProteinItem(it.name, it.category) }
-            val homeCookedDates = kitchen.mealLogs.filter { !it.ateOutside && it.proteinG >= 20 }.map { it.date }.toSet()
-            val outByDate = allExpenses.filter { it.date in last30Start..todayStr && CategoryEngine.isEatingOut(it) }
-                .groupBy { it.date }
-                .mapValues { (_, l) -> l.sumOf { it.amount } }
-            var withHomeSum = 0.0; var withHomeDays = 0
-            var noHomeSum = 0.0; var noHomeDays = 0
-            for (i in 0..27) {
-                val iso = today.minusDays(i.toLong()).toString()
-                val outAmt = outByDate[iso] ?: 0.0
-                if (iso in homeCookedDates) { withHomeSum += outAmt; withHomeDays++ }
-                else { noHomeSum += outAmt; noHomeDays++ }
-            }
-            if (withHomeDays >= 5 && noHomeDays >= 5) {
-                facts.add(
-                    InsightFact(
-                        id = "empty_dabba_effect",
-                        kind = FactKind.EMPTY_DABBA_EFFECT,
-                        window = "28d:${today.minusDays(27)}..$todayStr",
-                        values = mapOf(
-                            "outsideAvgWithHomeProtein" to round2(withHomeSum / withHomeDays),
-                            "outsideAvgWithoutHomeProtein" to round2(noHomeSum / noHomeDays),
-                            "readyProteinInPantryNow" to readyProteinNow
-                        ),
-                        evidence = allExpenses.filter { it.date in last30Start..todayStr && CategoryEngine.isEatingOut(it) }.map { it.id },
-                        confidence = FactConfidence.MEDIUM
-                    )
-                )
-            }
-        }
-
-        // C) Buy vs Eat: protein bought vs protein meals logged in last 14 days (ONLY when both logs exist)
-        val last14Start = today.minusDays(13).toString()
-        val proteinBuys = allExpenses.filter {
-            it.date in last14Start..todayStr &&
-                CategoryEngine.isHomeFood(it) &&
-                isProteinItem(it.note, it.subcategory)
-        }
-        val homeProteinMeals14 = kitchen.mealLogs.filter {
-            it.date in last14Start..todayStr && !it.ateOutside && it.proteinG >= 15
-        }
-        if (proteinBuys.isNotEmpty() && homeProteinMeals14.isNotEmpty()) {
-            facts.add(
-                InsightFact(
-                    id = "buy_vs_eat",
-                    kind = FactKind.BUY_VS_EAT,
-                    window = "14d:$last14Start..$todayStr",
-                    values = mapOf(
-                        "proteinGrocerySpend" to round2(proteinBuys.sumOf { it.amount }),
-                        "proteinGroceryBuys" to proteinBuys.size,
-                        "homeProteinMealsLogged" to homeProteinMeals14.size,
-                        "homeProteinGramsLogged" to homeProteinMeals14.sumOf { it.proteinG }
-                    ),
-                    evidence = proteinBuys.map { it.id },
-                    confidence = FactConfidence.MEDIUM
-                )
-            )
-        }
     }
 
     /**
@@ -634,12 +516,6 @@ object FactsEngine {
             }
         }
         return rawVal.toString()
-    }
-
-    private fun isProteinItem(name: String, categoryOrSub: String): Boolean {
-        if (categoryOrSub.contains("Meat", ignoreCase = true) || categoryOrSub.contains("Protein", ignoreCase = true)) return true
-        val lower = name.lowercase(Locale.US)
-        return PROTEIN_KEYWORDS.any { lower.contains(it) }
     }
 
     private fun normalizeKey(raw: String): String =

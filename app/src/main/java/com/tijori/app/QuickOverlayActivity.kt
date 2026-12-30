@@ -59,17 +59,25 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
 import com.tijori.app.data.*
+import com.tijori.app.ui.AppLockOverlay
 import com.tijori.app.ui.TabularNumStyle
 import com.tijori.app.ui.TijoriColors
+import com.tijori.app.ui.TijoriHaptics
 import com.tijori.app.ui.TijoriTheme
 import kotlinx.coroutines.launch
 import java.io.File
 
-class QuickOverlayActivity : ComponentActivity() {
+class QuickOverlayActivity : FragmentActivity() {
     private lateinit var repo: TijoriRepository
     private var pendingCameraFile: File? = null
     private var spokenPhrase by mutableStateOf<String?>(null)
+    private var isLockedState by mutableStateOf(false)
+    private var suppressNextRelock = false
+    private var pendingAutoVoice = false
 
     private val requestCameraPerm = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -103,6 +111,7 @@ class QuickOverlayActivity : ComponentActivity() {
 
     private fun startVoiceCapture() {
         try {
+            suppressNextRelock = true
             val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PROMPT, "Say amount & item (e.g. 250 petrol bank, 180 momo cash)")
@@ -136,36 +145,133 @@ class QuickOverlayActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         repo = TijoriRepository.get(this)
         val initialMode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_ENTRY
+        pendingAutoVoice = intent?.getBooleanExtra(EXTRA_AUTO_VOICE, false) == true
+
+        if (repo.security.isLockEnabled() && repo.security.shouldRelockAfterBackground()) {
+            isLockedState = true
+        }
 
         setContent {
             TijoriTheme {
-                FloatingQuickCardRoot(
-                    repo = repo,
-                    initialMode = initialMode,
-                    spokenPhrase = spokenPhrase,
-                    onConsumeSpoken = { spokenPhrase = null },
-                    onVoiceClick = { startVoiceCapture() },
-                    onCameraClick = { startCamera() },
-                    onGalleryClick = {
-                        pickGalleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    onDoneAndClose = { msg ->
-                        if (msg.isNotBlank()) Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                        finish()
-                    },
-                    onDismiss = { finish() }
-                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (!isLockedState) {
+                        LaunchedEffect(pendingAutoVoice) {
+                            if (pendingAutoVoice) {
+                                pendingAutoVoice = false
+                                startVoiceCapture()
+                            }
+                        }
+                        FloatingQuickCardRoot(
+                            repo = repo,
+                            initialMode = initialMode,
+                            spokenPhrase = spokenPhrase,
+                            onConsumeSpoken = { spokenPhrase = null },
+                            onVoiceClick = { startVoiceCapture() },
+                            onCameraClick = { startCamera() },
+                            onGalleryClick = {
+                                suppressNextRelock = true
+                                pickGalleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            },
+                            onDoneAndClose = { msg ->
+                                if (msg.isNotBlank()) Toast.makeText(this@QuickOverlayActivity, msg, Toast.LENGTH_SHORT).show()
+                                finish()
+                            },
+                            onDismiss = { finish() }
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = isLockedState,
+                        enter = fadeIn(tween(140)),
+                        exit = fadeOut(tween(180))
+                    ) {
+                        val bioAvailable = remember { canUseBiometric() && repo.security.isBiometricEnabled() }
+                        LaunchedEffect(isLockedState) {
+                            if (isLockedState && bioAvailable) {
+                                triggerBiometricPrompt()
+                            }
+                        }
+                        AppLockOverlay(
+                            showBiometricButton = bioAvailable,
+                            onBiometricClick = { triggerBiometricPrompt() },
+                            onVerifyPin = { pin -> repo.security.verifyPin(pin) },
+                            onUnlocked = {
+                                repo.security.recordBackgroundTimestamp()
+                                isLockedState = false
+                            }
+                        )
+                    }
+                }
             }
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (suppressNextRelock) {
+            suppressNextRelock = false
+            return
+        }
+        if (!isLockedState && repo.security.isLockEnabled() && repo.security.shouldRelockAfterBackground()) {
+            isLockedState = true
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!suppressNextRelock && !isLockedState && repo.security.isLockEnabled()) {
+            repo.security.recordBackgroundTimestamp()
+        }
+    }
+
+    private fun canUseBiometric(): Boolean {
+        val mgr = BiometricManager.from(this)
+        val res = mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK)
+        return res == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    private fun triggerBiometricPrompt() {
+        try {
+            val executor = ContextCompat.getMainExecutor(this)
+            val rootView = window.decorView
+            val prompt = BiometricPrompt(
+                this,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        TijoriHaptics.confirm(rootView)
+                        repo.security.recordBackgroundTimestamp()
+                        isLockedState = false
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        TijoriHaptics.reject(rootView)
+                    }
+                }
+            )
+            val info = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock Tijori")
+                .setSubtitle("Use face or fingerprint")
+                .setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK
+                )
+                .setConfirmationRequired(false)
+                .setNegativeButtonText("Use PIN")
+                .build()
+            prompt.authenticate(info)
+        } catch (ignored: Exception) {}
+    }
+
     private fun startCamera() {
+        suppressNextRelock = true
         val ok = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (ok) launchCamera() else requestCameraPerm.launch(Manifest.permission.CAMERA)
     }
 
     private fun launchCamera() {
         try {
+            suppressNextRelock = true
             val dir = File(filesDir, "receipts").apply { mkdirs() }
             val file = File(dir, "rcpt_${System.currentTimeMillis()}.jpg")
             pendingCameraFile = file
@@ -189,6 +295,7 @@ class QuickOverlayActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_MODE = "overlay_mode"
+        const val EXTRA_AUTO_VOICE = "auto_voice"
         const val MODE_ENTRY = "entry"
         const val MODE_AI = "ai"
         const val MODE_SCAN = "scan"

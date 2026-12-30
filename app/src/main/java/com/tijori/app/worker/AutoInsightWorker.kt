@@ -28,8 +28,8 @@ class AutoInsightWorker(
     override suspend fun getForegroundInfo(): ForegroundInfo {
         val notif = NotificationCompat.Builder(applicationContext, TijoriApp.CHANNEL_INSIGHTS)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Tijori CA & Tally")
-            .setContentText("Auditing bank SMS, statements & CA brief…")
+            .setContentTitle("Tijori · Daily Check")
+            .setContentText("Checking bank SMS, statements & money brief…")
             .setProgress(100, 0, true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
@@ -50,7 +50,7 @@ class AutoInsightWorker(
                 }.joinToString(" · ")
                 postNotification(
                     NOTIF_ID_HYGIENE,
-                    "Tijori · Daily AI Check",
+                    "Tijori · Daily Check",
                     "$msg — tap to review.",
                     MainActivity.ACTION_OPEN_INSIGHTS
                 )
@@ -80,30 +80,28 @@ class AutoInsightWorker(
                 postNotification(NOTIF_ID_CC_DUE, "Nabil Credit Card Due Soon", dueMsg, MainActivity.ACTION_OPEN_PAY_CC)
             }
 
-            // 3. Process persisted Weekly Statement Batch saved in SQLite (off-peak safe!)
+            // 3. Process persisted Statement Tally Batch saved in SQLite (off-peak safe!)
             val hadPendingBatch = repo.loadSavedStatementBatchLocal()?.aiStatus == "PENDING_AI"
             val batchDone = try { repo.runPendingStatementBatchAuditNow() } catch (ignored: Exception) { false }
             if (hadPendingBatch && batchDone) {
                 val props = repo.loadSavedStatementBatchLocal()?.aiProposals.orEmpty()
                 postNotification(
                     NOTIF_ID_STATEMENT,
-                    "Weekly Statement Audit Ready",
-                    if (props.isEmpty()) "Your weekly statements reconciled cleanly — tap to review." else "AI found ${props.size} item(s) to check in your weekly statement tally.",
+                    "Statement Tally Ready",
+                    if (props.isEmpty()) "Your statements matched up cleanly — tap to review." else "Found ${props.size} item(s) to double-check in Tally.",
                     MainActivity.ACTION_OPEN_TALLY
                 )
             }
 
-            // 4. Run due CA Insights
+            // 4. Run due Money Check briefs
             val ranPeriods = repo.runScheduledInsightsIfDue()
             if (ranPeriods.isNotEmpty()) {
                 val p = ranPeriods.first()
                 val report = repo.caReports.value[p]
                 if (report != null && report.headline.isNotBlank()) {
-                    postNotification(NOTIF_ID_DONE, "${p.replaceFirstChar { it.uppercase() }} CA Brief", report.headline, MainActivity.ACTION_OPEN_INSIGHTS)
+                    postNotification(NOTIF_ID_DONE, "${p.replaceFirstChar { it.uppercase() }} Money Check", report.headline, MainActivity.ACTION_OPEN_INSIGHTS)
                 }
             }
-
-            try { repo.refreshKitchenPlanIfLowBackup() } catch (ignored: Exception) {}
 
             if (repo.hasAnyPendingOffPeakAiWork()) {
                 InsightScheduler.scheduleNextOffPeakRetry(applicationContext)

@@ -76,7 +76,7 @@ class Stage4To8CompleteTest {
 
         // 3. Reject SWAP without a 3+ occurrence HABIT fact
         val badSwapJson = """
-            {"headline":"Swap idea","cards":[{"type":"SWAP","factIds":["period_spend"],"title":"Cook at home","body":"Spend is {period_spend.amount}.","action":"PLAN_MEAL","priority":1}],"watchFactId":null}
+            {"headline":"Swap idea","cards":[{"type":"SWAP","factIds":["period_spend"],"title":"Cook at home","body":"Spend is {period_spend.amount}.","action":"NONE","priority":1}],"watchFactId":null}
         """.trimIndent()
         val r3 = AnalystV2.parseAndValidate(badSwapJson, bundle, "gemini-4-hydrogen")
         assertFalse(r3.valid)

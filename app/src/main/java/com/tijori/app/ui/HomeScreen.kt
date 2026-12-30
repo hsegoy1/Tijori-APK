@@ -63,10 +63,16 @@ fun HomeScreen(
     val hygieneItems by vm.hygieneItems.collectAsState()
     val pendingSync by vm.pendingSyncCount.collectAsState()
     val isSyncing by vm.isSyncing.collectAsState()
+    val recurringBills by vm.recurringBills.collectAsState()
+    val monthlySavingsGoal by vm.monthlySavingsGoal.collectAsState()
+    val tallyBannerDismissed by vm.tallyBannerDismissed.collectAsState()
     val hidden by vm.privacyHidden.collectAsState()
     var showReviewInbox by remember { mutableStateOf(false) }
 
     val summary = remember(entries, rentLedger) { FinanceEngine.computeSummary(entries, rentLedger) }
+    val humanKpis = remember(entries, rentLedger, recurringBills, monthlySavingsGoal) {
+        FinanceEngine.computeHumanKpis(entries, rentLedger, recurringBills, monthlySavingsGoal)
+    }
     val atmStatus = remember(entries) { com.tijori.app.data.AtmCashEngine.computeEnvelopeStatus(entries) }
     val rentRem = remember(entries, rentLedger) { NepaliCalendar.rentRemainingMonths(rentLedger, entries) }
     val rentPaidTill = remember(entries, rentLedger) { NepaliCalendar.rentPaidTill(rentLedger, entries) }
@@ -77,14 +83,18 @@ fun HomeScreen(
     val activeHygieneList = remember(hygieneItems) { hygieneItems.filter { !it.dismissed && !it.undone } }
     val tallyReviewCount = remember(tallySession) {
         tallySession?.let { s ->
-            s.missingInTijori.size + s.unloggedBankFees.size + s.amountMismatches.size +
-                s.missingOnStatement.size + s.subsetSuggestions.size +
+            s.missingInTijori.size + s.unloggedBankFees.size + s.interestAndTdsRows.size +
+                s.amountMismatches.size + s.missingOnStatement.size + s.subsetSuggestions.size +
                 (s.ccSummary?.let { it.missingCardSwipes.size + it.missingPayments.size } ?: 0)
         } ?: 0
     }
     val totalReviewCount = unmatchedSmsList.size + activeHygieneList.size + tallyReviewCount
 
     val now = LocalDate.now()
+    val showMonthlyTallyBanner = now.dayOfMonth in 1..5 && !vm.repo.isLastMonthTallied(now) && !tallyBannerDismissed
+    val lastMonthName = remember(now) {
+        now.minusMonths(1).month.name.lowercase().replaceFirstChar { it.uppercase() }
+    }
     val daysInMonth = now.lengthOfMonth()
     val dayFraction = (now.dayOfMonth.toFloat() / daysInMonth.toFloat()).coerceIn(0.05f, 1f)
     val recentSpark = remember(entries) { FinanceEngine.buildChartSeries(entries, "W") }
@@ -193,10 +203,6 @@ fun HomeScreen(
                         modifier = Modifier.size(20.dp)
                     )
                 }
-                TactileSpaceToggle(
-                    isKitchen = false,
-                    onToggle = { vm.toggleSpace() }
-                )
                 IconButton(onClick = { vm.openSettings() }, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = Icons.Rounded.Shield,
@@ -204,6 +210,35 @@ fun HomeScreen(
                         tint = TijoriColors.TextDim,
                         modifier = Modifier.size(19.dp)
                     )
+                }
+            }
+        }
+
+        // 1b. Conditional Monthly Tally Banner (days 1-5 only if last month not reconciled)
+        AnimatedVisibility(
+            visible = showMonthlyTallyBanner,
+            enter = expandVertically(tween(240)) + fadeIn(),
+            exit = shrinkVertically(tween(200)) + fadeOut()
+        ) {
+            Surface(
+                onClick = { vm.openTallyScreen() },
+                shape = RoundedCornerShape(18.dp),
+                color = TijoriColors.WarnSoft,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.FactCheck, contentDescription = null, tint = TijoriColors.Committed, modifier = Modifier.size(18.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Tally $lastMonthName", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Text)
+                        Text("Drop PDFs & wallets for a quick monthly check", fontSize = 11.5.sp, color = TijoriColors.TextDim)
+                    }
+                    IconButton(onClick = { vm.dismissTallyBanner() }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = TijoriColors.TextDim, modifier = Modifier.size(16.dp))
+                    }
                 }
             }
         }
@@ -370,7 +405,27 @@ fun HomeScreen(
                         )
                     }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
+                // Compact Daily Safe Spend Pill (KPI #1)
+                Surface(
+                    onClick = { vm.openInsightsTab() },
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (!hidden && humanKpis.safeSpendPerDay < 0) TijoriColors.WarnSoft else TijoriColors.SurfaceAlt
+                ) {
+                    val safeText = when {
+                        hidden -> "Safe to spend: ••••/day"
+                        humanKpis.safeSpendPerDay >= 0 -> "Safe to spend: ${fmtRs(humanKpis.safeSpendPerDay, false)}/day · ${humanKpis.daysLeftInMonth}d left"
+                        else -> "Over budget by ${fmtRs(kotlin.math.abs(humanKpis.safeSpendTotal), false)} this month"
+                    }
+                    Text(
+                        text = safeText,
+                        style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                        color = if (!hidden && humanKpis.safeSpendPerDay < 0) TijoriColors.Due else TijoriColors.TextDim,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -407,7 +462,7 @@ fun HomeScreen(
                     Surface(
                         onClick = { vm.openTallyScreen() },
                         shape = RoundedCornerShape(999.dp),
-                        color = if (unmatchedSms > 0) TijoriColors.KitchenSoft else TijoriColors.SurfaceAlt
+                        color = if (unmatchedSms > 0) TijoriColors.WarnSoft else TijoriColors.SurfaceAlt
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),

@@ -18,7 +18,7 @@ data class AtmEnvelopeStatus(
  *  - Logging "ATM" / "ATM withdrawal" records type="atm_withdrawal" (deducts Bank 1-to-1, 0 spend yet).
  *  - Writing standalone word "cash" in any expense description (e.g. "chiya samosa cash", "tempo cash")
  *    routes account="ATM Cash" (counts in real spend & categories, NEVER double-deducts Bank,
- *    and stays excluded from Saturday Bank statement tally).
+ *    and stays excluded from monthly Bank statement tally).
  *  - Strictly ignores false positives like "cashback", "cashew", "cashier".
  */
 object AtmCashEngine {

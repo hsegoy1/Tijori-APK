@@ -65,7 +65,23 @@ object StatementParser {
     )
 
     private val FEE_KEYWORDS = listOf(
-        "charge", "ibft_charge", "asba charge", "installment fee", "chg:", "fee of amount", "service charge"
+        "charge", "ibft_charge", "asba charge", "installment fee", "chg:", "fee of amount",
+        "service charge", "service chg", "card fee", "sms fee", "annual fee", "renewal fee",
+        "tds", "tax deducted"
+    )
+
+    private val INTEREST_OR_TDS_KEYWORDS = listOf(
+        "interest", "int. paid", "int paid", "int credit", "saving int", "savings int",
+        "tds", "tax deducted", "wht", "withholding tax", "int.pd", "int.cr"
+    )
+
+    private val SANIMA_INLINE_ROW = Regex(
+        "^(\\d{4}[-/]\\d{2}[-/]\\d{2}|\\d{2}[-/][A-Za-z]{3}[-/]\\d{4}|\\d{2}/\\d{2}/\\d{4})\\s+(?:\\d{4}[-/]\\d{2}[-/]\\d{2}|\\d{2}[-/][A-Za-z]{3}[-/]\\d{4}|\\d{2}/\\d{2}/\\d{4})?\\s*(.+?)\\s+(-|[0-9,]+\\.\\d{2})\\s+(-|[0-9,]+\\.\\d{2})\\s+([0-9,]+\\.\\d{2})(?:\\s*(Cr|Dr))?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val SANIMA_SINGLE_AMT_ROW = Regex(
+        "^(\\d{4}[-/]\\d{2}[-/]\\d{2}|\\d{2}[-/][A-Za-z]{3}[-/]\\d{4}|\\d{2}/\\d{2}/\\d{4})\\s+(.+?)\\s+([0-9,]+\\.\\d{2})\\s*(Cr|Dr)?\\s+([0-9,]+\\.\\d{2})(?:\\s*(Cr|Dr))?$",
+        RegexOption.IGNORE_CASE
     )
 
     fun isFeeDescription(desc: String, txType: String = ""): Boolean {
@@ -74,8 +90,13 @@ object StatementParser {
         return FEE_KEYWORDS.any { l.contains(it) }
     }
 
+    fun isInterestOrTdsDesc(desc: String): Boolean {
+        val l = desc.lowercase(Locale.US)
+        return INTEREST_OR_TDS_KEYWORDS.any { l.contains(it) }
+    }
+
     /**
-     * Auto-detects NMB vs Laxmi Sunrise from extracted PDF text and parses cleanly.
+     * Auto-detects NMB, Laxmi Sunrise, Sanima Bank, or Nabil CC from extracted PDF text and parses cleanly.
      */
     fun isCashbackOrRefundDesc(desc: String, txType: String = ""): Boolean {
         val l = desc.lowercase(Locale.US)
@@ -88,11 +109,131 @@ object StatementParser {
         return when {
             upper.contains("STATEMENT OF CREDIT CARD") || upper.contains("YOUR BILL SUMMARY") || upper.contains("TOTAL MINIMUM PAYMENT") ->
                 parseNabilCcPdfText(fullText, fileName)
+            upper.contains("SANIMA BANK") || (upper.contains("SANIMA") && upper.contains("STATEMENT")) ->
+                parseSanimaPdfText(fullText, fileName)
             upper.contains("LAXMI SUNRISE") || upper.contains("ELECTRONIC ACCOUNT STATEMENT") || LS_ROW_REGEX.containsMatchIn(fullText) ->
                 parseLaxmiSunrisePdfText(fullText, fileName)
             else ->
                 parseNmbPdfText(fullText, fileName)
         }
+    }
+
+    /**
+     * Sanima Bank PDF parser: handles both inline 2-column Debit/Credit/Balance statements
+     * (dd-MMM-yyyy, yyyy-MM-dd, dd/MM/yyyy) and single-amount Dr/Cr or balance-delta layouts.
+     */
+    fun parseSanimaPdfText(fullText: String, fileName: String): ParsedStatement {
+        val lines = fullText.lines().map { it.trim() }.filter { it.isNotBlank() }
+        var openingBal: Double? = null
+        var closingBal: Double? = null
+        val rows = mutableListOf<StatementRow>()
+
+        data class RawSanima(
+            val date: String,
+            val desc: String,
+            val dr: Double?,
+            val cr: Double?,
+            val singleAmt: Double?,
+            val crDrFlag: String,
+            val bal: Double
+        )
+        val rawRows = mutableListOf<RawSanima>()
+
+        for (line in lines) {
+            if (line.contains("Opening Balance", ignoreCase = true) && openingBal == null) {
+                Regex("([0-9,]+\\.\\d{2})").find(line)?.let { openingBal = parseNum(it.groupValues[1]) }
+                continue
+            }
+            if (line.contains("Closing Balance", ignoreCase = true) && closingBal == null) {
+                Regex("([0-9,]+\\.\\d{2})").find(line)?.let { closingBal = parseNum(it.groupValues[1]) }
+                continue
+            }
+            val m2 = SANIMA_INLINE_ROW.matchEntire(line)
+            if (m2 != null) {
+                val iso = SmsBankParser.parseFlexibleDate(m2.groupValues[1]) ?: continue
+                val desc = m2.groupValues[2].trim()
+                val drStr = m2.groupValues[3]
+                val crStr = m2.groupValues[4]
+                val dr = if (drStr == "-") 0.0 else parseNum(drStr)
+                val cr = if (crStr == "-") 0.0 else parseNum(crStr)
+                val bal = parseNum(m2.groupValues[5])
+                if (dr > 0.0 || cr > 0.0) {
+                    rawRows.add(RawSanima(iso, desc, dr, cr, null, m2.groupValues[6], bal))
+                }
+                continue
+            }
+            val m1 = SANIMA_SINGLE_AMT_ROW.matchEntire(line)
+            if (m1 != null) {
+                val iso = SmsBankParser.parseFlexibleDate(m1.groupValues[1]) ?: continue
+                val desc = m1.groupValues[2].trim()
+                val amt = parseNum(m1.groupValues[3])
+                val flag = m1.groupValues[4].uppercase(Locale.US)
+                val bal = parseNum(m1.groupValues[5])
+                if (amt > 0.0) {
+                    rawRows.add(RawSanima(iso, desc, null, null, amt, flag, bal))
+                }
+            }
+        }
+
+        // Detect chronological order (oldest-first vs newest-first) for balance-delta fallback
+        val oldestFirst = rawRows.size >= 2 && rawRows.first().date <= rawRows.last().date
+        for (idx in rawRows.indices) {
+            val r = rawRows[idx]
+            val prevBal = if (oldestFirst) {
+                if (idx > 0) rawRows[idx - 1].bal else openingBal
+            } else {
+                if (idx + 1 < rawRows.size) rawRows[idx + 1].bal else openingBal
+            }
+            val dr: Double
+            val cr: Double
+            if (r.dr != null && r.cr != null) {
+                dr = r.dr
+                cr = r.cr
+            } else {
+                val amt = r.singleAmt ?: 0.0
+                val isCredit = when {
+                    r.crDrFlag == "CR" -> true
+                    r.crDrFlag == "DR" -> false
+                    prevBal != null -> (r.bal - prevBal) > 0.005
+                    else -> r.desc.contains("INTEREST", ignoreCase = true) ||
+                        r.desc.contains("DEPOSIT", ignoreCase = true) ||
+                        r.desc.contains("SALARY", ignoreCase = true) ||
+                        r.desc.contains("CR", ignoreCase = true)
+                }
+                dr = if (!isCredit) amt else 0.0
+                cr = if (isCredit) amt else 0.0
+            }
+            val refId = FPQR_REF.find(r.desc)?.groupValues?.get(1) ?: ""
+            val phone = WALLET_LOAD_PHONE.find(r.desc)?.groupValues?.get(1) ?: ""
+            val cleanDesc = prettifyNmbDesc(r.desc).ifBlank { if (cr > 0) "Deposit" else "Withdrawal" }
+            rows.add(
+                StatementRow(
+                    id = "sanima_${r.date}_${idx}_${(dr + cr).toInt()}",
+                    sourceName = "Sanima Bank",
+                    date = r.date,
+                    description = cleanDesc,
+                    debit = dr,
+                    credit = cr,
+                    balance = r.bal,
+                    referenceId = refId,
+                    counterpartyPhone = phone,
+                    isBankFee = isFeeDescription(r.desc),
+                    isAtmWithdrawal = AtmCashEngine.isStatementAtmRow(r.desc),
+                    isCashbackOrRefund = isCashbackOrRefundDesc(r.desc)
+                )
+            )
+        }
+
+        if (closingBal == null && rows.isNotEmpty()) {
+            closingBal = if (oldestFirst) rows.last().balance else rows.first().balance
+        }
+        return ParsedStatement(
+            sourceName = "Sanima Bank",
+            fileName = fileName,
+            openingBalance = openingBal,
+            closingBalance = closingBal,
+            rows = rows
+        )
     }
 
     /**

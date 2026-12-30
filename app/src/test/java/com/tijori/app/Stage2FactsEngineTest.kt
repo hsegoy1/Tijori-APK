@@ -4,11 +4,7 @@ import com.tijori.app.data.Entry
 import com.tijori.app.data.FactConfidence
 import com.tijori.app.data.FactKind
 import com.tijori.app.data.FactsEngine
-import com.tijori.app.data.KitchenProfile
-import com.tijori.app.data.KitchenStateBlob
-import com.tijori.app.data.MealLog
 import com.tijori.app.data.NepaliCalendar
-import com.tijori.app.data.PantryItem
 import com.tijori.app.data.RentAllocationItem
 import com.tijori.app.data.RentHistoryPoint
 import com.tijori.app.data.RentLedger
@@ -180,50 +176,14 @@ class Stage2FactsEngineTest {
     }
 
     @Test
-    fun unmappedKitchenEmitsZeroKitchenFactsAndQuietDayWorksCleanly() {
+    fun quietDayWorksCleanlyWithoutKitchen() {
         val today = LocalDate.of(2026, 12, 20)
-        val unmappedKitchen = KitchenStateBlob(profile = KitchenProfile(mappingCompleted = false))
         val entries = listOf(
             Entry(id = "inc1", date = "2026-12-01", type = "income", amount = 50000.0, account = "Bank", note = "Salary")
         )
-
-        val bundle = FactsEngine.buildFacts("daily", entries, null, unmappedKitchen, today = today)
+        val bundle = FactsEngine.buildFacts("daily", entries, null, today = today)
         assertTrue(bundle.isQuietDay)
-        assertTrue(bundle.byKind(FactKind.PROTEIN_PRICE).isEmpty())
-        assertTrue(bundle.byKind(FactKind.EMPTY_DABBA_EFFECT).isEmpty())
-        assertTrue(bundle.byKind(FactKind.BUY_VS_EAT).isEmpty())
         assertNull(bundle.byId("rent_unpaid"))
-    }
-
-    @Test
-    fun mappedKitchenWithSufficientDataEmitsProteinPriceAndBuyVsEat() {
-        val today = LocalDate.of(2026, 12, 20)
-        val entries = mutableListOf<Entry>()
-        val mealLogs = mutableListOf<MealLog>()
-        for (i in 1..6) {
-            val d = today.minusDays(i.toLong()).toString()
-            entries.add(Entry(id = "g$i", date = d, type = "expense", amount = 300.0, category = "Groceries", subcategory = "Meat & Protein", note = "Chicken breast"))
-            entries.add(Entry(id = "o$i", date = d, type = "expense", amount = 450.0, category = "Food & Dining", subcategory = "Eating Out", note = "Lunch thali"))
-            mealLogs.add(MealLog(id = "hm$i", date = d, slot = "Dinner", title = "Air-fried chicken", kcal = 480, proteinG = 45, ateOutside = false))
-            mealLogs.add(MealLog(id = "om$i", date = d, slot = "Lunch / Khaja", title = "Office lunch", kcal = 650, proteinG = 25, ateOutside = true))
-        }
-        val mappedKitchen = KitchenStateBlob(
-            profile = KitchenProfile(mappingCompleted = true),
-            items = listOf(PantryItem(id = "p1", zoneId = "z_fridge", name = "Chicken Breast", category = "Meat & Eggs", fillLevel = "HALF")),
-            mealLogs = mealLogs
-        )
-
-        val bundle = FactsEngine.buildFacts("weekly", entries, null, mappedKitchen, today = today)
-        val pp = bundle.byId("protein_price")
-        assertNotNull(pp)
-        // Home: 1800 Rs / 270g * 10 = 66.67 Rs per 10g; Outside: 2700 Rs / 150g * 10 = 180.0 Rs per 10g
-        assertEquals(66.67, pp!!.values["homeRsPer10g"] as Double, 0.1)
-        assertEquals(180.0, pp.values["outsideRsPer10g"] as Double, 0.1)
-
-        val bve = bundle.byId("buy_vs_eat")
-        assertNotNull(bve)
-        assertEquals(6, bve!!.values["proteinGroceryBuys"])
-        assertEquals(6, bve.values["homeProteinMealsLogged"])
     }
 
     @Test
