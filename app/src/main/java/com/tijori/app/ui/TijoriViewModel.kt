@@ -566,6 +566,21 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun openCashSpendInFinance() {
+        selectTab(AppTab.Home)
+        openQuickLogFromAi(
+            AiParsedEntry(
+                type = "expense",
+                amount = 0.0,
+                account = "ATM Cash",
+                category = "Eating out",
+                subcategory = "Tea and snacks",
+                date = todayIso(),
+                note = "cash"
+            )
+        )
+    }
+
     fun runDailyHygienePassNow() {
         val count = repo.runDailyHygienePassNow()
         if (count > 0) showMessage("Cleanup found $count item(s) to check")
