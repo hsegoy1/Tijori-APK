@@ -130,9 +130,9 @@ class Stage24InsightsChartsTest {
         assertEquals(11, data.budgetArc.daysLeft)
         assertEquals("GOOD", data.budgetArc.status)
 
-        // Heatmap has 31 days in Dec 2026; 20 elapsed days; spend on 8 distinct days -> 12 no-spend days
+        // Heatmap has 31 days in Dec 2026; 20 elapsed days; spend on 7 distinct days (3,6,8,10,12,14,15) -> 13 no-spend days
         assertEquals(31, data.spendHeatmap.days.size)
-        assertEquals(12, data.spendHeatmap.noSpendDays)
+        assertEquals(13, data.spendHeatmap.noSpendDays)
         assertEquals(14000.0, data.spendHeatmap.maxDaySpend, 0.01)
     }
 
