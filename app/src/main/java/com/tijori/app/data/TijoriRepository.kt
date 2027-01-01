@@ -2429,6 +2429,31 @@ class TijoriRepository(private val appContext: Context) {
         AiClient.askMyMoney(ctx, question)
     }
 
+    fun loadChartAiCached(timeframe: ChartTimeframe): ChartAiAnnotations? {
+        val raw = db.getKv("chart_ai_${timeframe.key}") ?: return null
+        return try { gson.fromJson(raw, ChartAiAnnotations::class.java) } catch (ignored: Exception) { null }
+    }
+
+    private fun saveChartAiCached(timeframe: ChartTimeframe, ann: ChartAiAnnotations) {
+        db.putKv("chart_ai_${timeframe.key}", gson.toJson(ann))
+    }
+
+    suspend fun refreshChartAiAnnotations(
+        data: ChartsDashboardData,
+        forceRefresh: Boolean = false
+    ): ChartAiAnnotations = withContext(Dispatchers.IO) {
+        val cached = loadChartAiCached(data.timeframe)
+        if (!forceRefresh && cached != null && cached.dataHash == data.dataHash && !cached.isOfflineFallback) {
+            return@withContext cached
+        }
+        val live = AiClient.generateChartAnnotations(data)
+        if (live != null) {
+            saveChartAiCached(data.timeframe, live)
+            return@withContext live
+        }
+        FinanceChartsEngine.buildOfflineChartCaptions(data)
+    }
+
     fun undoHygieneItem(itemId: String): Boolean {
         val cur = loadHygieneItemsLocal()
         val item = cur.find { it.id == itemId } ?: return false

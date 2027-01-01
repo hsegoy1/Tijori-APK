@@ -93,9 +93,10 @@ fun InsightsScreen(vm: TijoriViewModel) {
             bills = recurringBills
         )
     }
-    val bundle = remember(period, entries, rentLedger, caReports) { vm.buildFacts(period) }
-    val report = remember(period, caReports, bundle, unmatchedSms.size) {
-        caReports[period] ?: CaAnalystEngine.buildOfflineCaFallback(bundle, unmatchedSms.size)
+    val reportPeriod = if (period == "charts") "daily" else period
+    val bundle = remember(reportPeriod, entries, rentLedger, caReports) { vm.buildFacts(reportPeriod) }
+    val report = remember(reportPeriod, caReports, bundle, unmatchedSms.size) {
+        caReports[reportPeriod] ?: CaAnalystEngine.buildOfflineCaFallback(bundle, unmatchedSms.size)
     }
 
     val rentFact = bundle.byId("rent_unpaid")
@@ -170,28 +171,30 @@ fun InsightsScreen(vm: TijoriViewModel) {
                     )
                 }
             }
-            Surface(
-                onClick = { if (!isRegen) vm.regenerateInsight(period) },
-                shape = RoundedCornerShape(999.dp),
-                color = TijoriColors.SurfaceV2
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+            if (period != "charts") {
+                Surface(
+                    onClick = { if (!isRegen) vm.regenerateInsight(reportPeriod) },
+                    shape = RoundedCornerShape(999.dp),
+                    color = TijoriColors.SurfaceV2
                 ) {
-                    if (isRegen) {
-                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = TijoriColors.Free)
-                    } else {
-                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = TijoriColors.Free, modifier = Modifier.size(14.dp))
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (isRegen) {
+                            CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = TijoriColors.Free)
+                        } else {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = TijoriColors.Free, modifier = Modifier.size(14.dp))
+                        }
+                        Text(
+                            text = if (isRegen) "Checking…" else "Run Brief",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TijoriColors.Ink,
+                            maxLines = 1
+                        )
                     }
-                    Text(
-                        text = if (isRegen) "Checking…" else "Run Brief",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TijoriColors.Ink,
-                        maxLines = 1
-                    )
                 }
             }
         }
@@ -249,120 +252,10 @@ fun InsightsScreen(vm: TijoriViewModel) {
             }
         }
 
-        // Ask My Money plain-English Q&A bar
-        Surface(shape = RoundedCornerShape(TijoriDimens.CardRadius), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = askQuery,
-                        onValueChange = { askQuery = it },
-                        placeholder = { Text("Ask my money…", color = TijoriColors.TextDim, fontSize = 13.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(999.dp),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = {
-                            if (askQuery.isNotBlank() && !askLoading) vm.askMyMoney(askQuery)
-                        }),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = TijoriColors.Bg,
-                            unfocusedContainerColor = TijoriColors.Bg,
-                            focusedBorderColor = TijoriColors.Free,
-                            unfocusedBorderColor = TijoriColors.Hairline,
-                            focusedTextColor = TijoriColors.Ink,
-                            unfocusedTextColor = TijoriColors.Ink
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (askLoading) {
-                        TextButton(onClick = { TijoriHaptics.tick(view); vm.cancelAskMyMoney() }) {
-                            Text("Cancel", fontSize = 12.sp, color = TijoriColors.Due, fontWeight = FontWeight.SemiBold)
-                        }
-                    } else {
-                        IconButton(
-                            onClick = {
-                                if (askQuery.isNotBlank()) {
-                                    TijoriHaptics.tick(view)
-                                    vm.askMyMoney(askQuery)
-                                }
-                            },
-                            enabled = askQuery.isNotBlank(),
-                            modifier = Modifier.size(40.dp)
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Ask", tint = if (askQuery.isNotBlank()) TijoriColors.Free else TijoriColors.TextDim, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(
-                        "Food spend this month?",
-                        "Who owes me money?",
-                        "Can I spend Rs. 10,000?"
-                    ).forEach { chip ->
-                        Surface(
-                            onClick = {
-                                TijoriHaptics.tick(view)
-                                askQuery = chip
-                                vm.askMyMoney(chip)
-                            },
-                            shape = RoundedCornerShape(999.dp),
-                            color = TijoriColors.SurfaceV2
-                        ) {
-                            Text(
-                                text = chip,
-                                fontSize = 11.5.sp,
-                                color = TijoriColors.TextDim,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-                }
-                if (askLoading) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = TijoriColors.Free)
-                        Text("Checking your numbers…", fontSize = 12.sp, color = TijoriColors.TextDim)
-                    }
-                } else if (!askAnswer.isNullOrBlank()) {
-                    Surface(shape = RoundedCornerShape(12.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = askAnswer.orEmpty(),
-                                fontSize = 13.sp,
-                                lineHeight = 18.sp,
-                                color = TijoriColors.Ink,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(
-                                onClick = { askQuery = ""; vm.clearAskMyMoney() },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Clear answer", tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
-                            }
-                        }
-                    }
-                } else if (!askError.isNullOrBlank()) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                        Text(askError.orEmpty(), fontSize = 12.sp, color = TijoriColors.Due, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { vm.clearAskMyMoney() }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                            Text("Clear", fontSize = 11.5.sp, color = TijoriColors.TextDim)
-                        }
-                    }
-                }
-            }
-        }
-
-        // Period switcher
+        // 4-tab Period switcher: Daily | Weekly | Monthly | Charts
         Surface(shape = RoundedCornerShape(TijoriDimens.FullPill), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
             Row(modifier = Modifier.padding(3.dp)) {
-                listOf("daily" to "Daily", "weekly" to "Weekly", "monthly" to "Monthly").forEach { (key, lbl) ->
+                listOf("daily" to "Daily", "weekly" to "Weekly", "monthly" to "Monthly", "charts" to "Charts").forEach { (key, lbl) ->
                     val active = period == key
                     val bg by animateColorAsState(
                         targetValue = if (active) TijoriColors.SegActive else TijoriColors.SurfaceV2,
@@ -374,126 +267,252 @@ fun InsightsScreen(vm: TijoriViewModel) {
                             .weight(1f)
                             .clip(RoundedCornerShape(999.dp))
                             .background(bg)
-                            .clickable { period = key }
+                            .clickable {
+                                if (!active) {
+                                    TijoriHaptics.tick(view)
+                                    period = key
+                                }
+                            }
                             .padding(vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = lbl,
-                            fontSize = 13.sp,
+                            fontSize = 12.5.sp,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (active) TijoriColors.Ink else TijoriColors.TextDim
+                            color = if (active) TijoriColors.Ink else TijoriColors.TextDim,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
             }
         }
 
-        // 1. The Straight Answer (Top Card)
-        Surface(shape = RoundedCornerShape(20.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = if (report.isOfflineFallback) "THE STRAIGHT ANSWER · OFFLINE" else "THE STRAIGHT ANSWER",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (report.isOfflineFallback) TijoriColors.Committed else TijoriColors.Free
-                    )
-                    if (isRegen) Text("Checking…", fontSize = 11.sp, color = TijoriColors.Free)
-                }
-                Text(report.headline, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink, lineHeight = 23.sp)
-                if (report.executiveBrief.isNotBlank()) {
-                    Text(report.executiveBrief, fontSize = 13.5.sp, lineHeight = 20.sp, color = TijoriColors.TextDim)
-                }
-            }
-        }
-
-        // 2. Conditional: Needs Handling Now (hidden completely when clear!)
-        if (hasNeedsHandling) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Needs handling now", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Committed)
-                rentFact?.let { rf ->
-                    val months = (rf.values["months"] as? List<*>)?.joinToString(", ") { it.toString() }.orEmpty()
-                    SimpleActionRow("Rent due: $months", fmtRs(rentRemTotal, false), "Mark Rent Paid", TijoriColors.Committed) { vm.openRentTab() }
-                }
-                if (summary.ccDue > 0.5) {
-                    SimpleActionRow("Card bill due", fmtRs(summary.ccDue, false), "Pay Card", TijoriColors.Due) { vm.openPayCc() }
-                }
-                overdueRec?.let { rec ->
-                    val alias = rec.values["personAlias"] as? String ?: ""
-                    val name = bundle.personAliasToReal[alias] ?: alias
-                    val amt = (rec.values["amount"] as? Number)?.toDouble() ?: 0.0
-                    val days = (rec.values["daysOverdue"] as? Number)?.toInt() ?: 0
-                    SimpleActionRow("$name owes you (${days}d)", fmtRs(amt, false), "Copy Reminder", TijoriColors.Owed) { executeAction("DRAFT_REMINDER", null) }
-                }
-            }
-        }
-
-        // 3. Deterministic Human KPIs (100% Offline)
-        HumanKpisSection(kpis = kpis, hidden = hidden)
-
-        // 4. Max 3 Plain Takeaways (HEADS UP / LEAK / WIN)
-        val topFindings = report.findings.take(3)
-        if (topFindings.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Key takeaways", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextDim)
-                topFindings.forEach { f ->
-                    val kindLabel = when (f.kind.uppercase(Locale.US)) {
-                        "LEAK", "EFFICIENCY" -> "LEAK"
-                        "WIN" -> "WIN"
-                        else -> "HEADS UP"
+        if (period == "charts") {
+            InsightsChartsTab(
+                vm = vm,
+                entries = entries,
+                rentLedger = rentLedger,
+                hidden = hidden
+            )
+        } else {
+            // Ask My Money plain-English Q&A bar
+            Surface(shape = RoundedCornerShape(TijoriDimens.CardRadius), color = TijoriColors.Surface, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = askQuery,
+                            onValueChange = { askQuery = it },
+                            placeholder = { Text("Ask my money…", color = TijoriColors.TextDim, fontSize = 13.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(999.dp),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = {
+                                if (askQuery.isNotBlank() && !askLoading) vm.askMyMoney(askQuery)
+                            }),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = TijoriColors.Bg,
+                                unfocusedContainerColor = TijoriColors.Bg,
+                                focusedBorderColor = TijoriColors.Free,
+                                unfocusedBorderColor = TijoriColors.Hairline,
+                                focusedTextColor = TijoriColors.Ink,
+                                unfocusedTextColor = TijoriColors.Ink
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (askLoading) {
+                            TextButton(onClick = { TijoriHaptics.tick(view); vm.cancelAskMyMoney() }) {
+                                Text("Cancel", fontSize = 12.sp, color = TijoriColors.Due, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else {
+                            IconButton(
+                                onClick = {
+                                    if (askQuery.isNotBlank()) {
+                                        TijoriHaptics.tick(view)
+                                        vm.askMyMoney(askQuery)
+                                    }
+                                },
+                                enabled = askQuery.isNotBlank(),
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Ask", tint = if (askQuery.isNotBlank()) TijoriColors.Free else TijoriColors.TextDim, modifier = Modifier.size(18.dp))
+                            }
+                        }
                     }
-                    val accent = when (kindLabel) {
-                        "WIN" -> TijoriColors.Free
-                        "LEAK" -> TijoriColors.Due
-                        else -> TijoriColors.Committed
-                    }
-                    val actionLbl = when (f.action) {
-                        "MARK_RENT_PAID" -> "Mark rent paid →"
-                        "PAY_CARD" -> "Pay card →"
-                        "DRAFT_REMINDER" -> "Copy reminder →"
-                        "OPEN_TALLY" -> "Open Tally →"
-                        else -> if (f.evidenceIds.isNotEmpty()) "See ${f.evidenceIds.size} entries →" else ""
-                    }
-                    Surface(
-                        onClick = { inspectingFinding = f },
-                        shape = RoundedCornerShape(18.dp),
-                        color = TijoriColors.SurfaceV2,
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(modifier = Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(kindLabel, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = accent)
-                            Text(f.title, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
-                            if (f.analysis.isNotBlank()) Text(f.analysis, fontSize = 13.sp, lineHeight = 19.sp, color = TijoriColors.TextDim)
-                            if (f.actionNote.isNotBlank()) Text(f.actionNote, fontSize = 12.5.sp, color = TijoriColors.Ink, lineHeight = 18.sp)
-                            if (actionLbl.isNotBlank()) {
+                        listOf(
+                            "Food spend this month?",
+                            "Who owes me money?",
+                            "Can I spend Rs. 10,000?"
+                        ).forEach { chip ->
+                            Surface(
+                                onClick = {
+                                    TijoriHaptics.tick(view)
+                                    askQuery = chip
+                                    vm.askMyMoney(chip)
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = TijoriColors.SurfaceV2
+                            ) {
                                 Text(
-                                    text = actionLbl,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TijoriColors.Free,
-                                    modifier = Modifier.clickable { executeAction(f.action, f) }.padding(top = 2.dp)
+                                    text = chip,
+                                    fontSize = 11.5.sp,
+                                    color = TijoriColors.TextDim,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 )
+                            }
+                        }
+                    }
+                    if (askLoading) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = TijoriColors.Free)
+                            Text("Checking your numbers…", fontSize = 12.sp, color = TijoriColors.TextDim)
+                        }
+                    } else if (!askAnswer.isNullOrBlank()) {
+                        Surface(shape = RoundedCornerShape(12.dp), color = TijoriColors.Bg, modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = askAnswer.orEmpty(),
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                    color = TijoriColors.Ink,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { askQuery = ""; vm.clearAskMyMoney() },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear answer", tint = TijoriColors.TextDim, modifier = Modifier.size(15.dp))
+                                }
+                            }
+                        }
+                    } else if (!askError.isNullOrBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                            Text(askError.orEmpty(), fontSize = 12.sp, color = TijoriColors.Due, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { vm.clearAskMyMoney() }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                                Text("Clear", fontSize = 11.5.sp, color = TijoriColors.TextDim)
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Debug detail (collapsed)
-        var openDebug by remember(period) { mutableStateOf(false) }
-        val diag = remember(report.generatedAt, period) { vm.repo.getLastAiDiagnostic() }
-        DebugDetailRow(
-            expanded = openDebug,
-            onToggle = { openDebug = !openDebug },
-            model = report.model,
-            keySlot = report.keySlotUsed,
-            isOffline = report.isOfflineFallback,
-            diag = diag,
-            generatedAt = report.generatedAt,
-            onResetHidden = { vm.resetDismissedInsights() }
-        )
+            // 1. The Straight Answer (Top Card)
+            Surface(shape = RoundedCornerShape(20.dp), color = TijoriColors.SurfaceV2, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (report.isOfflineFallback) "THE STRAIGHT ANSWER · OFFLINE" else "THE STRAIGHT ANSWER",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (report.isOfflineFallback) TijoriColors.Committed else TijoriColors.Free
+                        )
+                        if (isRegen) Text("Checking…", fontSize = 11.sp, color = TijoriColors.Free)
+                    }
+                    Text(report.headline, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink, lineHeight = 23.sp)
+                    if (report.executiveBrief.isNotBlank()) {
+                        Text(report.executiveBrief, fontSize = 13.5.sp, lineHeight = 20.sp, color = TijoriColors.TextDim)
+                    }
+                }
+            }
+
+            // 2. Conditional: Needs Handling Now (hidden completely when clear!)
+            if (hasNeedsHandling) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Needs handling now", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Committed)
+                    rentFact?.let { rf ->
+                        val months = (rf.values["months"] as? List<*>)?.joinToString(", ") { it.toString() }.orEmpty()
+                        SimpleActionRow("Rent due: $months", fmtRs(rentRemTotal, false), "Mark Rent Paid", TijoriColors.Committed) { vm.openRentTab() }
+                    }
+                    if (summary.ccDue > 0.5) {
+                        SimpleActionRow("Card bill due", fmtRs(summary.ccDue, false), "Pay Card", TijoriColors.Due) { vm.openPayCc() }
+                    }
+                    overdueRec?.let { rec ->
+                        val alias = rec.values["personAlias"] as? String ?: ""
+                        val name = bundle.personAliasToReal[alias] ?: alias
+                        val amt = (rec.values["amount"] as? Number)?.toDouble() ?: 0.0
+                        val days = (rec.values["daysOverdue"] as? Number)?.toInt() ?: 0
+                        SimpleActionRow("$name owes you (${days}d)", fmtRs(amt, false), "Copy Reminder", TijoriColors.Owed) { executeAction("DRAFT_REMINDER", null) }
+                    }
+                }
+            }
+
+            // 3. Deterministic Human KPIs (100% Offline)
+            HumanKpisSection(kpis = kpis, hidden = hidden)
+
+            // 4. Max 3 Plain Takeaways (HEADS UP / LEAK / WIN)
+            val topFindings = report.findings.take(3)
+            if (topFindings.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Key takeaways", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TijoriColors.TextDim)
+                    topFindings.forEach { f ->
+                        val kindLabel = when (f.kind.uppercase(Locale.US)) {
+                            "LEAK", "EFFICIENCY" -> "LEAK"
+                            "WIN" -> "WIN"
+                            else -> "HEADS UP"
+                        }
+                        val accent = when (kindLabel) {
+                            "WIN" -> TijoriColors.Free
+                            "LEAK" -> TijoriColors.Due
+                            else -> TijoriColors.Committed
+                        }
+                        val actionLbl = when (f.action) {
+                            "MARK_RENT_PAID" -> "Mark rent paid →"
+                            "PAY_CARD" -> "Pay card →"
+                            "DRAFT_REMINDER" -> "Copy reminder →"
+                            "OPEN_TALLY" -> "Open Tally →"
+                            else -> if (f.evidenceIds.isNotEmpty()) "See ${f.evidenceIds.size} entries →" else ""
+                        }
+                        Surface(
+                            onClick = { inspectingFinding = f },
+                            shape = RoundedCornerShape(18.dp),
+                            color = TijoriColors.SurfaceV2,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(kindLabel, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = accent)
+                                Text(f.title, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Ink)
+                                if (f.analysis.isNotBlank()) Text(f.analysis, fontSize = 13.sp, lineHeight = 19.sp, color = TijoriColors.TextDim)
+                                if (f.actionNote.isNotBlank()) Text(f.actionNote, fontSize = 12.5.sp, color = TijoriColors.Ink, lineHeight = 18.sp)
+                                if (actionLbl.isNotBlank()) {
+                                    Text(
+                                        text = actionLbl,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TijoriColors.Free,
+                                        modifier = Modifier.clickable { executeAction(f.action, f) }.padding(top = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Debug detail (collapsed)
+            var openDebug by remember(reportPeriod) { mutableStateOf(false) }
+            val diag = remember(report.generatedAt, reportPeriod) { vm.repo.getLastAiDiagnostic() }
+            DebugDetailRow(
+                expanded = openDebug,
+                onToggle = { openDebug = !openDebug },
+                model = report.model,
+                keySlot = report.keySlotUsed,
+                isOffline = report.isOfflineFallback,
+                diag = diag,
+                generatedAt = report.generatedAt,
+                onResetHidden = { vm.resetDismissedInsights() }
+            )
+        }
 
         Spacer(Modifier.height(TijoriDimens.BottomNavClearance))
     }

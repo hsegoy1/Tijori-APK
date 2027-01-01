@@ -194,6 +194,42 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     private val _reclassifyingEntryId = MutableStateFlow<String?>(null)
     val reclassifyingEntryId: StateFlow<String?> = _reclassifyingEntryId.asStateFlow()
 
+    private val _chartTimeframe = MutableStateFlow(com.tijori.app.data.ChartTimeframe.THIS_MONTH)
+    val chartTimeframe: StateFlow<com.tijori.app.data.ChartTimeframe> = _chartTimeframe.asStateFlow()
+
+    private val _chartAnnotations = MutableStateFlow<Map<String, com.tijori.app.data.ChartAiAnnotations>>(emptyMap())
+    val chartAnnotations: StateFlow<Map<String, com.tijori.app.data.ChartAiAnnotations>> = _chartAnnotations.asStateFlow()
+
+    private val _chartAiLoading = MutableStateFlow(false)
+    val chartAiLoading: StateFlow<Boolean> = _chartAiLoading.asStateFlow()
+
+    fun setChartTimeframe(tf: com.tijori.app.data.ChartTimeframe) {
+        _chartTimeframe.value = tf
+        repo.loadChartAiCached(tf)?.let { cached ->
+            _chartAnnotations.value = _chartAnnotations.value + (tf.key to cached)
+        }
+    }
+
+    fun loadChartAnnotationsIfNeeded(data: com.tijori.app.data.ChartsDashboardData, forceRefresh: Boolean = false) {
+        val key = data.timeframe.key
+        val inMem = _chartAnnotations.value[key] ?: repo.loadChartAiCached(data.timeframe)?.also {
+            _chartAnnotations.value = _chartAnnotations.value + (key to it)
+        }
+        if (!forceRefresh && inMem != null && inMem.dataHash == data.dataHash && !inMem.isOfflineFallback) {
+            return
+        }
+        if (_chartAiLoading.value && !forceRefresh) return
+        viewModelScope.launch {
+            _chartAiLoading.value = true
+            val res = repo.refreshChartAiAnnotations(data, forceRefresh = forceRefresh)
+            _chartAnnotations.value = _chartAnnotations.value + (key to res)
+            _chartAiLoading.value = false
+            if (forceRefresh) {
+                showMessage(if (res.isOfflineFallback) "Using local math (offline)" else "AI chart captions updated ✓")
+            }
+        }
+    }
+
     init {
         if (_uploadedStatements.value.isNotEmpty()) {
             recomputeTally()

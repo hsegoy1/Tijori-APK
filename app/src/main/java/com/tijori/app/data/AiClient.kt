@@ -1804,4 +1804,56 @@ object AiClient {
         return Result.failure(IllegalStateException(lastErr))
     }
 
+    fun generateChartAnnotations(data: ChartsDashboardData): ChartAiAnnotations? {
+        if (!hasAnyApiKey()) return null
+        val snapshotJson = FinanceChartsEngine.toAiSummaryJson(data)
+        val sys = """
+            You write ultra-short, plain-English chart captions for a personal money app in Kathmandu, Nepal (currency Rs.).
+            STRICT RULES:
+            - Cite ONLY exact Rs. or % numbers from SNAPSHOT. Never invent or re-sum figures.
+            - Keep spotlight <=110 chars and EVERY caption <=95 chars (1 crisp sentence each).
+            - Ban all finance/CA jargon: liquidity, cashflow retention, opportunity cost, float discipline, receivable ageing, discretionary burn, category concentration.
+            - Keys required in captions: mix, rings, trend, rhythm, waterfall, pulse, budget, heatmap.
+        """.trimIndent()
+        val user = "SNAPSHOT:\n$snapshotJson\n\nReturn strict JSON matching the schema."
+        val chartChain = listOf(
+            "gemini" to "gemini-3.5-flash-lite",
+            "gemini" to "gemini-4-hydrogen"
+        )
+        val plan = AiModelRouter.buildPriorityPlan(
+            geminiPool = getEffectiveGeminiKeys(),
+            openRouterPool = getEffectiveOpenRouterKeys(),
+            chain = chartChain,
+            hasMedia = false
+        )
+        val deadline = System.currentTimeMillis() + 20_000L
+        for (cand in plan) {
+            val left = deadline - System.currentTimeMillis()
+            if (left < 2_500L) break
+            val attemptClient = chatHttp.newBuilder().callTimeout(minOf(left, 14_000L), TimeUnit.MILLISECONDS).build()
+            val isGem = cand.provider == "gemini"
+            val thinkLvl = if (isGem && AiModelRouter.supportsThinkingConfig(cand.model)) "LOW" else null
+            val (raw, _) = callSingleCandidate(
+                cand = cand,
+                systemText = sys,
+                userText = user,
+                imageB64 = null,
+                expectJson = true,
+                maxTokens = 700,
+                thinkingLevel = thinkLvl,
+                useFastTimeout = true,
+                responseSchema = if (isGem) FinanceChartsEngine.buildGeminiResponseSchema() else null,
+                clientOverride = attemptClient
+            )
+            if (raw.isNullOrBlank()) continue
+            val label = cand.model.substringAfterLast("/").removeSuffix(":free")
+            val parsed = FinanceChartsEngine.parseChartAiResponse(raw, data, label)
+            if (parsed != null) {
+                AiModelRouter.recordLastWorking(false, cand.provider, cand.apiKey, cand.model)
+                return parsed
+            }
+        }
+        return null
+    }
+
 }
