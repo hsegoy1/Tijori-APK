@@ -95,25 +95,9 @@ fun HomeScreen(
     val lastMonthName = remember(now) {
         now.minusMonths(1).month.name.lowercase().replaceFirstChar { it.uppercase() }
     }
-    val daysInMonth = now.lengthOfMonth()
-    val dayFraction = (now.dayOfMonth.toFloat() / daysInMonth.toFloat()).coerceIn(0.05f, 1f)
     val recentSpark = remember(entries) { FinanceEngine.buildChartSeries(entries, "W") }
-
-    // Smooth hero number count-up & ring arc sweep
-    val animatedHero = remember { Animatable(0f) }
-    val animatedSweep = remember { Animatable(0f) }
-    LaunchedEffect(summary.freeCash) {
-        animatedHero.animateTo(
-            targetValue = summary.freeCash.toFloat(),
-            animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing)
-        )
-    }
-    LaunchedEffect(dayFraction) {
-        animatedSweep.animateTo(
-            targetValue = dayFraction,
-            animationSpec = tween(durationMillis = 700, easing = FastOutSlowInEasing)
-        )
-    }
+    val weekBars = remember(entries, now) { GlassHeroMetrics.computeCurrentWeekBars(entries, now) }
+    val monthlyRing = remember(entries, summary, now) { GlassHeroMetrics.computeMonthlySavingsRing(entries, summary, now) }
 
     PullToRefreshBox(
         isRefreshing = isSyncing,
@@ -324,154 +308,66 @@ fun HomeScreen(
             }
         }
 
-        // 3. Google Health Style Hero Ring Card + Quick Action Pills (AI Log · Snap bill · Adjust)
-        Surface(
-            onClick = { vm.openSpendDetail() },
-            shape = RoundedCornerShape(TijoriDimens.CardRadius),
-            color = TijoriColors.Surface,
-            modifier = Modifier.fillMaxWidth()
+        // 3. Morphing Home Hero Card + Quick Action Pills (AI log · Snap bill · Tally)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 22.dp, horizontal = 18.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+            MorphingHomeHeroCard(
+                summary = summary,
+                safeSpendPerDay = humanKpis.safeSpendPerDay,
+                weekBars = weekBars,
+                monthlyRing = monthlyRing,
+                hidden = hidden,
+                today = now,
+                onDetailsClick = { vm.openSpendDetail() }
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier.size(204.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val heroColor by animateColorAsState(
-                        targetValue = if (summary.freeCash < 0) TijoriColors.Due else TijoriColors.Accent,
-                        animationSpec = tween(300),
-                        label = "heroColor"
-                    )
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val strokeW = 10.dp.toPx()
-                        val inset = strokeW / 2f
-                        val arcSize = Size(size.width - strokeW, size.height - strokeW)
-                        drawArc(
-                            color = TijoriColors.Hairline,
-                            startAngle = 140f,
-                            sweepAngle = 260f,
-                            useCenter = false,
-                            topLeft = Offset(inset, inset),
-                            size = arcSize,
-                            style = Stroke(width = strokeW, cap = StrokeCap.Round)
-                        )
-                        drawArc(
-                            color = heroColor,
-                            startAngle = 140f,
-                            sweepAngle = 260f * animatedSweep.value,
-                            useCenter = false,
-                            topLeft = Offset(inset, inset),
-                            size = arcSize,
-                            style = Stroke(width = strokeW, cap = StrokeCap.Round)
-                        )
-                    }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "Yours after dues",
-                            fontSize = 13.sp,
-                            color = TijoriColors.TextDim
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        QuickPeekAmount(
-                            amount = animatedHero.value.toDouble(),
-                            masked = hidden,
-                            style = TabularNumStyle.copy(
-                                fontSize = 31.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.8).sp
-                            ),
-                            color = heroColor,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        val paceDelta = when {
-                            hidden -> "Hold number to peek"
-                            summary.unpaidRent > 0.5 || summary.ccDue > 0.5 -> "After rent & card dues"
-                            summary.prevMonthBaselineValid && summary.prevMonthSameDaySpend > 0 -> {
-                                val pct = (((summary.monthSpend - summary.prevMonthSameDaySpend) / summary.prevMonthSameDaySpend) * 100.0).roundToInt()
-                                if (pct > 0) "+$pct% vs last mo" else "$pct% vs last mo"
-                            }
-                            else -> "Day ${now.dayOfMonth} of $daysInMonth"
-                        }
-                        Text(
-                            text = paceDelta,
-                            fontSize = 12.sp,
-                            color = TijoriColors.TextDim
-                        )
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                // Compact Daily Safe Spend Pill (KPI #1)
                 Surface(
-                    onClick = { vm.openInsightsTab() },
+                    onClick = { vm.openAiChat() },
                     shape = RoundedCornerShape(999.dp),
-                    color = if (!hidden && humanKpis.safeSpendPerDay < 0) TijoriColors.WarnSoft else TijoriColors.SurfaceAlt
+                    color = TijoriColors.AccentSoft
                 ) {
-                    val safeText = when {
-                        hidden -> "Safe to spend: ••••/day"
-                        humanKpis.safeSpendPerDay >= 0 -> "Safe to spend: ${fmtRs(humanKpis.safeSpendPerDay, false)}/day · ${humanKpis.daysLeftInMonth}d left"
-                        else -> "Over budget by ${fmtRs(kotlin.math.abs(humanKpis.safeSpendTotal), false)} this month"
+                    Row(
+                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = TijoriColors.Accent, modifier = Modifier.size(15.dp))
+                        Text("AI log", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Accent)
                     }
-                    Text(
-                        text = safeText,
-                        style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
-                        color = if (!hidden && humanKpis.safeSpendPerDay < 0) TijoriColors.Due else TijoriColors.TextDim,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                    )
                 }
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Surface(
+                    onClick = onSnapBillClick,
+                    shape = RoundedCornerShape(999.dp),
+                    color = TijoriColors.SurfaceAlt
                 ) {
-                    Surface(
-                        onClick = { vm.openAiChat() },
-                        shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.AccentSoft
+                    Row(
+                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = TijoriColors.Accent, modifier = Modifier.size(15.dp))
-                            Text("AI log", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = TijoriColors.Accent)
-                        }
+                        Icon(Icons.Rounded.PhotoCamera, contentDescription = null, tint = TijoriColors.Text, modifier = Modifier.size(15.dp))
+                        Text("Snap bill", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
                     }
-                    Surface(
-                        onClick = onSnapBillClick,
-                        shape = RoundedCornerShape(999.dp),
-                        color = TijoriColors.SurfaceAlt
+                }
+                val unmatchedSms = remember(smsAlerts) { smsAlerts.count { it.status == "UNMATCHED" } }
+                Surface(
+                    onClick = { vm.openTallyScreen() },
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (unmatchedSms > 0) TijoriColors.WarnSoft else TijoriColors.SurfaceAlt
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(Icons.Rounded.PhotoCamera, contentDescription = null, tint = TijoriColors.Text, modifier = Modifier.size(15.dp))
-                            Text("Snap bill", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
-                        }
-                    }
-                    val unmatchedSms = remember(smsAlerts) { smsAlerts.count { it.status == "UNMATCHED" } }
-                    Surface(
-                        onClick = { vm.openTallyScreen() },
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (unmatchedSms > 0) TijoriColors.WarnSoft else TijoriColors.SurfaceAlt
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(Icons.Rounded.FactCheck, contentDescription = null, tint = if (unmatchedSms > 0) TijoriColors.Committed else TijoriColors.TextDim, modifier = Modifier.size(15.dp))
-                            Text(if (unmatchedSms > 0) "Tally ($unmatchedSms)" else "Tally", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
-                        }
+                        Icon(Icons.Rounded.FactCheck, contentDescription = null, tint = if (unmatchedSms > 0) TijoriColors.Committed else TijoriColors.TextDim, modifier = Modifier.size(15.dp))
+                        Text(if (unmatchedSms > 0) "Tally ($unmatchedSms)" else "Tally", fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = TijoriColors.Text)
                     }
                 }
             }

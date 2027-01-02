@@ -52,6 +52,16 @@ import kotlin.math.abs
 
 enum class AppTab { Home, Ledger, RentPeople, Insights }
 
+data class GlassToastEvent(
+    val id: Long = System.currentTimeMillis(),
+    val title: String,
+    val subtitle: String = "Just now",
+    val amountRs: Double? = null,
+    val isPositive: Boolean = false,
+    val isWarning: Boolean = false,
+    val canUndo: Boolean = false
+)
+
 class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     val repo = TijoriRepository.get(app)
     private val writes = Dispatchers.IO.limitedParallelism(1)
@@ -155,6 +165,10 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    private val _glassToast = MutableStateFlow<GlassToastEvent?>(null)
+    val glassToast: StateFlow<GlassToastEvent?> = _glassToast.asStateFlow()
+    private var lastGlassToastId: Long = 0L
 
     private val _lastDeletedEntry = MutableStateFlow<Entry?>(null)
     val lastDeletedEntry: StateFlow<Entry?> = _lastDeletedEntry.asStateFlow()
@@ -340,12 +354,45 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun closeReceiptReview() { _reviewingReceipt.value = null }
 
-    fun clearToast() { _toastMessage.value = null }
+    private fun emitGlassToast(
+        title: String,
+        subtitle: String = "Just now",
+        amountRs: Double? = null,
+        isPositive: Boolean = false,
+        isWarning: Boolean = false,
+        canUndo: Boolean = false
+    ) {
+        val nextId = maxOf(System.currentTimeMillis(), lastGlassToastId + 1L)
+        lastGlassToastId = nextId
+        _toastMessage.value = title
+        _glassToast.value = GlassToastEvent(
+            id = nextId,
+            title = title,
+            subtitle = subtitle,
+            amountRs = amountRs,
+            isPositive = isPositive,
+            isWarning = isWarning,
+            canUndo = canUndo
+        )
+    }
+
+    fun clearToast() {
+        _toastMessage.value = null
+        _glassToast.value = null
+    }
+
+    fun clearGlassToast(eventId: Long? = null) {
+        if (eventId == null || _glassToast.value?.id == eventId) {
+            _glassToast.value = null
+            _toastMessage.value = null
+        }
+    }
+
     fun clearUndoBuffer() { _lastDeletedEntry.value = null }
 
     fun showMessage(msg: String) {
         _lastDeletedEntry.value = null
-        _toastMessage.value = msg
+        emitGlassToast(title = msg, subtitle = "Just now")
     }
 
     fun syncNow(silent: Boolean = false) {
@@ -364,7 +411,32 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             withContext(writes) {
                 if (isEdit) repo.updateEntryOfflineFirst(entry) else repo.addEntryOfflineFirst(entry)
             }
-            showMessage(if (isEdit) "Updated" else "Saved")
+            val displayAmount = if (entry.type == "split") (entry.totalAmount ?: entry.amount) else entry.amount
+            val isInflow = entry.type == "income" || entry.type == "collect"
+            when {
+                isEdit -> emitGlassToast(
+                    title = entry.note.ifBlank { entry.category },
+                    subtitle = "Updated · ${entry.account}",
+                    amountRs = displayAmount,
+                    isPositive = isInflow
+                )
+                isInflow -> emitGlassToast(
+                    title = entry.note.ifBlank { entry.category.ifBlank { "Income" } },
+                    subtitle = "Added · ${entry.account}",
+                    amountRs = displayAmount,
+                    isPositive = true
+                )
+                entry.type == "cc_payment" -> emitGlassToast(
+                    title = "Credit Card",
+                    subtitle = "Bill paid",
+                    amountRs = displayAmount
+                )
+                else -> emitGlassToast(
+                    title = entry.note.ifBlank { entry.category },
+                    subtitle = "Logged · ${entry.account}",
+                    amountRs = displayAmount
+                )
+            }
         }
     }
 
@@ -372,15 +444,30 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         closeQuickLog()
         viewModelScope.launch {
             withContext(writes) { repo.addEntriesOfflineFirst(entriesList) }
-            showMessage("Split saved (${entriesList.size} ${if (entriesList.size == 1) "person" else "people"})")
+            val first = entriesList.firstOrNull()
+            val total = first?.totalAmount ?: entriesList.sumOf { it.amount }
+            emitGlassToast(
+                title = first?.note?.ifBlank { first.category } ?: "Split",
+                subtitle = "Logged · ${entriesList.size} ${if (entriesList.size == 1) "person" else "people"}",
+                amountRs = total
+            )
         }
     }
 
     fun deleteEntry(id: String) {
         viewModelScope.launch {
             val deleted = withContext(writes) { repo.deleteEntryOfflineFirst(id) }
-            _lastDeletedEntry.value = deleted
-            _toastMessage.value = "Entry deleted"
+            if (deleted != null) {
+                _lastDeletedEntry.value = deleted
+                val label = deleted.note.ifBlank { deleted.category }.take(20)
+                emitGlassToast(
+                    title = "Removed $label",
+                    subtitle = "Tap Undo to restore",
+                    amountRs = deleted.amount,
+                    isWarning = true,
+                    canUndo = true
+                )
+            }
         }
     }
 
@@ -389,7 +476,12 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         _lastDeletedEntry.value = null
         viewModelScope.launch {
             withContext(writes) { repo.restoreEntryOfflineFirst(item) }
-            showMessage("Restored entry")
+            emitGlassToast(
+                title = "Restored ${item.note.ifBlank { item.category }.take(20)}",
+                subtitle = "Back in ${item.account}",
+                amountRs = item.amount,
+                isPositive = item.type == "income" || item.type == "collect"
+            )
         }
     }
 
@@ -408,7 +500,11 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
         closePayCc()
         viewModelScope.launch {
             withContext(writes) { repo.addEntryOfflineFirst(entry) }
-            showMessage("CC bill settled from Bank")
+            emitGlassToast(
+                title = "Credit Card",
+                subtitle = "Bill paid",
+                amountRs = amount
+            )
         }
     }
 
@@ -443,7 +539,12 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             syncStatus = "PENDING"
         )
         repo.addEntryOfflineFirst(entry)
-        showMessage("Collected from $person")
+        emitGlassToast(
+            title = note.ifBlank { "From $person" },
+            subtitle = "Added · Bank",
+            amountRs = amount,
+            isPositive = true
+        )
     }
 
     fun updateMonthlyRent(newRent: Double, fromYear: Int, fromMonthIdx: Int) {
@@ -461,8 +562,14 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
 
     fun payRent(anchorAbs: Int, amount: Double, account: String) {
         val covered = repo.payRentOfflineFirst(anchorAbs, amount, account)
-        if (covered > 0) showMessage("Rent logged — covers $covered month${if (covered > 1) "s" else ""}")
-        else showMessage("Set monthly rent first")
+        if (covered > 0) {
+            val bsMonthName = NepaliCalendar.absToLabel(anchorAbs).substringBefore(" ")
+            emitGlassToast(
+                title = "$bsMonthName Rent",
+                subtitle = if (covered > 1) "Paid just now · $covered mo" else "Paid just now",
+                amountRs = amount
+            )
+        } else showMessage("Set monthly rent first")
     }
 
     fun onReceiptCaptured(imagePath: String) {
@@ -590,7 +697,18 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             val n = withContext(writes) { repo.saveMultiEntriesAsAiFinal(adjusted) }
             _aiChatResult.value = null
             closeAiChat()
-            showMessage(if (n == 1) "Logged ${fmtRs(adjusted.first().amount)}" else "Saved $n items ✓")
+            if (n == 1) {
+                val one = adjusted.first()
+                val isInflow = one.type == "income" || one.type == "collect"
+                emitGlassToast(
+                    title = one.note.ifBlank { one.category },
+                    subtitle = if (isInflow) "Added · ${one.account}" else "Logged · ${one.account}",
+                    amountRs = one.amount,
+                    isPositive = isInflow
+                )
+            } else {
+                showMessage("Saved $n items ✓")
+            }
         }
     }
 
@@ -702,7 +820,14 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
             val deleted = withContext(writes) { repo.deleteDuplicateHygieneItem(itemId, entryId) }
             if (deleted != null) {
                 _lastDeletedEntry.value = deleted
-                _toastMessage.value = "Duplicate removed"
+                val label = deleted.note.ifBlank { deleted.category }.take(20)
+                emitGlassToast(
+                    title = "Removed $label",
+                    subtitle = "Tap Undo to restore",
+                    amountRs = deleted.amount,
+                    isWarning = true,
+                    canUndo = true
+                )
             }
         }
     }
@@ -878,8 +1003,19 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun logSmsAlert(alertId: String) {
+        val alert = smsAlerts.value.find { it.id == alertId }
         repo.logSmsAlertAsEntry(alertId)
-        showMessage("Logged from SMS")
+        if (alert != null) {
+            val isInflow = alert.direction == "CREDIT"
+            emitGlassToast(
+                title = alert.merchant.ifBlank { "SMS entry" },
+                subtitle = if (isInflow) "Added · ${alert.account}" else "SMS logged · ${alert.account}",
+                amountRs = alert.amount,
+                isPositive = isInflow
+            )
+        } else {
+            showMessage("Logged from SMS")
+        }
     }
 
     fun ignoreSmsAlert(alertId: String) = repo.ignoreSmsAlert(alertId)
@@ -1219,8 +1355,17 @@ class TijoriViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteEntryFromTally(entryId: String) {
         viewModelScope.launch {
             val deleted = withContext(writes) { repo.deleteEntryOfflineFirst(entryId) }
-            _lastDeletedEntry.value = deleted
-            _toastMessage.value = "Entry deleted"
+            if (deleted != null) {
+                _lastDeletedEntry.value = deleted
+                val label = deleted.note.ifBlank { deleted.category }.take(20)
+                emitGlassToast(
+                    title = "Removed $label",
+                    subtitle = "Tap Undo to restore",
+                    amountRs = deleted.amount,
+                    isWarning = true,
+                    canUndo = true
+                )
+            }
             recomputeTallyAsync()
         }
     }

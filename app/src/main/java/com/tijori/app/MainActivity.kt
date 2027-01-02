@@ -36,7 +36,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -359,8 +366,8 @@ private fun TijoriRootScaffold(
     val showSettings by vm.showSettingsSheet.collectAsState()
     val reviewingReceipt by vm.reviewingReceipt.collectAsState()
     val sharedScreenshots by vm.sharedScreenshots.collectAsState()
-    val toastMsg by vm.toastMessage.collectAsState()
-    val lastDeleted by vm.lastDeletedEntry.collectAsState()
+    val glassToast by vm.glassToast.collectAsState()
+    val privacyHidden by vm.privacyHidden.collectAsState()
 
     BackHandler(enabled = !showSpendDetail && !showTallyScreen && tab != AppTab.Home) {
         vm.selectTab(AppTab.Home)
@@ -372,38 +379,27 @@ private fun TijoriRootScaffold(
         vm.closeTallyScreen()
     }
 
-    val snackbarHostState = remember { SnackbarHostState() }
-    LaunchedEffect(toastMsg, lastDeleted) {
-        val m = toastMsg
-        if (!m.isNullOrBlank()) {
-            val canUndo = lastDeleted != null
-            val res = snackbarHostState.showSnackbar(
-                message = m,
-                actionLabel = if (canUndo) "Undo" else null,
-                duration = if (canUndo) SnackbarDuration.Long else SnackbarDuration.Short
-            )
-            if (res == SnackbarResult.ActionPerformed && canUndo) {
-                vm.undoDelete()
-            } else {
-                vm.clearUndoBuffer()
-            }
-            vm.clearToast()
-        }
-    }
+    val backdropLayer = rememberGraphicsLayer()
+    var backdropOrigin by remember { mutableStateOf(Offset.Zero) }
+    var pillRecordingActive by remember { mutableStateOf(false) }
+    val recordBackdrop = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (pillRecordingActive || glassToast != null)
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coords -> backdropOrigin = coords.positionInRoot() }
+                .drawWithContent {
+                    if (recordBackdrop) {
+                        backdropLayer.record {
+                            this@drawWithContent.drawContent()
+                        }
+                        drawLayer(backdropLayer)
+                    } else {
+                        drawContent()
+                    }
+                },
             containerColor = TijoriColors.Bg,
-            snackbarHost = {
-                SnackbarHost(snackbarHostState) { data ->
-                    Snackbar(
-                        snackbarData = data,
-                        containerColor = TijoriColors.SurfaceAlt,
-                        contentColor = TijoriColors.TextBright,
-                        actionColor = TijoriColors.Accent
-                    )
-                }
-            },
             floatingActionButton = {
                 val showFab = !showSpendDetail && !showTallyScreen
                 AnimatedVisibility(
@@ -513,6 +509,24 @@ private fun TijoriRootScaffold(
                 }
             }
         }
+
+        // Top Floating Frosted Confirmation Pill (above Scaffold, below AppLockOverlay)
+        GlassToastHost(
+            event = glassToast,
+            hidden = privacyHidden,
+            backdropLayer = backdropLayer,
+            backdropOrigin = backdropOrigin,
+            onUndo = { vm.undoDelete() },
+            onDismiss = { eventId ->
+                if (vm.glassToast.value?.id == eventId) {
+                    val wasUndo = vm.glassToast.value?.canUndo == true
+                    vm.clearGlassToast(eventId)
+                    if (wasUndo) vm.clearUndoBuffer()
+                }
+            },
+            onRecordingChanged = { active -> pillRecordingActive = active },
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
     }
 
     if (showQuickLog) {
